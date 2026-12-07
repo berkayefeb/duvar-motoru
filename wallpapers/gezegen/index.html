@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Gezegen</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020208; }
+  body { background: radial-gradient(ellipse at 8% 14%, #2a1d1a 0%, #100b14 30%, #05040c 65%, #010103 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A ringed gas giant in ASCII, ray-shaded per cell: a sphere with banded, differentially rotating
+// atmosphere (sine turbulence + noise), a great red storm and smaller ovals, a tilted ring system with
+// C/B/A rings, Cassini and Encke gaps and a thin F ring. The rings cast their shadow on the planet and the
+// planet casts its shadow across the rings. Moons orbit on Kepler-ish ellipses (some pass in front of
+// the disc and drop a shadow on the clouds), a distant sun flares with slowly turning rays and lens ghosts.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, cnt, off, order;
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length;
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+// explicit glyph in a cell (wins over the light buffer)
+function glyph(q, r, ch, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; cob[i] = ci(R, G, B); }
+// additive light into a cell; resolved to a ramp character + colour at the end of the frame
+function light(q, r, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; }
+// seeded random + value noise
+let seed = 1234567; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const gauss = () => { let u = 0; for (let k = 0; k < 4; k++) u += rnd(); return (u - 2) / 0.577; };
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+const TILT = -0.3, cA = Math.cos(TILT), sA = Math.sin(TILT), RB = 0.33, sB = Math.sin(RB), cB = Math.cos(RB), cotB = cB / sB;
+const LL = Math.hypot(-0.62, -0.36, 0.7), LX = -0.62 / LL, LY = -0.36 / LL, Lz = 0.7 / LL;
+const Lu = LX * cA + LY * sA, Lv = -LX * sA + LY * cA, LN = Lv * cB - Lz * sB;
+function ringDens(p) {
+  if (p < 1.24 || p > 2.34) return 0;
+  if (p < 1.5) return 0.16 + (p - 1.24) * 0.6;       // C ring, faint
+  if (p < 1.93) return 0.82 + 0.14 * Math.sin(p * 31); // B ring, bright
+  if (p < 2.0) return 0.03;                           // Cassini division
+  if (p < 2.25) return (p > 2.185 && p < 2.2) ? 0.06 : 0.62; // A ring with Encke gap
+  if (p < 2.305) return 0;
+  return 0.3;                                         // F ring
+}
+const STORMS = [
+  { lat: 0.36, lon: 0.4, sp: 0.045, rx: 0.33, ry: 0.115, c: [0.9, 0.2, 0.1] },
+  { lat: -0.52, lon: 2.2, sp: 0.07, rx: 0.11, ry: 0.05, c: [1, 0.97, 0.9] },
+  { lat: 0.66, lon: 4.0, sp: 0.06, rx: 0.1, ry: 0.045, c: [1, 0.95, 0.85] },
+  { lat: -0.2, lon: 1.0, sp: 0.085, rx: 0.14, ry: 0.04, c: [0.42, 0.22, 0.14] },
+  { lat: 0.66, lon: 0.8, sp: 0.06, rx: 0.08, ry: 0.04, c: [1, 0.95, 0.85] },
+  { lat: -0.8, lon: 5.2, sp: 0.05, rx: 0.13, ry: 0.05, c: [0.6, 0.72, 0.9] }];
+// moons: orbit radius (planet radii), orbit plane opening, phase, size px, colour
+const MOONS = [
+  { a: 2.62, b: 0.12, ph: 1.9, sz: 27, c: [0.6, 0.72, 0.95] },
+  { a: 2.9, b: 0.07, ph: 5.1, sz: 18, c: [0.95, 0.5, 0.4] },
+  { a: 3.5, b: 0.33, ph: 0.3, sz: 19, c: [0.85, 0.8, 0.75] },
+  { a: 2.75, b: 0.33, ph: 3.6, sz: 12, c: [1, 0.62, 0.45] },
+  { a: 4.4, b: 0.4, ph: 2.6, sz: 13, c: [0.7, 0.85, 0.8] }];
+for (const m of MOONS) { m.sp = 0.19 * Math.pow(m.a, -1.5); m.sb = Math.sin(m.b); m.cb = Math.cos(m.b); }
+let starCh, starPh, starB, mk;
+function init() {
+  starCh = new Uint8Array(N); starPh = new Float32Array(N); starB = new Float32Array(N); mk = new Uint8Array(N);
+  for (let k = 0; k < 620; k++) { const i = (Math.random() * N) | 0, b = Math.pow(Math.random(), 2);
+    starCh[i] = (b > 0.75 ? '*' : b > 0.4 ? '+' : b > 0.12 ? '.' : ',').charCodeAt(0); starPh[i] = Math.random() * 6.3; starB[i] = 0.3 + b * 0.7; }
+}
+
+function scene(t) {
+  const cx = W * 0.47 + Math.sin(t * 0.02) * W * 0.008, cy = H * 0.525 + Math.cos(t * 0.017) * H * 0.008, R = Math.min(H * 0.315, W * 0.2), iR = 1 / R;
+  const sx = W * 0.075, sy = H * 0.15;
+  // moon positions in the ring frame (units of R); z > 0 is towards the viewer
+  for (const m of MOONS) { const th = m.ph + t * m.sp, w = m.a * Math.sin(th); m.u = m.a * Math.cos(th); m.v = w * m.sb; m.z = w * m.cb; m.rr = m.sz * iR; }
+  const spin = t * 0.05;
+  for (let r = 0; r < ROWS; r++) {
+    const py = (r + 0.5) * CH, dy = py - cy;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, px = (q + 0.5) * CW, dx = px - cx;
+      const u = (dx * cA + dy * sA) * iR, v = (-dx * sA + dy * cA) * iR, d2 = u * u + v * v;
+      let Rr = 0, Gg = 0, Bb = 0, solid = 0, nz = 0;
+      if (d2 < 1) {                                     // ---- planet
+        nz = Math.sqrt(1 - d2); solid = 2;
+        const dif = u * Lu + v * Lv + nz * Lz;
+        let lit = dif * 1.15 + 0.1; lit = lit < 0 ? 0 : lit > 1 ? 1 : lit; lit = Math.pow(lit, 0.75) * (0.78 + 0.22 * nz) * 1.25;
+        const sl = v * cB - nz * sB, lat = Math.asin(sl), lon = Math.atan2(u, v * sB + nz * cB);
+        const lr = lon + spin * (1 + 0.25 * Math.sin(lat * 9));
+        const tb = Math.sin(lr * 3 + Math.sin(lat * 17) * 2) * 0.5 + Math.sin(lr * 7 - lat * 23 + t * 0.05) * 0.3 + Math.sin(lr * 13 + lat * 41) * 0.2;
+        const s1 = 0.5 + 0.5 * Math.sin(lat * 15 + tb * 0.55), s2 = 0.5 + 0.5 * Math.sin(lat * 37 + 1 + tb * 0.9);
+        const n1 = vnoise(Math.cos(lr) * 7 + lat * 3 + 40, Math.sin(lr) * 7 + lat * 34 + 40);
+        const k1 = s1 * Math.sqrt(s1);
+        let cr = 1 + (0.7 - 1) * k1, cg = 0.86 + (0.38 - 0.86) * k1, cb = 0.62 + (0.18 - 0.62) * k1;
+        cr += (0.9 - cr) * s2 * 0.35; cg += (0.52 - cg) * s2 * 0.35; cb += (0.3 - cb) * s2 * 0.35;
+        const al = lat < 0 ? -lat : lat;
+        if (al > 0.95) { const p = Math.min(1, (al - 0.95) * 2.6) * 0.8; cr += (0.62 - cr) * p; cg += (0.68 - cg) * p; cb += (0.85 - cb) * p; }
+        for (let k = 0; k < STORMS.length; k++) { const st = STORMS[k]; let dl = lon + spin * st.sp * 20 - st.lon; dl -= 6.2832 * Math.round(dl / 6.2832);
+          const ex = dl / st.rx, ey = (lat - st.lat) / st.ry, e = ex * ex + ey * ey;
+          if (e < 1.6) { const sw = 0.5 + 0.5 * Math.sin(Math.atan2(ey, ex) * 2 + e * 7 - t * 0.6), p = (e < 1 ? 1 : (1.6 - e) / 0.6) * (0.55 + 0.45 * sw);
+            cr += (st.c[0] - cr) * p; cg += (st.c[1] - cg) * p; cb += (st.c[2] - cb) * p; } }
+        const tex = 0.72 + 0.5 * n1;
+        // ring shadow falling on the cloud tops
+        const s = -sl / LN;
+        if (s > 0) { const hx = u + s * Lu, hy = v + s * Lv, hz = nz + s * Lz, dn = ringDens(Math.sqrt(hx * hx + hy * hy + hz * hz)); lit *= 1 - 0.8 * dn; }
+        for (let k = 0; k < 2; k++) { const m = MOONS[k]; if (m.z < 0) continue;       // shadows of the transiting moons
+          const wx = u - m.u, wy = v - m.v, wz = nz - m.z, al2 = wx * Lu + wy * Lv + wz * Lz;
+          if (al2 < 0) { const pp = wx * wx + wy * wy + wz * wz - al2 * al2, rr2 = m.rr * m.rr * 1.4; if (pp < rr2) lit *= 0.12 + 0.88 * pp / rr2; } }
+        const amb = 0.055 + 0.03 * nz, rim = (1 - nz) * (1 - nz) * (dif > -0.1 ? 0.35 : 0);
+        const li = (lit + amb) * tex;
+        Rr = cr * li + rim * 0.9; Gg = cg * li + rim * 0.7; Bb = cb * li + rim * 0.5;
+        if (lit < 0.1) { Rr += 0.02; Gg += 0.03; Bb += 0.07 * nz; }            // faint ring-shine on the night side
+      } else if (d2 < 1.14) {                           // atmosphere glow just off the limb
+        const e = (1.14 - d2) / 0.14, dif = (u * Lu + v * Lv) / Math.sqrt(d2), gl = e * e * (dif > -0.2 ? 0.35 + 0.5 * Math.max(0, dif) : 0.04);
+        Rr = gl; Gg = gl * 0.75; Bb = gl * 0.5;
+      }
+      // ---- rings
+      const pr = Math.sqrt(u * u + v * v / (sB * sB));
+      if (pr > 1.24 && pr < 2.34) {
+        const zq = v * cotB;
+        if (!(d2 < 1 && zq < nz)) {
+          let dn = ringDens(pr);
+          if (dn > 0) {
+            const fine = 0.8 + 0.14 * Math.sin(pr * 47) + 0.1 * Math.sin(pr * 23 + 1);
+            let lum = (0.35 + 0.75 * dn) * fine;
+            const s0 = -(u * Lu + v * Lv + zq * Lz);      // planet's shadow across the rings
+            if (s0 > 0) { const hx = u + s0 * Lu, hy = v + s0 * Lv, hz = zq + s0 * Lz, h2 = hx * hx + hy * hy + hz * hz; if (h2 < 1) lum *= 0.07; else if (h2 < 1.08) lum *= 0.07 + 0.93 * (h2 - 1) / 0.08; }
+            const warm = pr < 1.5 ? 0 : pr < 1.93 ? 1 : 0.55;
+            const rr0 = (0.72 + 0.28 * warm) * lum, rg0 = (0.66 + 0.2 * warm) * lum, rb0 = (0.62 - 0.02 * warm) * lum;
+            const op = Math.min(1, dn * 1.25);
+            Rr = Rr * (1 - op) + rr0 * (0.35 + 0.65 * op); Gg = Gg * (1 - op) + rg0 * (0.35 + 0.65 * op); Bb = Bb * (1 - op) + rb0 * (0.35 + 0.65 * op);
+            if (!solid) solid = 1;
+          }
+        }
+      }
+      // ---- sun: core, turning rays, soft halo (additive over everything but the planet)
+      if (solid < 2) {
+        const ex = px - sx, ey = py - sy, dd = Math.sqrt(ex * ex + ey * ey), an = Math.atan2(ey, ex);
+        const c6 = Math.cos(an * 3 + t * 0.04), c4 = Math.cos(an * 2 - t * 0.025 + 0.6);
+        const rays = Math.pow(c6 * c6, 40) * Math.exp(-dd / 150) * 1.6 + Math.pow(c4 * c4, 90) * Math.exp(-dd / 260) * 1.6;
+        const sun = 3.4 / (1 + dd * dd / 150) + 0.45 * Math.exp(-dd / 70) + rays * (solid ? 0.4 : 1);
+        if (sun > 0.03) { Rr += sun; Gg += sun * 0.86; Bb += sun * 0.6; if (sun > 0.3 && !solid) solid = 1; }
+      }
+      mk[i] = solid;
+      if (!solid && starCh[i]) { const tw = Math.sin(t * 1.4 + starPh[i] * 5); if (tw > -0.7) { const b = starB[i] * (0.75 + 0.25 * tw), w = starPh[i] > 4 ? 1 : 0.8;
+        chb[i] = starCh[i]; cob[i] = ci(b * (starPh[i] < 1.3 ? 1 : 0.8), b * 0.85, b * (starPh[i] < 1.3 ? 0.7 : 1) * w); } }
+      fr[i] = Rr; fg[i] = Gg; fb[i] = Bb;
+    }
+  }
+  // lens ghosts on the line from the sun through the frame centre
+  const gx = W * 0.5 - sx, gy = H * 0.5 - sy;
+  for (const [f, rad, cr, cg, cb] of [[0.42, 16, 0.2, 0.55, 0.5], [1.55, 30, 0.5, 0.3, 0.6], [1.95, 12, 0.6, 0.45, 0.2]]) {
+    const fx = sx + gx * f, fy = sy + gy * f, pu = 0.7 + 0.3 * Math.sin(t * 0.3 + f * 4);
+    for (let r = ((fy - rad) / CH) | 0; r <= (fy + rad) / CH; r++) for (let q = ((fx - rad) / CW) | 0; q <= (fx + rad) / CW; q++) {
+      if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue; const i = r * COLS + q; if (mk[i] === 2) continue;
+      const d = Math.hypot((q + 0.5) * CW - fx, (r + 0.5) * CH - fy) / rad; if (d > 1) continue;
+      const e = (0.12 + 0.3 * d * d) * pu; if (chb[i] && !mk[i]) chb[i] = 0; fr[i] += cr * e; fg[i] += cg * e; fb[i] += cb * e;
+    }
+  }
+  // moons: shaded little spheres; those behind the planet/rings are hidden by the mask
+  for (const m of MOONS) {
+    const mx = cx + (m.u * cA - m.v * sA) * R, my = cy + (m.u * sA + m.v * cA) * R, rad = m.sz;
+    let ecl = 1; const s0 = -(m.u * Lu + m.v * Lv + m.z * Lz);
+    if (s0 > 0) { const hx = m.u + s0 * Lu, hy = m.v + s0 * Lv, hz = m.z + s0 * Lz; if (hx * hx + hy * hy + hz * hz < 1) ecl = 0.06; }
+    for (let r = ((my - rad) / CH) | 0; r <= (my + rad) / CH; r++) for (let q = ((mx - rad) / CW) | 0; q <= (mx + rad) / CW; q++) {
+      if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue; const i = r * COLS + q;
+      const ex = ((q + 0.5) * CW - mx) / rad, ey = ((r + 0.5) * CH - my) / rad, e2 = ex * ex + ey * ey; if (e2 > 1) continue;
+      if (m.z < 0 && (mk[i] === 2 || (mk[i] === 1 && fr[i] > 0.3))) continue;
+      const ez = Math.sqrt(1 - e2), dif = ex * LX + ey * LY + ez * Lz, cr8 = 0.75 + 0.5 * vnoise(ex * 3 + m.a * 9 + 20, ey * 3 + 20);
+      const li = (Math.max(0, dif * 1.1 + 0.08) * ecl + 0.07) * cr8 * (0.35 + 0.65 * ez);
+      chb[i] = 0; fr[i] = m.c[0] * li; fg[i] = m.c[1] * li; fb[i] = m.c[2] * li; mk[i] = 3;
+    }
+  }
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000, dt);
+  // resolve the light buffer: brightness picks the ramp character, hue is kept, overbright drifts to white
+  for (let i = 0; i < N; i++) {
+    if (chb[i]) continue;
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

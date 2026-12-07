@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Ejderha Zirvesi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #04051a; }
+  body { background: linear-gradient(180deg, #04051a 0%, #080d30 30%, #101a4a 58%, #1b2a66 82%, #26397a 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A dragon circling a mountain peak under a huge moon, in ASCII: it orbits in depth - sweeping large
+// across the front, then small behind the summit and across the moon - with flapping membrane wings and
+// a long tail that follows its path. Every pass it breathes a cone of fire that lights the clouds orange.
+// A ruined castle with a smouldering hearth and a tattered banner crowns the peak; cloud layers drift
+// at three depths, stars twinkle and embers float up.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bg = document.createElement('canvas'), bgx = bg.getContext('2d'), bg2 = document.createElement('canvas'), bg2x = bg2.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, mch, mco, mask, prevD, stars, embers, pq, pr, moonQ, moonR, MR, OX, OY, OA, OB, hearth, flagQ, flagR, DS = 1.6;
+
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const mixc = (c1, c2, k, a) => P(Math.round(c1[0] + (c2[0] - c1[0]) * k), Math.round(c1[1] + (c2[1] - c1[1]) * k), Math.round(c1[2] + (c2[2] - c1[2]) * k), a);
+const STAR = [P(150, 170, 230, .5), P(200, 215, 255, .8), P(255, 255, 255)];
+const MOON = [P(255, 253, 240), P(240, 238, 222), P(214, 216, 214), P(176, 186, 204), P(140, 156, 190)];
+const CBASE = [[44, 58, 112], [66, 86, 146], [98, 120, 180], [146, 166, 216], [220, 232, 255]], CA = [.55, .7, .82, .92, 1];
+const CLD = CBASE.map((c, k) => P(c[0], c[1], c[2], CA[k])), CLW1 = CBASE.map((c, k) => mixc(c, [255, 140, 70], .5, CA[k])), CLW2 = CBASE.map((c, k) => mixc(c, [255, 196, 110], .85, Math.min(1, CA[k] + .15)));
+const FARM = [P(30, 42, 88), P(48, 64, 120)];
+const ROCK = [P(40, 50, 92), P(60, 74, 124), P(104, 124, 178), P(160, 180, 230)], SNOW = [P(120, 142, 204), P(190, 208, 248), P(240, 246, 255)];
+const STONE = [P(52, 58, 92), P(84, 94, 136), P(168, 184, 232)], HEARTH = [P(255, 150, 60), P(255, 214, 120)], FLAG = [P(200, 40, 50), P(120, 24, 40)];
+const DB = [P(196, 44, 56), P(255, 84, 76), P(255, 214, 200), P(255, 176, 90), P(255, 236, 160)];      // body: dark scale, scale, moon rim, belly, belly lit
+const DW = [P(214, 60, 84), P(255, 120, 110), P(255, 190, 160), P(255, 226, 140)], DWF = [P(150, 50, 110), P(196, 84, 150), P(230, 140, 200)];
+const BONE = [P(246, 226, 206), P(160, 120, 150)], EYE = P(255, 236, 120);
+const FIRE = [P(255, 255, 232), P(255, 238, 150), P(255, 186, 66), P(255, 116, 34), P(214, 56, 34, .9), P(130, 70, 84, .6)];
+const EMB = [P(255, 230, 150), P(255, 150, 60), P(210, 70, 40, .8)];
+const BK = PAL.map(() => []);
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); mch = new Array(N); mco = new Uint8Array(N);
+  mask = new Uint8Array(N); prevD = new Float32Array(COLS);
+  const C = COLS; seed = 77;
+  pq = Math.round(C * 0.5); pr = Math.round(ROWS * 0.43);
+  MR = Math.min(C * 0.125, ROWS * 0.2 * ASP); moonQ = Math.round(C * 0.635); moonR = Math.round(ROWS * 0.31);
+  OX = pq * CW; OY = H * 0.47; OA = W * 0.36; OB = H * 0.115; DS = 2 * Math.min(1.25, C / 206);
+  bg.width = bg2.width = C; bg.height = bg2.height = ROWS;
+  const im = bgx.createImageData(C, ROWS), im2 = bg2x.createImageData(C, ROWS);
+  const solid = (img, i, r, g, b) => { img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255; };
+  // moon: craters from blotchy noise
+  for (let y = -Math.ceil(MR / ASP); y <= MR / ASP; y++) for (let x = -Math.ceil(MR); x <= MR; x++) { const d = Math.hypot(x, y * ASP) / MR; if (d > 1) continue;
+    const n = Math.sin(x * 0.31 + y * 0.5 + 1) + Math.sin(x * 0.13 - y * 0.74 + 2) + Math.sin(x * 0.52 + y * 0.21) * 0.6, cr = n > 1.1 ? 2 : n > 0.5 ? 1 : 0, i = (moonR + y) * C + moonQ + x;
+    if (moonQ + x < 0 || moonQ + x >= C || moonR + y < 0) continue;
+    sch[i] = d > 0.95 ? '*' : cr === 2 ? 'o' : cr === 1 ? '%' : hash(x, y) < 0.5 ? '@' : '#'; sco[i] = MOON[Math.min(4, cr + (d > 0.82 ? 1 : 0) + (d > 0.95 ? 1 : 0) + (x < -MR * 0.5 ? 1 : 0))]; }
+  stars = [];
+  for (let k = 0; k < 260; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * ROWS * 0.8); if (sch[r * C + q] === undefined) stars.push({ i: r * C + q, ph: rnd() * 6.3, w: 0.5 + rnd() * 2.5, b: rnd() }); }
+  // distant range
+  for (let q = 0; q < C; q++) { const top = Math.round(ROWS * 0.64 - Math.abs(Math.sin(q * 0.045 + 1)) * 7 - Math.abs(Math.sin(q * 0.11 + 2)) * 3.5 - Math.sin(q * 0.4) * 0.6);
+    for (let r = top; r < ROWS; r++) { const i = r * C + q, h = hash(q, r); sch[i] = r === top ? '^' : h < 0.2 ? '/' : h < 0.4 ? '\\' : h < 0.6 ? ':' : '.'; sco[i] = FARM[r < top + 2 || h < 0.15 ? 1 : 0]; solid(im, i, 14, 20, 52); } }
+  bgx.putImageData(im, 0, 0);
+  // the mountain: flat summit for the castle, steep jagged flanks, snow up high, the moon-side faces lit
+  const top = new Int16Array(C);
+  for (let q = 0; q < C; q++) { const d = Math.abs(q - pq), dd = Math.max(0, d - 13);
+    top[q] = Math.round(pr + Math.pow(dd, 1.06) * 0.8 - Math.max(0, 5 - Math.abs(dd - 26) * 0.4) + (dd > 0 ? Math.sin(q * 0.55) * 1.1 + Math.sin(q * 0.19 + 1) * 2 + hash(q, 1) * 1.2 : hash(q, 2) < 0.2 ? -1 : 0)); }
+  const M = (q, r, ch, col, sr, sg, sb) => { if (q < 0 || q >= C || r < 0 || r >= ROWS) return; const i = r * C + q; mch[i] = ch; mco[i] = col; solid(im2, i, sr, sg, sb); };
+  for (let q = 0; q < C; q++) for (let r = Math.max(0, top[q]); r < ROWS; r++) {
+    const d = r - top[q], h = hash(q * 1.3, r * 1.7), x = q - pq, y = r - pr;
+    const facet = Math.sin(Math.abs(x) * 0.4 - y * 0.33 + Math.sin(y * 0.21 + x * 0.1) * 1.6) + Math.sin(x * 0.16 + y * 0.5) * 0.7 + (h - 0.5) * 0.5, lit = facet > (x > 0 ? -0.15 : 0.6) || (d < 2 && top[Math.min(C - 1, q + 1)] > top[q]);
+    const snow = y < 13 + Math.sin(q * 0.7) * 3 + Math.sin(q * 0.23) * 4 - d * 0.5 && d < 9 + Math.sin(q) * 3;
+    const sl = top[Math.min(C - 1, q + 1)] - top[Math.max(0, q - 1)];
+    let ch = d === 0 ? (sl < 0 ? '/' : sl > 0 ? '\\' : '^') : facet > 0.9 ? '/' : facet < -0.9 ? '\\' : h < 0.25 ? ':' : h < 0.5 ? '%' : h < 0.75 ? '#' : ';';
+    if (snow) M(q, r, d === 0 ? ch : h < 0.4 ? '*' : h < 0.7 ? '"' : ':', SNOW[lit ? (h < 0.5 ? 2 : 1) : 0], lit ? 96 : 44, lit ? 112 : 56, lit ? 170 : 110);
+    else M(q, r, ch, ROCK[lit ? (h < 0.35 ? 3 : 2) : h < 0.4 ? 1 : 0], lit ? 40 : 15, lit ? 50 : 20, lit ? 96 : 48);
+  }
+  // ruined castle on the summit: heights per column, broken tops, arch gate, lit hearth window
+  const col = (x, hgt, opt = {}) => { const q = pq + x, b = top[q] - 1;
+    for (let y = 0; y < hgt; y++) { if (opt.gate && y < 3) { if (y === 2) M(q, b - y, 'n', STONE[2], 30, 34, 62); continue; }
+      const r = b - y, edgeR = opt.r, topc = y === hgt - 1;
+      M(q, r, topc ? (opt.cren ? 'n' : hash(x, 3) < 0.5 ? ',' : '_') : edgeR ? ']' : opt.l ? '[' : y % 2 ? '=' : '#', topc || edgeR ? STONE[2] : (x + y) % 3 ? STONE[1] : STONE[0], edgeR ? 44 : 22, edgeR ? 50 : 26, edgeR ? 88 : 54); } };
+  [8, 7, 8, 6, 5].forEach((h, k) => col(-12 + k, h, { l: k === 0, r: k === 4 }));
+  for (let k = 0; k < 5; k++) col(-7 + k, k % 2 ? 4 : 5, { cren: k % 2 === 0, gate: k === 2 });
+  for (let k = 0; k < 8; k++) col(-2 + k, k % 2 ? 9 : 10, { cren: k % 2 === 0, l: k === 0, r: k === 7 });
+  [15, 16, 14, 12, 11].forEach((h, k) => col(7 + k, h, { l: k === 0, r: k === 4 }));
+  [5, 4, 4, 2, 2, 1].forEach((h, k) => col(12 + k, h, { r: k === 5 }));
+  hearth = [(top[pq + 1] - 5) * C + pq + 1, (top[pq + 3] - 5) * C + pq + 3, (top[pq + 9] - 9) * C + pq + 9];
+  flagQ = pq + 8; flagR = top[pq + 8] - 17;
+  bg2x.putImageData(im2, 0, 0);
+  embers = Array.from({ length: 80 }, () => ({ x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1 }));
+}
+
+// --- dragon ----------------------------------------------------------------------------------------
+const K = 26, sx = new Float32Array(K), sy = new Float32Array(K), ss = new Float32Array(K), sz = new Float32Array(K);
+const RAD = [10, 8.5, 8.5, 9.5, 12, 15, 18, 19, 18, 16.5, 15, 13, 11.5, 10, 9, 8, 7.2, 6.4, 5.7, 5, 4.4, 3.8, 3.3, 2.9, 2.6, 5.5];
+let bq0, bq1, br0, br1;
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+}
+const px_ = new Float32Array(12), py_ = new Float32Array(12);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+}
+function line(x1, y1, x2, y2, col) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '_' : sl ? '/' : '\\';
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+const WUP = [30, 96, -50, 196, -112, 138, -128, 74, -70, 14], WDN = [40, -14, 6, -128, -76, -112, -118, -50, -70, 4];
+const wp = new Float32Array(10), RING = new Float32Array(8), RINGY = new Float32Array(8), NECK = [-26, -32, -30, -23, -13, -5];
+function wing(far, t, fxe, fy, id) {
+  const kc = 6, s = ss[kc] * 0.88, a = Math.sin(t * 4.4 - (far ? 0.6 : 0)) * (0.72 + 0.28 * Math.sin(t * 0.5)), m = a * 0.5 + 0.5, ox = sx[kc] + (far ? 12 * fxe * s : 0), oy = sy[kc] - (far ? 5 * s : 0), sc = far ? 0.9 : 1;
+  for (let k = 0; k < 5; k++) { const lx = (WDN[k * 2] + (WUP[k * 2] - WDN[k * 2]) * m) * sc, ly = (WDN[k * 2 + 1] + (WUP[k * 2 + 1] - WDN[k * 2 + 1]) * m) * sc; wp[k * 2] = ox + lx * fxe * s; wp[k * 2 + 1] = oy + lx * fy * s * 0.6 - ly * s; }
+  // shoulder, wrist, three finger tips with scalloped membrane between them, rear attachment
+  const pull = (i, j, o) => { px_[o] = (wp[i * 2] + wp[j * 2]) / 2 * 0.62 + wp[0] * 0.38; py_[o] = (wp[i * 2 + 1] + wp[j * 2 + 1]) / 2 * 0.62 + wp[1] * 0.38; };
+  // ring around the wrist: tip, web, finger, web, finger, web, rear root, shoulder - filled as a triangle fan
+  const rx = RING, ry = RINGY;
+  rx[0] = wp[2]; ry[0] = wp[3]; pull(1, 2, 3); rx[1] = px_[3]; ry[1] = py_[3]; rx[2] = wp[4]; ry[2] = wp[5]; pull(2, 3, 3); rx[3] = px_[3]; ry[3] = py_[3];
+  rx[4] = wp[6]; ry[4] = wp[7]; pull(3, 4, 3); rx[5] = px_[3]; ry[5] = py_[3]; rx[6] = wp[8]; ry[6] = wp[9]; rx[7] = ox + 10 * fxe * s; ry[7] = oy - 12 * s;
+  for (let k = 0; k < 7; k++) { px_[0] = wp[0]; py_[0] = wp[1]; px_[1] = rx[k]; py_[1] = ry[k]; px_[2] = rx[k + 1]; py_[2] = ry[k + 1]; poly(3, id); }
+}
+function bones(far, col) { const kc = 6, ox = sx[kc], oy = sy[kc]; line(ox, oy, wp[0], wp[1], col); for (let k = 1; k < 4; k++) line(wp[0], wp[1], wp[k * 2], wp[k * 2 + 1], col); }
+const head = { x: 0, y: 0, fx: 0, fy: 0, s: 1, z: 0 };
+function spine(t) {
+  const phi = t * 0.3;
+  for (let k = 0; k < K; k++) { const p = phi - k * 0.045, z = Math.sin(p); sz[k] = z; ss[k] = (0.76 + 0.32 * z) * DS;
+    sx[k] = OX + OA * Math.cos(p); sy[k] = OY + OB * z + Math.sin(p * 2 + 1) * OB * 0.3 + (k < 6 ? NECK[k] * ss[k] : 0) + Math.sin(k * 0.42 - t * 3) * (k > 8 ? 3 + (k - 8) * 0.85 : 2.5) * ss[k]; }
+  const dx = sx[0] - sx[1], dy = sy[0] - sy[1], l = Math.hypot(dx, dy) + 0.001;
+  head.x = sx[0]; head.y = sy[0]; head.fx = dx / l; head.fy = dy / l; head.s = ss[0]; head.z = sz[0];
+  return phi;
+}
+function dragon(front, t, fire) {
+  const kc = 6, wf = (sz[kc] >= 0) === front, hf = (sz[0] >= 0) === front;
+  const tx = sx[kc - 1] - sx[kc + 1], ty = sy[kc - 1] - sy[kc + 1], tl = Math.hypot(tx, ty) + 0.001, fx = tx / tl, fy = ty / tl, fxe = (fx < 0 ? -1 : 1) * Math.max(Math.abs(fx), 0.4);
+  bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1;
+  if (wf) wing(true, t, fxe, fy, 3);
+  for (let k = 0; k < K - 1; k++) if ((sz[k] + sz[k + 1] >= 0) === front) capsule(sx[k], sy[k], sx[k + 1], sy[k + 1], RAD[k] * ss[k], RAD[k + 1] * ss[k + 1], 1);
+  const s = head.s * 1.3, hx = head.x, hy = head.y, ffx = head.fx, ffy = head.fy, ux = ffy * (ffx < 0 ? 1 : -1), uy = -Math.abs(ffx) - 0.2, jaw = fire * 7;
+  if (hf) { capsule(hx, hy, hx + ffx * 30 * s, hy + ffy * 30 * s - 2 * s, 10.5 * s, 5.5 * s, 1); capsule(hx + ffx * 2 * s, hy + 7 * s, hx + ffx * 25 * s, hy + (8 + jaw) * s + ffy * 25 * s, 5.5 * s, 3 * s, 1); }
+  if (wf) { // legs tucked under chest and hips
+    capsule(sx[7], sy[7] + 12 * s, sx[7] - fxe * 16 * s, sy[7] + 30 * s, 6 * s, 3.4 * s, 1); capsule(sx[11], sy[11] + 8 * s, sx[11] - fxe * 15 * s, sy[11] + 24 * s, 5.5 * s, 3 * s, 1); }
+  if (wf) wing(false, t, fxe, fy, 2);
+  if (bq1 < 0) return;
+  const C = COLS, lit = fire > 0.25;
+  for (let id = 1; id <= 3; id++) { ctx.fillStyle = id === 1 ? "#6e1424" : id === 2 ? "rgba(128,26,54,.95)" : "rgba(78,24,74,.95)"; ctx.beginPath();
+    for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) if (mask[r * C + q] === id) ctx.rect(q * CW, r * CH, CW, CH);
+    ctx.fill(); }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) { const i = r * C + q, id = mask[i]; if (!id) continue;
+    const up = r === 0 || mask[i - C] !== id, dn = r === ROWS - 1 || mask[i + C] !== id, lf = q === 0 || mask[i - 1] !== id, rt = q === C - 1 || mask[i + 1] !== id, h = hash(q * 0.7, r * 1.3);
+    if (id === 1) { const belly = dn || (r < ROWS - 2 && mask[i + C] === 1 && mask[i + 2 * C] !== 1 && !up);
+      chb[i] = up && !(r > 0 && mask[i - C]) ? (q % 2 ? "^" : "A") : belly ? (dn ? "=" : "#") : lf ? "(" : rt ? ")" : h < 0.45 ? "<" : h < 0.7 ? "%" : ")"; cob[i] = up ? DB[2] : belly ? DB[lit ? 4 : 3] : h < 0.5 ? DB[1] : DB[0]; }
+    else { const E = id === 2 ? DW : DWF, edge = up || dn || lf || rt;
+      chb[i] = (up && lf) || (dn && rt) ? '/' : (up && rt) || (dn && lf) ? '\\' : up ? '~' : dn ? 'v' : lf ? '(' : rt ? ')' : (q + r * 2) % 5 === 0 ? '/' : h < 0.5 ? ':' : '.';
+      cob[i] = edge ? (lit && id === 2 ? DW[3] : E[2]) : h < 0.4 ? E[1] : E[0]; }
+  }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+  if (wf) { bones(false, BONE[0]); }
+  if (hf) { line(hx - ffx * 2 * s, hy - 8 * s, hx - ffx * 30 * s, hy - 24 * s, BONE[0]); line(hx + ffx * 4 * s, hy - 8 * s, hx - ffx * 20 * s, hy - 28 * s, BONE[1]);
+    put(Math.floor((hx + ffx * 12 * s) / CW), Math.floor((hy - 3 * s) / CH), "@", EYE); }
+}
+
+function clouds(r0, r1, t, v, kx, th, maxLv, lx, ly, lr2, fire) {
+  prevD.fill(0);
+  const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15), dy = (r + 0.5) * CH - ly;
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      let lvl = Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0)), ramp = CLD;
+      if (fire > 0.05) { const dx = (q + 0.5) * CW - lx, I = fire * Math.exp(-(dx * dx + dy * dy) / lr2); if (I > 0.42) { ramp = CLW2; lvl = Math.min(4, lvl + 1); } else if (I > 0.13) ramp = CLW1; }
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = ramp[lvl];
+    } }
+}
+
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;   // optional time offset (?t=seconds) for previewing
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 30 + T0, C = COLS, dt = Math.min(0.1, t - tPrev); tPrev = t;
+  for (let i = 0; i < N; i++) chb[i] = sch[i];
+  cob.set(sco);
+  for (const s of stars) { const b = Math.sin(t * s.w + s.ph); if (b > -0.6) { chb[s.i] = b > 0.85 && s.b > 0.7 ? '*' : s.b > 0.5 ? '+' : '.'; cob[s.i] = STAR[b > 0.85 ? 2 : s.b > 0.5 ? 1 : 0]; } }
+
+  const phi = spine(t), pm = ((phi % 6.2832) + 6.2832) % 6.2832;
+  // fire: once on the front pass, a shorter burst behind the peak
+  const env = (a, b) => pm > a && pm < b ? Math.min(1, (pm - a) * 6, (b - pm) * 5) : 0, fire = Math.max(env(0.75, 1.85), env(3.9, 4.5) * 0.85);
+  const s = head.s * 1.3, fdx = head.fx, fdy = head.fy + 0.22, fl = Math.hypot(fdx, fdy), FX = fdx / fl, FY = fdy / fl, mx = head.x + head.fx * 32 * s, my = head.y + 6 * s, FL = 160 * s;
+  const lx = mx + FX * FL * 0.55, ly = my + FY * FL * 0.55, lr2 = Math.pow(230 * s, 2);
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  const mxp = (moonQ + 0.5) * CW, myp = (moonR + 0.5) * CH, mrp = MR * CW;
+  let gr = ctx.createRadialGradient(mxp, myp, mrp * 0.2, mxp, myp, mrp * 3.2);
+  gr.addColorStop(0, 'rgba(190,205,255,.34)'); gr.addColorStop(0.3, 'rgba(120,150,235,.16)'); gr.addColorStop(1, 'rgba(90,120,220,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(206,212,226,.5)'; ctx.beginPath(); ctx.arc(mxp, myp, mrp, 0, 6.2832); ctx.fill();
+
+  clouds(Math.round(ROWS * 0.2), Math.round(ROWS * 0.62), t, 0.035, 0.03, 0.56, 2, lx, ly, lr2, head.z < 0 ? fire : fire * 0.4);
+  dragon(false, t, head.z < 0 ? fire : 0);
+  if (fire > 0 && head.z < 0) flame(t, fire, mx, my, FX, FY, FL);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg2, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = 0; i < N; i++) if (mch[i] !== undefined) { chb[i] = mch[i]; cob[i] = mco[i]; }
+  // castle life: smouldering hearth in the keep, tattered banner on the tall tower
+  for (let k = 0; k < 3; k++) { chb[hearth[k]] = k === 2 ? '|' : 'A'; cob[hearth[k]] = HEARTH[hash(Math.floor(t * 7), k) < 0.4 ? 1 : 0]; }
+  for (let y = 0; y < 3; y++) put(flagQ, flagR + y, '|', STONE[2]);
+  for (let k = 1; k < 7; k++) for (let y = 0; y < 2; y++) if (k < 6 || y === 0) put(flagQ + k, flagR + y + Math.round(Math.sin(t * 3.5 - k * 0.8) * 0.7), k === 6 ? '>' : '~', FLAG[(k + y) % 2]);
+
+  clouds(Math.round(ROWS * 0.6), Math.round(ROWS * 0.9), t, -0.06, 0.042, 0.5, 3, lx, ly, lr2, fire);
+  dragon(true, t, head.z >= 0 ? fire : 0);
+  if (fire > 0 && head.z >= 0) flame(t, fire, mx, my, FX, FY, FL);
+  clouds(Math.round(ROWS * 0.8), ROWS + 6, t, 0.1, 0.055, 0.36, 4, lx, ly, lr2 * 1.3, fire);
+
+  // embers: ambient ones rise from the hearth, bursts trail from the fire
+  for (const e of embers) {
+    if (e.life <= 0) { const amb = Math.random() < 0.06;
+      if (fire > 0.4 && Math.random() < 0.35) { const d = Math.random() * FL; e.x = mx + FX * d + (Math.random() - 0.5) * d * 0.4; e.y = my + FY * d + (Math.random() - 0.5) * d * 0.3; e.vx = FX * 30 + (Math.random() - 0.5) * 30; e.vy = -12 - Math.random() * 26; e.max = e.life = 1.5 + Math.random() * 3; }
+      else if (amb) { e.x = (pq + 1 + Math.random() * 3) * CW; e.y = (pr - 5) * CH; e.vx = 6 + Math.random() * 10; e.vy = -14 - Math.random() * 16; e.max = e.life = 2.5 + Math.random() * 4; }
+      continue; }
+    e.life -= dt; e.x += (e.vx + Math.sin(t * 2 + e.max * 9) * 12) * dt; e.y += e.vy * dt; const k = e.life / e.max;
+    put(Math.floor(e.x / CW), Math.floor(e.y / CH), k > 0.6 ? '*' : k > 0.3 ? '+' : '.', EMB[k > 0.6 ? 0 : k > 0.3 ? 1 : 2]);
+  }
+  if (fire > 0.02) { gr = ctx.createRadialGradient(lx, ly, 0, lx, ly, 250 * s); gr.addColorStop(0, `rgba(255,170,70,${(0.36 * fire).toFixed(3)})`); gr.addColorStop(0.5, `rgba(255,110,50,${(0.14 * fire).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,90,40,0)');
+    ctx.fillStyle = gr; ctx.fillRect(lx - 250 * s, ly - 250 * s, 500 * s, 500 * s); }
+  gr = ctx.createLinearGradient(0, H * 0.78, 0, H); gr.addColorStop(0, 'rgba(120,150,230,0)'); gr.addColorStop(1, 'rgba(130,160,235,.3)'); ctx.fillStyle = gr; ctx.fillRect(0, H * 0.78, W, H * 0.22);
+
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+// fire breath: a widening, rising cone of particles from the open jaws
+function flame(t, fire, mx, my, FX, FY, FL) {
+  const n = 460, PXn = -FY, PYn = FX;
+  const L = FL * Math.min(1, fire * 1.15) * 0.92, ex = mx + FX * L, ey = my + FY * L - 22, gr = ctx.createLinearGradient(mx, my, ex, ey);
+  gr.addColorStop(0, `rgba(255,250,205,${(0.9 * fire).toFixed(3)})`); gr.addColorStop(0.35, `rgba(255,196,80,${(0.6 * fire).toFixed(3)})`); gr.addColorStop(1, "rgba(255,90,30,0)");
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(mx + PXn * 5, my + PYn * 5); ctx.lineTo(ex + PXn * L * 0.25, ey + PYn * L * 0.25); ctx.lineTo(ex - PXn * L * 0.25, ey - PYn * L * 0.25); ctx.lineTo(mx - PXn * 5, my - PYn * 5); ctx.fill();
+  for (let k = 0; k < n; k++) { const age = (t * 1.7 + hash(k, 1)) % 1; if (age > fire * 1.15) continue;
+    const d = Math.pow(age, 1.25) * FL, sp = (hash(k, 2) - 0.5) * 2 * (d * 0.24 + 5) + Math.sin(t * 9 + k) * 2, x = mx + FX * d + PXn * sp, y = my + FY * d + PYn * sp - age * age * 34, e = age + Math.abs(sp) / (d * 0.24 + 5) * 0.3;
+    const lvl = e < 0.16 ? 0 : e < 0.34 ? 1 : e < 0.55 ? 2 : e < 0.78 ? 3 : e < 0.95 ? 4 : 5;
+    put(Math.floor(x / CW), Math.floor(y / CH), lvl < 1 ? '@' : lvl < 2 ? '#' : lvl < 3 ? '%' : lvl < 4 ? '*' : lvl < 5 ? '+' : '.', FIRE[lvl]); }
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

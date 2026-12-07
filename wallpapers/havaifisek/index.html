@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Yılbaşı Havai Fişekleri</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03040f; }
+  body { background: linear-gradient(180deg, #03040f 0%, #070a22 30%, #121338 50%, #241a44 60%, #2e1e46 62%, #0a1030 63%, #060a1e 80%, #020409 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// New Year's Eve in ASCII: rockets climb from behind a city skyline and burst into peonies, willows,
+// rings, crackles and chrysanthemums that fall and fade; everything mirrors in the river below.
+// A floodlit clock tower counts the last 75 seconds to midnight (then a finale volley and a glittering
+// "MUTLU YILLAR"), a rainbow ferris wheel turns, windows blink on and off and boats cross the water.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, ord, sCh, sCo, sFl, hz, tx, tcy, fx, fy, wr, stars, wins;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+// every colour is a pair: normal, and its dimmer bluish reflection on the water (index + 1)
+const P2 = (r, g, b, a = 1) => { const i = P(r, g, b, a); P(r * .6 + 8, g * .65 + 12, b * .75 + 28, +(a * .8).toFixed(2)); return i; };
+const HUES = [[255, 70, 60], [255, 145, 45], [255, 215, 90], [110, 255, 120], [70, 225, 255], [105, 135, 255], [205, 105, 255], [255, 105, 190], [255, 255, 255]];
+const FW = HUES.map(h => [P2(h[0] * .5, h[1] * .5, h[2] * .5, .55), P2(h[0] * .75, h[1] * .75, h[2] * .75, .8), P2(h[0], h[1], h[2], 1),
+  P2((h[0] + 255) / 2, (h[1] + 255) / 2, (h[2] + 255) / 2, 1), P2(255, 252, 240, 1)]);
+const STAR = [P2(120, 130, 190, .45), P2(170, 180, 230, .7), P2(230, 235, 255, .95)];
+const FAR = P2(58, 62, 118, .9), FARW = P2(150, 130, 110, .7);
+const BLD = [P2(72, 82, 130, 1), P2(120, 125, 175, 1), P2(175, 175, 215, 1)];
+const WIN = [P2(255, 215, 120, 1), P2(255, 165, 80, 1), P2(190, 235, 255, 1), P2(255, 240, 190, 1)], WOFF = P2(52, 58, 96, .9);
+const STONE = [P2(215, 170, 100, 1), P2(180, 138, 82, 1), P2(140, 105, 70, 1)], FACE = P2(255, 240, 180, 1), HAND = P2(255, 255, 255, 1), RED = P2(255, 60, 50, 1);
+const STEEL = [P2(70, 80, 130, .9), P2(110, 120, 170, 1)];
+const WATER = [P2(60, 80, 150, .55), P2(45, 62, 125, .5), P2(32, 46, 100, .45)];
+const HULL = P2(96, 104, 140, 1), HULL2 = P2(150, 155, 185, 1);
+const cnt = new Int32Array(PAL.length), off = new Int32Array(PAL.length);
+
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const sput = (q, r, ch, col, fl) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; sCh[i] = ch.charCodeAt(0); sCo[i] = col; sFl[i] = fl | 0; };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+
+// ---- particles (structure of arrays, swap-remove) ----
+const MAXP = 9000;
+const px = new Float32Array(MAXP), py = new Float32Array(MAXP), pvx = new Float32Array(MAXP), pvy = new Float32Array(MAXP),
+  pdr = new Float32Array(MAXP), pgr = new Float32Array(MAXP), pf0 = new Float32Array(MAXP),
+  plife = new Int16Array(MAXP), pmax = new Int16Array(MAXP), phue = new Uint8Array(MAXP), pkind = new Uint8Array(MAXP);
+let np = 0, rockets = [], bursts = [], nextL = 0;
+// kind: 0 plain, 1 leaves a trail, 2 crackles when it dies, 3 flickering sparkle
+function spawn(x, y, vx, vy, max, hue, kind, drag, grav, f0) {
+  if (np >= MAXP) return; const i = np++;
+  px[i] = x; py[i] = y; pvx[i] = vx; pvy[i] = vy; pmax[i] = max; plife[i] = 0; phue[i] = hue; pkind[i] = kind; pdr[i] = drag; pgr[i] = grav; pf0[i] = f0;
+}
+const YS = CW / CH;
+function burst(x, y, type, hue) {
+  bursts.push({ x, y, age: 0, hue });
+  const S = 2.0 + Math.random() * 1.0, h2 = (hue + 3 + (Math.random() * 3 | 0)) % 8;
+  if (type === 0) {            // peony: a bright shell with a second colour at the core
+    for (let k = 0; k < 190; k++) { const a = Math.random() * 6.2832, shell = Math.random() < .55, s = S * (shell ? .88 + Math.random() * .12 : Math.sqrt(Math.random()) * .8);
+      spawn(x, y, Math.cos(a) * s, Math.sin(a) * s * YS, 32 + Math.random() * 16, shell ? hue : h2, 0, .93, .012, 0); }
+  } else if (type === 1) {     // willow: long golden streamers that droop
+    for (let k = 0; k < 64; k++) { const a = Math.random() * 6.2832, s = S * (.55 + Math.random() * .45);
+      spawn(x, y, Math.cos(a) * s, Math.sin(a) * s * YS - .15, 50 + Math.random() * 22, Math.random() < .8 ? 2 : 1, 1, .955, .024, 0); }
+  } else if (type === 2) {     // tilted double ring with a small heart
+    const ay = .3 + Math.random() * .6, rot = Math.random() * 3.14, cr = Math.cos(rot), sr = Math.sin(rot);
+    for (let k = 0; k < 72; k++) { const a = k / 72 * 6.2832, ux = Math.cos(a), uy = Math.sin(a) * ay;
+      spawn(x, y, (ux * cr - uy * sr) * S, (ux * sr + uy * cr) * S * YS, 30 + Math.random() * 6, hue, 0, .93, .008, 0);
+      if (k % 2) spawn(x, y, (ux * cr - uy * sr) * S * .55, (ux * sr + uy * cr) * S * .55 * YS, 28, h2, 0, .93, .008, 0); }
+    for (let k = 0; k < 18; k++) { const a = Math.random() * 6.2832, s = Math.random() * .5; spawn(x, y, Math.cos(a) * s, Math.sin(a) * s * YS, 22, 8, 0, .93, .01, 0); }
+  } else if (type === 3) {     // crackle: every star pops into flickering glitter
+    for (let k = 0; k < 85; k++) { const a = Math.random() * 6.2832, s = S * (.3 + Math.random() * .65);
+      spawn(x, y, Math.cos(a) * s, Math.sin(a) * s * YS, 13 + Math.random() * 12, hue, 2, .92, .012, 0); }
+  } else {                     // chrysanthemum: coloured stars that all draw tails
+    for (let k = 0; k < 56; k++) { const a = k / 56 * 6.2832 + Math.random() * .08, s = S * (.9 + Math.random() * .1) * (k % 2 ? 1 : .6);
+      spawn(x, y, Math.cos(a) * s, Math.sin(a) * s * YS, 30 + Math.random() * 10, k % 2 ? hue : h2, 1, .935, .012, 0); }
+  }
+}
+function launch() {
+  if (rockets.length > 14) return;
+  rockets.push({ x: COLS * (.05 + Math.random() * .9), y: hz - 2, ty: ROWS * (.07 + Math.random() * .3), vx: (Math.random() - .5) * .3,
+    hue: Math.random() * 8 | 0, type: [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4][Math.random() * 11 | 0] });
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N); ord = new Int32Array(N);
+  sCh = new Uint8Array(N); sCo = new Uint16Array(N); sFl = new Uint8Array(N);
+  hz = Math.floor(ROWS * 0.62); np = 0; rockets = []; bursts = [];
+  tx = Math.floor(COLS * 0.7); wr = Math.floor(ROWS * 0.15); fx = Math.floor(COLS * 0.25); fy = hz - wr - 3;
+  let s = 11; const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+  stars = []; for (let k = 0; k < 150; k++) stars.push({ q: rnd() * COLS | 0, r: rnd() * rnd() * hz * .9 | 0, p: rnd() * 6.28, sp: .5 + rnd() * 2 });
+  wins = [];
+  // far skyline: dim textured blocks
+  for (let x = -2; x < COLS;) { const w = 5 + (rnd() * 9 | 0); let h = (ROWS * (0.08 + rnd() * 0.17)) | 0; if (Math.abs(x + w / 2 - fx) < wr * CH / CW + 6) h = Math.min(h, 6);
+    for (let q = x; q < x + w; q++) for (let r = hz - h; r < hz; r++) { const lit = (q - x) % 2 === 1 && (r - hz + h) % 2 === 1 && rnd() < .16; sput(q, r, r === hz - h ? '_' : lit ? '.' : ':', lit ? FARW : FAR, 0); }
+    x += w + (rnd() * 2 | 0); }
+  // near skyline: outlined buildings with window grids, kept low under the wheel and beside the tower
+  const WRX = wr * CH / CW;
+  for (let x = -1; x < COLS;) { const w = 7 + 2 * (rnd() * 5 | 0); let h = ((ROWS * (0.07 + rnd() * 0.24)) | 0) + 3; const mid = x + w / 2;
+    if (Math.abs(mid - fx) < WRX + 6) h = Math.min(h, 4 + (rnd() * 2 | 0)); if (Math.abs(mid - tx) < 20) h = Math.min(h, 6 + (rnd() * 4 | 0));
+    const r0 = hz - h, step = rnd() < .35 && w >= 11 && h > 9 ? 2 : 0;
+    for (let r = r0; r < hz; r++) for (let q = x; q < x + w; q++) { const y = r - r0, xx = q - x;
+      if (step && y < 3) { if (xx < step || xx >= w - step) continue; sput(q, r, y === 0 ? '_' : xx === step || xx === w - step - 1 ? '|' : ' ', BLD[0], 1); continue; }
+      if (y === (step ? 3 : 0)) { sput(q, r, '_', BLD[0], 1); continue; }
+      if (xx === 0 || xx === w - 1) { sput(q, r, '|', BLD[0], 1); continue; }
+      if (xx % 2 === 0 && y % 2 === 0 && xx < w - 1) { const lit = rnd() < .55, col = WIN[rnd() < .6 ? 0 : rnd() < .5 ? 1 : rnd() < .6 ? 3 : 2];
+        sput(q, r, lit ? '#' : ':', lit ? col : WOFF, 0); wins.push(r * COLS + q, col); } else sput(q, r, ' ', 0, 0); }
+    if (h > 13 && rnd() < .7) { sput(x + (w >> 1), r0 - 1, '|', BLD[0], 1); sput(x + (w >> 1), r0 - 2, '|', BLD[0], 1); sput(x + (w >> 1), r0 - 3, '*', RED, 2); }
+    x += w + (rnd() * 2 | 0); }
+  // clock tower: shaft, clock stage, belfry cornice and spire
+  const tip = Math.floor(ROWS * 0.2); tcy = tip + 13;
+  for (let r = tip + 19; r < hz; r++) for (let x = -5; x <= 5; x++) { const band = (r - tip) % 6 === 0;
+    sput(tx + x, r, Math.abs(x) === 5 ? '|' : band ? '=' : x % 2 ? '|' : ' ', STONE[Math.abs(x) === 5 ? 0 : band ? 0 : r > hz - 9 ? 0 : 1], 0); }
+  for (let r = tip + 9; r <= tip + 17; r++) for (let x = -6; x <= 6; x++) sput(tx + x, r, Math.abs(x) === 6 ? '|' : ' ', STONE[0], 0);
+  for (let x = -7; x <= 7; x++) { sput(tx + x, tip + 8, '=', STONE[0], 0); sput(tx + x, tip + 18, '=', STONE[0], 0); }
+  for (let k = 0; k < 48; k++) { const a = k / 48 * 6.2832; sput(Math.round(tx + Math.sin(a) * 5), Math.round(tcy - Math.cos(a) * 3), 'o', FACE, 0); }
+  sput(tx, tcy - 2, '"', STONE[0], 0); sput(tx, tcy + 2, "'", STONE[0], 0); sput(tx - 4, tcy, '-', STONE[0], 0); sput(tx + 4, tcy, '-', STONE[0], 0);
+  for (let y = 0; y < 8; y++) { const half = Math.round(y * 0.8), r = tip + y;
+    for (let x = -half; x <= half; x++) sput(tx + x, r, x === -half ? '/' : x === half ? '\\' : y === 6 && Math.abs(x) % 3 === 1 ? 'n' : (x + y) % 2 ? ':' : ' ', STONE[x === -half || x === half ? 0 : 2], 0); }
+  sput(tx, tip, '^', STONE[0], 0); sput(tx, tip - 1, '|', STONE[0], 0); sput(tx, tip - 2, '*', RED, 2);
+  sput(tx - 7, tip + 7, 'i', STONE[0], 0); sput(tx + 7, tip + 7, 'i', STONE[0], 0);
+}
+
+const FONT = { M: '1000111011101011000110001', U: '1000110001100011000101110', T: '1111100100001000010000100', L: '1000010000100001000011111',
+  Y: '1000101010001000010000100', I: '0111000100001000010001110', A: '0111010001111111000110001', R: '1111010001111101001010001' };
+const MSG = 'MUTLU YILLAR';
+function banner(t, k) {
+  let x = Math.floor((COLS - 138) / 2); const r0 = Math.max(4, Math.floor(ROWS * 0.07));
+  for (const ch of MSG) { if (ch === ' ') { x += 6; continue; } const f = FONT[ch];
+    for (let y = 0; y < 5; y++) for (let xx = 0; xx < 5; xx++) if (f[y * 5 + xx] === '1') for (let d = 0; d < 2; d++) { const q = x + xx * 2 + d, h = hash(q + Math.floor(t * 7) * 3, r0 + y);
+      if (h < k) put(q, r0 + y, h < .25 * k ? '*' : h < .6 * k ? '#' : '+', FW[h < .2 ? 8 : (x + Math.floor(t * 2)) % 3 === 0 ? 1 : 2][h < .25 ? 4 : 3]); }
+    x += 12; }
+}
+const BOAT_A = ['        _____|_____         ', '   ____|_#_#_#_#_#_|____    ', '  |_#__#__#__#__#__#__#_|__ ', '\\__________________________/'];
+const BOAT_B = ['     |\\     ', '     | \\    ', '     |__\\   ', ' \\________/ '];
+function boat(spr, x, y, t, lights) {
+  for (let j = 0; j < spr.length; j++) for (let k = 0; k < spr[j].length; k++) { const ch = spr[j][k]; if (ch !== ' ') put(x + k, y + j, ch, ch === '#' ? WIN[0] : j === spr.length - 1 ? HULL2 : HULL); }
+  if (lights) for (let k = 0; k < 8; k++) put(x + 3 + k * 3, y, '*', FW[(k + Math.floor(t * 2)) % 8][2]);
+  for (let j = 0; j < 3; j++) for (let k = 1; k < spr[0].length - 1; k++) if (hash(x + k + Math.floor(t * 4) * 5, j) < .5 - j * .13) put(x + k + (j ? Math.round(Math.sin(t * 2 + j)) : 0), y + spr.length + j, j ? '~' : '=', (lights ? WIN[0] : HULL2) + 1);
+}
+function hand(a, len, col) { const sx = Math.sin(a), cy = Math.cos(a), ch = Math.abs(sx) < .38 ? '|' : Math.abs(cy) < .38 ? '-' : sx * cy > 0 ? '/' : '\\';
+  for (let k = 1; k <= len; k++) put(Math.round(tx + sx * k * 1.25), Math.round(tcy - cy * k * .75), ch, col); }
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000, tm = t % 90, finale = tm >= 75;
+  chb.fill(0);
+  for (const s of stars) { const v = Math.sin(t * s.sp + s.p); put(s.q, s.r, v > .8 ? '+' : '.', STAR[v > .8 ? 2 : v > 0 ? 1 : 0]); }
+
+  // rockets: quiet just before midnight, then the finale
+  if (t >= nextL) { launch(); if (finale && Math.random() < .5) launch(); nextL = t + (finale ? .08 + Math.random() * .2 : tm > 68 ? 1.3 + Math.random() * 1.4 : .18 + Math.random() * .55); }
+  for (let k = rockets.length - 1; k >= 0; k--) { const r = rockets[k]; r.y += (r.ty - r.y) * .07 - .45; r.x += r.vx + Math.sin(r.y * .7) * .12;
+    spawn(r.x, r.y + 1, (Math.random() - .5) * .15, .1 + Math.random() * .2, 7 + Math.random() * 6, 2, 0, .9, .01, .35);
+    put(Math.round(r.x), Math.round(r.y), '|', FW[8][4]); put(Math.round(r.x), Math.round(r.y) + 1, '!', FW[1][3]);
+    if (r.y <= r.ty) { burst(r.x, r.y, r.type, r.hue); rockets.splice(k, 1); } }
+  // stars of the bursts
+  for (let i = 0; i < np; i++) {
+    if (++plife[i] >= pmax[i]) {
+      if (pkind[i] === 2) for (let k = 0; k < 3; k++) spawn(px[i], py[i], (Math.random() - .5) * .8, (Math.random() - .5) * .5, 8 + Math.random() * 14, Math.random() < .5 ? 8 : 2, 3, .85, .015, 0);
+      np--; px[i] = px[np]; py[i] = py[np]; pvx[i] = pvx[np]; pvy[i] = pvy[np]; pdr[i] = pdr[np]; pgr[i] = pgr[np]; pf0[i] = pf0[np];
+      plife[i] = plife[np]; pmax[i] = pmax[np]; phue[i] = phue[np]; pkind[i] = pkind[np]; i--; continue; }
+    pvx[i] *= pdr[i]; pvy[i] = pvy[i] * pdr[i] + pgr[i]; px[i] += pvx[i]; py[i] += pvy[i];
+    const kind = pkind[i], f = pf0[i] + (1 - pf0[i]) * plife[i] / pmax[i];
+    if (kind === 1 && plife[i] > 2) spawn(px[i], py[i], 0, 0, 11, phue[i], 0, .9, .012, .45);
+    if (py[i] >= hz) continue;
+    if (kind === 3) { if (Math.random() < .6) put(Math.round(px[i]), Math.round(py[i]), Math.random() < .5 ? '*' : '+', FW[phue[i]][Math.random() < .5 ? 4 : 3]); continue; }
+    put(Math.round(px[i]), Math.round(py[i]), f < .15 ? '@' : f < .4 ? '*' : f < .68 ? '+' : f < .86 ? ':' : '.', FW[phue[i]][f < .1 ? 4 : f < .3 ? 3 : f < .7 ? 2 : f < .88 ? 1 : 0]);
+  }
+  if (finale) banner(t, Math.min(1, (tm - 75) / 2, (90 - tm) / 2));
+  let flash = 0; for (const b of bursts) flash = Math.max(flash, 1 - b.age / 9);
+
+  // ferris wheel behind the front row of houses
+  { const a0 = t * 0.12, RX = wr * CH / CW;
+    for (let k = 1; k <= wr + 3; k++) { put(Math.round(fx - k * .6), fy + k, '/', STEEL[1]); put(Math.round(fx + k * .6), fy + k, '\\', STEEL[1]); }
+    for (let s = 0; s < 12; s++) { const a = a0 + s * Math.PI / 6, sx = Math.sin(a), cy = Math.cos(a), ch = Math.abs(sx) < .38 ? '|' : Math.abs(cy) < .38 ? '-' : sx * cy > 0 ? '/' : '\\';
+      for (let k = 1.5; k < wr; k++) put(Math.round(fx + sx * k * CH / CW), Math.round(fy - cy * k), ch, STEEL[0]); }
+    const n = wr * 8; for (let k = 0; k < n; k++) { const a = a0 + k / n * 6.2832; put(Math.round(fx + Math.sin(a) * RX), Math.round(fy - Math.cos(a) * wr), '*', FW[(Math.floor(k * 8 / n) + Math.floor(t * 1.5)) % 8][2]); }
+    for (let s = 0; s < 12; s++) { const a = a0 + s * Math.PI / 6, q = Math.round(fx + Math.sin(a) * RX), r = Math.round(fy - Math.cos(a) * wr) + 1; put(q - 1, r, '[', STEEL[1]); put(q, r, '#', WIN[3]); put(q + 1, r, ']', STEEL[1]); }
+    put(fx, fy, '@', FW[8][4]); }
+
+  // skyline + tower (static layer); outlines catch the flash, beacons blink, windows switch on and off
+  for (let k = 0; k < 2; k++) { const w = (Math.random() * wins.length / 2 | 0) * 2, i = wins[w]; if (sCh[i] === 35) { sCh[i] = 58; sCo[i] = WOFF; } else { sCh[i] = 35; sCo[i] = wins[w + 1]; } }
+  const fl = Math.min(2, Math.floor(flash * 3)) * 2, blink = Math.floor(t * 1.2) % 2;
+  for (let i = (ROWS * 0.1 | 0) * COLS, e = hz * COLS; i < e; i++) { const ch = sCh[i]; if (!ch) continue; const f = sFl[i]; if (f === 2 && blink) { chb[i] = 32; continue; } chb[i] = ch; cob[i] = f === 1 ? sCo[i] + fl : sCo[i]; }
+  // clock: 23:58:45 at the start of the loop, midnight at 75 s
+  { const secs = 23 * 3600 + 58 * 60 + 45 + tm; hand(secs / 3600 % 12 / 12 * 6.2832, 2, HAND); hand(secs / 60 % 60 / 60 * 6.2832, 3, HAND);
+    const a = Math.floor(secs) % 60 / 60 * 6.2832; put(Math.round(tx + Math.sin(a) * 3.9), Math.round(tcy - Math.cos(a) * 2.2), '.', RED); put(tx, tcy, 'o', HAND); }
+
+  // river: a rippling, squashed mirror of everything above the waterline
+  for (let r = hz; r < ROWS; r++) { const d = r - hz, src = hz - 1 - Math.floor(d * 1.7), wl = d < 6 ? 0 : d < 16 ? 1 : 2, tt = Math.floor(t * 5) * 3;
+    for (let q = 0; q < COLS; q++) { const i = r * COLS + q;
+      if (src >= 0) { const sq = q + Math.round(Math.sin(r * 1.3 + t * 2.2 + q * .05) * (.6 + d * .07));
+        if (sq >= 0 && sq < COLS) { const si = src * COLS + sq, sc = chb[si]; if (sc > 32 && hash(q, r + tt) < .9 - d * .012) { const h = hash(q + tt, r);
+          chb[i] = d < 2 ? sc : h < .4 ? 126 : h < .65 ? 61 : h < .85 ? 45 : 58; cob[i] = cob[si] + 1; continue; } } }
+      const h = hash(q + Math.floor(t * 1.5) * 13, r); if (h < .1) { chb[i] = h < .05 ? 126 : 45; cob[i] = WATER[wl]; } } }
+  for (let q = 0; q < COLS; q++) if (hash(q, Math.floor(t * 2)) < .6) put(q, hz, '_', WATER[0]);
+  const cyc = (v, m) => ((v % m) + m) % m;
+  boat(BOAT_A, Math.floor(cyc(t * 1.1, COLS + 60)) - 40, hz + 5 + Math.round(Math.sin(t * .9) * .4), t, true);
+  boat(BOAT_B, COLS + 20 - Math.floor(cyc(t * 1.7 + 90, COLS + 80)), hz + Math.floor((ROWS - hz) * .5) + Math.round(Math.sin(t * 1.3) * .4), t, false);
+
+  ctx.clearRect(0, 0, W, H);
+  // soft bloom of each fresh burst in the sky and on the water
+  for (let k = bursts.length - 1; k >= 0; k--) { const b = bursts[k]; if (++b.age > 16) { bursts.splice(k, 1); continue; }
+    const h = HUES[b.hue], a = (1 - b.age / 16) * .3, x = b.x * CW, y = b.y * CH, R = 150 + b.age * 6;
+    for (let m = 0; m < 2; m++) { const yy = m ? hz * CH + (hz * CH - y) / 1.7 : y, RR = m ? R * .8 : R;
+      const gr = ctx.createRadialGradient(x, yy, 0, x, yy, RR); gr.addColorStop(0, `rgba(${h[0]},${h[1]},${h[2]},${(m ? a * .45 : a).toFixed(3)})`); gr.addColorStop(1, `rgba(${h[0]},${h[1]},${h[2]},0)`);
+      ctx.fillStyle = gr; if (m) ctx.fillRect(x - RR, Math.max(hz * CH, yy - RR), RR * 2, RR * 2); else ctx.fillRect(x - RR, y - RR, RR * 2, Math.min(RR * 2, hz * CH - y + RR)); } }
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i] > 32) cnt[cob[i]]++;
+  for (let p = 0, s = 0; p < PAL.length; p++) { off[p] = s; s += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i] > 32) ord[off[cob[i]]++] = i;
+  for (let p = 0, k = 0; p < PAL.length; p++) { const n = cnt[p]; if (!n) continue; ctx.fillStyle = PAL[p];
+    for (const e = k + n; k < e; k++) { const i = ord[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

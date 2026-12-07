@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Meteor Yagmuru</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020208; }
+  body { background: linear-gradient(180deg, #03030c 0%, #070a1c 40%, #101428 68%, #160f16 80%, #0a0606 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A meteor shower over a desert observatory, in ASCII. The whole sky - a few thousand coloured stars and
+// a noise-textured Milky Way arch with dark rifts and a warm core - turns slowly around a pole below the
+// horizon. Meteors streak out of a radiant: white-hot heads in green, orange or blue-white, long tapering trains that
+// cool and fade, shed embers, and now and then a slow fireball that breaks into fragments.
+// Below: layered mesas and buttes, an observatory dome with an open slit glowing red, saguaro cacti,
+// a glowing tent, a stargazer and a flickering campfire throwing sparks and warm light on the sand.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, cnt, off, order;
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length;
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+// explicit glyph in a cell (wins over the light buffer)
+function glyph(q, r, ch, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; cob[i] = ci(R, G, B); }
+// additive light into a cell; resolved to a ramp character + colour at the end of the frame
+function light(q, r, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; }
+// seeded random + value noise
+let seed = 1234567; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const gauss = () => { let u = 0; for (let k = 0; k < 4; k++) u += rnd(); return (u - 2) / 0.577; };
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+const OMEGA = 0.004, RADX = 0.6, RADY = 0.2;
+const CACT_BIG = ["    .-.    ", "    |:|    ", " .  |:|    ", "|:| |:|  . ", "|:| |:| |:|", "|:'-':| |:|", " '--.:'-':|", "    |:.--' ", "    |:|    ", "    |:|    ", "    |:|    ", "    |:|    "];
+const CACT_SM = [" .-. ", ".|:| ", "||:|.", "'|:||", " |:|'", " |:| ", " |:| "];
+const CACTI = [[0.045, 0.915, 1], [0.215, 0.865, 0], [0.925, 0.925, 1], [0.685, 0.875, 0], [0.545, 0.95, 0], [0.85, 0.87, 0]];
+let farY, midY, nearY, skyY, stars, mets = [], sparks = [];
+function init() {
+  farY = new Float32Array(COLS); midY = new Float32Array(COLS); nearY = new Float32Array(COLS); skyY = new Float32Array(COLS);
+  for (let q = 0; q < COLS; q++) {
+    const x = (q + 0.5) * CW, n = fbm(q * 0.022 + 3, 1.5, 3);
+    farY[q] = H * 0.75 - (sstep(0.44, 0.47, n) * 0.04 + sstep(0.54, 0.56, n) * 0.035 + sstep(0.63, 0.64, n) * 0.03) * H - vnoise(q * 0.3, 9) * 3;
+    const u = Math.abs(x - 0.77 * W) / (0.15 * W), u2 = Math.abs(x - 0.13 * W) / (0.06 * W), u3 = Math.abs(x - 0.225 * W) / (0.013 * W);
+    const m = Math.max(0.085 * H * sstep(1.0, 0.82, u) + 0.045 * H * sstep(1.6, 0.9, u), 0.14 * H * sstep(1, 0.8, u2) + 0.06 * H * sstep(2.1, 0.9, u2), 0.14 * H * sstep(1, 0.5, u3) + 0.035 * H * sstep(3, 1, u3));
+    midY[q] = H * 0.79 - m - vnoise(q * 0.4, 4) * 4;
+    nearY[q] = H * 0.83 + Math.sin(q * 0.045) * H * 0.008 - fbm(q * 0.05, 7, 2) * H * 0.02;
+    skyY[q] = Math.min(farY[q], midY[q], nearY[q]);
+  }
+  stars = [];
+  for (let k = 0; k < 4200; k++) { const band = k % 3 === 0, rho = band ? H * (0.92 + gauss() * 0.1) : Math.sqrt(Math.random()) * H * 1.55, b = Math.pow(Math.random(), 2.4), h = Math.random();
+    stars.push({ rho, th: Math.random() * 6.2832, b, ph: Math.random() * 6.3, r: h < 0.18 ? 1 : h < 0.3 ? 1 : 0.75, g: h < 0.18 ? 0.7 : h < 0.3 ? 0.9 : 0.85, bl: h < 0.18 ? 0.5 : h < 0.3 ? 0.6 : 1 }); }
+}
+function put(q, r, ch, R, G, B) { glyph(q, r, ch, R, G, B); }
+function sprite(rows, q0, r0, fire) {
+  for (let y = 0; y < rows.length; y++) for (let x = 0; x < rows[y].length; x++) { const ch = rows[y][x]; if (ch === ' ') continue;
+    const e = ch === ':' ? 0.5 : 1, w = fire * (x / rows[y].length < 0.5 ? 0.3 : 1);
+    glyph(q0 + x, r0 + y, ch, 0.12 * e + 0.5 * w, 0.42 * e + 0.2 * w, 0.2 * e + 0.02 * w); }
+}
+
+// ---- meteor model -------------------------------------------------------------------------------
+// head colour (r,g,b) -> train colour (r,g,b): green (magnesium), orange (sodium), blue-white (fast)
+const MCOL = [[0.3, 1, 0.5, 0.05, 0.5, 0.75], [1, 0.62, 0.2, 0.85, 0.12, 0.1], [0.72, 0.88, 1, 0.3, 0.28, 0.95]];
+const EMAX = 360, eX = new Float32Array(EMAX), eY = new Float32Array(EMAX), eVX = new Float32Array(EMAX), eVY = new Float32Array(EMAX),
+  eA = new Float32Array(EMAX), eL = new Float32Array(EMAX), eI = new Float32Array(EMAX), eT = new Uint8Array(EMAX);
+let eN = 0, metT = 0.5, fbT = 6, flX = 0, flY = 0, flA = 9;
+function ember(x, y, vx, vy, life, type, I) { const k = eN; eN = (eN + 1) % EMAX; eX[k] = x; eY[k] = y; eVX[k] = vx; eVY[k] = vy; eA[k] = 0; eL[k] = life; eT[k] = type; eI[k] = I; }
+function spawnMet(fb) {
+  const rx = W * RADX, ry = H * RADY, sz = Math.pow(Math.random(), 1.6), h = Math.random();
+  const an = fb ? (Math.random() < 0.7 ? 2.35 + Math.random() * 1.1 : 0.35 + Math.random() * 0.6) : Math.random() * 6.2832, d0 = fb ? 20 + Math.random() * 60 : 25 + Math.random() * H * 0.28;
+  mets.push({ x: rx + Math.cos(an) * d0, y: ry + Math.sin(an) * d0 * 0.85, ux: Math.cos(an), uy: Math.sin(an) * 0.85, age: 0, len: 0, trav: Math.random() * 99, sd: Math.random() * 50, fb, frag: 0,
+    sp: fb ? H * (0.2 + Math.random() * 0.07) : H * (0.36 + Math.random() * 0.5), w0: fb ? 9 + Math.random() * 3 : 3 + 4 * sz, max: fb ? H * 0.44 : H * (0.16 + 0.34 * sz + 0.1 * Math.random()),
+    life: fb ? 2.3 + Math.random() * 0.7 : 0.55 + Math.random() * 0.65, out: fb ? 1.5 : 0.6 + sz * 0.7, fragAt: fb ? 1.3 + Math.random() * 0.5 : 9, type: fb ? (h < 0.5 ? 0 : 1) : h < 0.4 ? 0 : h < 0.75 ? 2 : 1 });
+  const m = mets[mets.length - 1], n = Math.hypot(m.ux, m.uy); m.ux /= n; m.uy /= n;
+}
+// one meteor: white-hot core, coloured coma, long train that tapers, cools and breaks into glowing knots
+function streak(m, fade, headI) {
+  const hx = m.x, hy = m.y, ux = m.ux, uy = m.uy, len = m.len, w0 = m.w0, c0 = MCOL[m.type], tx = hx - ux * len, ty = hy - uy * len, pad = w0 * 5 + 8;
+  const q0 = Math.max(0, ((Math.min(hx, tx) - pad) / CW) | 0), q1 = Math.min(COLS - 1, ((Math.max(hx, tx) + pad) / CW) | 0), r0 = Math.max(0, ((Math.min(hy, ty) - pad) / CH) | 0), r1 = Math.min(ROWS - 1, ((Math.max(hy, ty) + pad) / CH) | 0);
+  const wh = w0 + 1.6, iw2 = 1 / (wh * wh), ic2 = 1 / (w0 * w0 * 0.55), ih2 = 1 / (w0 * w0 * 11), big = m.fb ? 1.4 : 1.05 + w0 * 0.08;
+  for (let r = r0; r <= r1; r++) { const py = (r + 0.5) * CH, dy = py - hy;
+    for (let q = q0; q <= q1; q++) { if ((r + 1) * CH > skyY[q]) continue;
+      const dx = (q + 0.5) * CW - hx, s = -(dx * ux + dy * uy); if (s > len) continue;
+      const r2 = dx * dx + dy * dy; let R = 0, G = 0, B = 0, v = 0;
+      if (headI > 0) { const core = Math.exp(-r2 * ic2) * 2.2 * headI * big, halo = Math.exp(-r2 * ih2) * 0.42 * headI * big;
+        R = core + halo * c0[0]; G = core + halo * c0[1]; B = core + halo * c0[2]; v = core; }
+      if (s < 0) { const e = Math.exp(-r2 * iw2) * fade * big; R += e * c0[0]; G += e * c0[1]; B += e * c0[2]; if (e > v) v = e; }
+      else { const d = dx * uy - dy * ux, tt = s / len, wd = wh * (1 - 0.78 * tt) + 0.6, e0 = Math.exp(-d * d / (wd * wd)); if (e0 > 0.01) {
+          const kn = 0.62 + 0.75 * vnoise((m.trav - s) * 0.055, m.sd), e = e0 * Math.pow(1 - tt, 1.15) * (0.55 + 0.45 * Math.exp(-s / (w0 * 5))) * (0.4 + 0.6 * kn + tt * (kn - 1)) * fade * big * 1.55, cm = Math.min(1, tt * 1.5 + (1 - fade) * 0.7);
+          R += e * (c0[0] + (c0[3] - c0[0]) * cm); G += e * (c0[1] + (c0[4] - c0[1]) * cm); B += e * (c0[2] + (c0[5] - c0[2]) * cm); if (e > v) v = e; } }
+      if (R + G + B < 0.02) continue;
+      const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; if (v > 0.3) chb[i] = 0; } }
+}
+
+function scene(t, dt) {
+  const pcx = W * 0.5, pcy = H * 1.15, R0 = H * 0.92, a = t * OMEGA + 0.35, ca = Math.cos(a), sa = Math.sin(a);
+  const fq = (COLS * 0.4) | 0, frow = (ROWS * 0.885) | 0, fx = (fq + 0.5) * CW, fy = (frow + 0.5) * CH;
+  const flick = 0.72 + 0.16 * Math.sin(t * 9.1) * Math.sin(t * 5.3 + 1) + 0.12 * vnoise(t * 6, 3);
+  for (let r = 0; r < ROWS; r++) {
+    const py = (r + 0.5) * CH, dy = py - pcy;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, px = (q + 0.5) * CW;
+      if (py < skyY[q]) {                              // ---- sky: Milky Way in the rotating frame
+        const dx = px - pcx, rho = Math.sqrt(dx * dx + dy * dy), e = (rho - R0) / (H * 0.1), core = Math.exp(-e * e);
+        let R = 0, G = 0, B = 0;
+        if (core > 0.02) {
+          const xr = dx * ca + dy * sa, yr = -dx * sa + dy * ca, tp = Math.atan2(xr, -yr);
+          const n = fbm(xr * 0.0075, yr * 0.0075, 4), rift = sstep(0.46, 0.6, fbm(xr * 0.009 + 40, yr * 0.009 + 7, 3)) * Math.exp(-(e + 0.12) * (e + 0.12) * 5);
+          const gc = 0.5 + 0.5 * Math.cos(tp - 0.55), gc2 = gc * gc * gc;
+          const mw = core * (0.3 + 0.7 * sstep(0.3, 0.72, n)) * (0.55 + 0.6 * vnoise(xr * 0.11, yr * 0.11)) * (0.85 + 1.2 * gc2 + 0.3 * Math.cos(3 * tp + 1)) * (1 - 0.93 * rift);
+          const pink = sstep(0.68, 0.76, fbm(xr * 0.02 + 9, yr * 0.02, 2)) * core * 0.6;
+          R = mw * (0.32 + 0.7 * gc2) + pink * 0.6; G = mw * (0.42 + 0.36 * gc2) + pink * 0.1; B = mw * (1.0 - 0.5 * gc2) + pink * 0.4;
+        }
+        const hg = Math.exp(-(skyY[q] - py) / 55); R += hg * 0.14; G += hg * 0.12; B += hg * 0.2;   // horizon airglow
+        fr[i] = R; fg[i] = G; fb[i] = B;
+      } else if (py >= nearY[q]) {                     // ---- foreground sand, lit by the fire
+        const dxf = px - fx, dyf = (py - fy) * 2.6, fl = flick * 1.5 / (1 + (dxf * dxf + dyf * dyf) / 5200), h = hash(q, r), d = py - nearY[q];
+        const tex = 0.6 + 0.8 * vnoise(q * 0.35, r * 0.9), rp = Math.sin(r * 1.7 + Math.sin(q * 0.11) * 2.5 + q * 0.05) > 0.55;
+        const b = (d < CH ? 0.42 : 0.24) * tex;
+        glyph(q, r, d < CH ? (h < 0.5 ? '_' : '.') : rp ? '~' : h < 0.3 ? ':' : h < 0.6 ? '.' : h < 0.8 ? ',' : '-', b * 1.05 + fl * 0.9, b * 0.75 + fl * 0.42, b * 0.62 + fl * 0.1);
+      } else if (py >= midY[q]) {                      // ---- mesas / buttes: strata + cracks, starlit rim
+        const d = py - midY[q], h = hash(q, r), st = Math.sin(r * 1.9 + Math.sin(q * 0.06) * 2 + vnoise(q * 0.1, 2) * 4), rim = d < CH ? 1 : 0;
+        const edge = (midY[q > 0 ? q - 1 : 0] - midY[q] > 6) || (midY[q < COLS - 1 ? q + 1 : q] - midY[q] > 6);
+        const b = (0.27 + 0.14 * vnoise(q * 0.5, r * 0.4) + (st > 0.5 ? 0.1 : 0) + rim * 0.25 + (edge ? 0.15 : 0)) * (1 - 0.35 * sstep(0, H * 0.1, d));
+        glyph(q, r, rim ? (h < 0.5 ? '_' : '=') : edge ? '|' : st > 0.5 ? '=' : h < 0.3 ? '#' : h < 0.55 ? '%' : h < 0.8 ? ':' : '|', b * (st > 0.5 ? 1.75 : 1.5) + rim * 0.05, b * (st > 0.5 ? 0.95 : 0.62) + rim * 0.12, b * 0.5 + rim * 0.3);
+      } else {                                         // ---- far mesas: hazy blue-violet silhouettes
+        const d = py - farY[q], h = hash(q, r), b = 0.2 + (d < CH ? 0.16 : 0) + 0.06 * vnoise(q * 0.4, r * 0.5);
+        glyph(q, r, d < CH ? '_' : h < 0.4 ? ':' : h < 0.7 ? '=' : '-', b * 0.8, b * 0.75, b * 1.5);
+      }
+    }
+  }
+  // ---- stars, rotating about the pole
+  for (let k = 0; k < stars.length; k++) { const s = stars[k], an = s.th + a, x = pcx + s.rho * Math.sin(an), y = pcy - s.rho * Math.cos(an);
+    if (x < 0 || x >= W || y < 0) continue; const q = (x / CW) | 0, r = (y / CH) | 0; if (r >= ROWS || (r + 1) * CH > skyY[q]) continue;
+    const tw = Math.sin(t * (0.8 + s.b * 2) + s.ph); if (tw < -0.75) continue;
+    const m = (0.42 + 0.58 * s.b) * (0.78 + 0.22 * tw);
+    glyph(q, r, s.b > 0.6 ? (tw > 0.2 ? "*" : "+") : s.b > 0.3 ? '+' : s.b > 0.1 ? '.' : ',', s.r * m, s.g * m, s.bl * m); }
+  // ---- meteors: tapering, glowing streaks painted into the light buffer with sub-cell falloff
+  const rx = W * RADX, ry = H * RADY;
+  metT -= dt; fbT -= dt;
+  if (metT <= 0) { metT = (Math.sin(t * 0.21) > 0.8 ? 0.2 : 0.55) + Math.random() * 0.95; spawnMet(0); }
+  if (fbT <= 0) { fbT = 10 + Math.random() * 9; spawnMet(1); }
+  for (let k = mets.length - 1; k >= 0; k--) { const m = mets[k]; m.age += dt;
+    const burn = m.age < m.life;
+    if (burn) { const st = m.sp * dt; m.x += m.ux * st; m.y += m.uy * st; m.trav += st; m.len = Math.min(m.max, m.len + st); }
+    else m.len -= m.sp * 0.45 * dt;                                  // the glowing train shortens from behind
+    const fade = burn ? Math.min(1, m.age / 0.15) : 1 - (m.age - m.life) / m.out;
+    if (fade <= 0 || m.len < 2 || m.x < -m.max || m.x > W + m.max || m.y < -m.max || m.y > H) { mets.splice(k, 1); continue; }
+    const headI = burn ? Math.min(1, m.age / 0.15) : Math.max(0, 1 - (m.age - m.life) / 0.18);
+    streak(m, fade, headI);
+    if (burn) {
+      const ne = m.fb ? 3 : Math.random() < m.w0 * 0.11 ? 1 : 0;
+      for (let j = 0; j < ne; j++) { const s = (Math.random() - 0.5) * (m.fb ? 70 : 34), b = Math.random() * m.w0 * 2;
+        ember(m.x - m.ux * b, m.y - m.uy * b, m.ux * m.sp * 0.22 - m.uy * s, m.uy * m.sp * 0.22 + m.ux * s, 0.35 + Math.random() * (m.fb ? 1.1 : 0.6), m.type, m.fb ? 1 : 0.7); }
+      if (m.fb && !m.frag && m.age > m.fragAt) {                     // fireball breaks up
+        m.frag = 1; m.life = m.age + 0.5; m.w0 *= 0.72; flX = m.x; flY = m.y; flA = 0;
+        const nf = 3 + ((Math.random() * 3) | 0);
+        for (let j = 0; j < nf; j++) { const da = (j / (nf - 1) - 0.5) * 0.55 + (Math.random() - 0.5) * 0.12, cs = Math.cos(da), sn = Math.sin(da);
+          mets.push({ x: m.x, y: m.y, ux: m.ux * cs - m.uy * sn, uy: m.ux * sn + m.uy * cs, sp: m.sp * (0.75 + Math.random() * 0.6), w0: 2.6 + Math.random() * 2.6, max: H * (0.07 + Math.random() * 0.09),
+            life: 0.5 + Math.random() * 0.6, out: 0.7, age: 0.15, len: 0, trav: Math.random() * 99, type: Math.random() < 0.6 ? 1 : m.type, fb: 0, frag: 1, fragAt: 9, sd: Math.random() * 50 }); }
+        for (let j = 0; j < 40; j++) { const an = Math.random() * 6.2832, v = 20 + Math.random() * 90;
+          ember(m.x, m.y, m.ux * m.sp * 0.5 + Math.cos(an) * v, m.uy * m.sp * 0.5 + Math.sin(an) * v, 0.5 + Math.random() * 1.2, 1, 1); }
+      }
+    }
+  }
+  if (flA < 0.7) { flA += dt; const I = Math.exp(-flA * 6) * 1.6, rad = 70 + flA * 160, q0 = Math.max(0, ((flX - rad) / CW) | 0), q1 = Math.min(COLS - 1, ((flX + rad) / CW) | 0), r0 = Math.max(0, ((flY - rad) / CH) | 0), r1 = Math.min(ROWS - 1, ((flY + rad) / CH) | 0);
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { if ((r + 1) * CH > skyY[q]) continue; const dx = (q + 0.5) * CW - flX, dy = (r + 0.5) * CH - flY, v = I * Math.exp(-(dx * dx + dy * dy) / (rad * rad * 0.22));
+      if (v > 0.02) { const i = r * COLS + q; fr[i] += v; fg[i] += v * 0.85; fb[i] += v * 0.6; if (v > 0.4) chb[i] = 0; } } }
+  // embers shed by the meteors: drift, slow down, cool from white-hot to red
+  for (let k = 0; k < EMAX; k++) { if (eA[k] >= eL[k]) continue; eA[k] += dt; const f = 1 - eA[k] / eL[k]; if (f <= 0) continue;
+    const dr = Math.exp(-2.2 * dt); eVX[k] *= dr; eVY[k] = eVY[k] * dr + 14 * dt; eX[k] += eVX[k] * dt; eY[k] += eVY[k] * dt;
+    const gx = eX[k] / CW - 0.5, gy = eY[k] / CH - 0.5, q = Math.floor(gx), r = Math.floor(gy), ax = gx - q, ay = gy - r, c0 = MCOL[eT[k]], I = f * f * eI[k] * 1.5,
+      R = I * (c0[3] + (c0[0] - c0[3]) * f + 0.3 * f), G = I * (c0[4] + (c0[1] - c0[4]) * f) * (0.5 + 0.5 * f), B = I * (c0[5] + (c0[2] - c0[5]) * f) * (0.4 + 0.6 * f);
+    if (q < 0 || q >= COLS - 1 || r < 0 || (r + 2) * CH > skyY[q]) continue;
+    light(q, r, R * (1 - ax) * (1 - ay), G * (1 - ax) * (1 - ay), B * (1 - ax) * (1 - ay)); light(q + 1, r, R * ax * (1 - ay), G * ax * (1 - ay), B * ax * (1 - ay));
+    light(q, r + 1, R * (1 - ax) * ay, G * (1 - ax) * ay, B * (1 - ax) * ay); light(q + 1, r + 1, R * ax * ay, G * ax * ay, B * ax * ay); }
+  // radiant marker: a faint sparkle
+  glyph(rx / CW, ry / CH, '+', 0.5, 0.6, 0.7);
+
+  // ---- observatory: base drum + shaded dome with seams and an open slit
+  const oq = (0.77 * W / CW) | 0, obx = (oq + 0.5) * CW, mesaTop = midY[oq], dr = H * 0.115, bh = H * 0.06, oby = mesaTop - bh + 4;
+  for (let r = ((oby - dr) / CH) | 0; r <= (mesaTop + 2) / CH; r++) for (let q = ((obx - dr) / CW) | 0; q <= (obx + dr) / CW; q++) {
+    const dx = ((q + 0.5) * CW - obx) / dr, py = (r + 0.5) * CH, dy = (py - oby) / dr, h = hash(q, r);
+    if (dy <= 0) { const d2 = dx * dx + dy * dy; if (d2 >= 1) continue; const nz = Math.sqrt(1 - d2), lon = Math.atan2(dx, nz), dif = Math.max(0, -dx * 0.45 - dy * 0.6 + nz * 0.66);
+      if (Math.abs(lon - 0.42) < 0.17 && dy < -0.08) { const rd = 0.3 + 0.2 * Math.sin(t * 0.8); glyph(q, r, dy > -0.5 && Math.abs(lon - 0.42) < 0.09 ? '/' : h < 0.5 ? ':' : '.', rd + 0.15, 0.06, 0.05); continue; }   // slit: red work light + telescope
+      const seam = Math.abs(Math.sin(lon * 5)) < 0.16 || Math.abs(Math.abs(lon - 0.42) - 0.2) < 0.035, b = (0.25 + 0.85 * dif) * (seam ? 0.6 : 1);
+      glyph(q, r, d2 > 0.86 ? (dx < 0 ? '/' : '\\') : seam ? '|' : b > 0.75 ? '@' : b > 0.55 ? '#' : b > 0.4 ? '%' : '=', b * 0.82, b * 0.88, b * 1.05);
+    } else if (py < mesaTop + 3 && Math.abs(dx) < 0.97) { const nz = Math.sqrt(1 - dx * dx), b = 0.2 + 0.5 * Math.max(0, -dx * 0.45 + nz * 0.66), top = dy * dr < CH;
+      const win = Math.abs(dx + 0.45) < 0.09 && !top, door = Math.abs(dx - 0.2) < 0.1 && dy * dr > CH * 1.5;
+      if (win) glyph(q, r, '#', 1, 0.78, 0.35); else if (door) glyph(q, r, '|', 0.9, 0.55, 0.2);
+      else glyph(q, r, top ? '=' : h < 0.5 ? '|' : ':', b * 0.8, b * 0.82, b * 0.95); }
+  }
+  if (Math.floor(t * 0.9) % 2) glyph(oq - ((dr / CW) | 0) - 1, ((mesaTop) / CH) | 0, '*', 1, 0.15, 0.1);   // beacon
+
+  // ---- cacti
+  for (const [cx0, cy0, big] of CACTI) { const rows = big ? CACT_BIG : CACT_SM, q0 = (cx0 * COLS) | 0, r0 = ((cy0 * ROWS) | 0) - rows.length;
+    const dd = Math.abs(q0 - fq); sprite(rows, q0, r0, flick * Math.max(0, 1 - dd / 50) * (q0 < fq ? 1 : 0.6)); }
+
+  // ---- tent glowing from inside, stargazer, campfire
+  const tq = fq - 24, tr = frow, th = 7, tw2 = 11;
+  for (let k = 0; k <= th; k++) { const half = Math.round(tw2 * Math.sqrt(1 - Math.pow((th - k) / (th + 0.6), 2)));
+    for (let x = -half; x <= half; x++) { const e = Math.abs(x) / (half + 0.01), gl = (0.5 + 0.5 * (1 - Math.hypot(x / tw2, (k - th + 2) / th))) * (0.9 + 0.1 * Math.sin(t * 2.3));
+      const seam = x === 0 || Math.abs(Math.abs(x) - Math.round(half * 0.55)) < 1, ch = e > 0.93 ? (x < 0 ? '/' : '\\') : k === 0 ? '_' : seam ? (x === 0 ? '|' : x < 0 ? '/' : '\\') : '#', m = (seam ? 0.6 : 1) * (e > 0.93 ? 0.55 : 1);
+      glyph(tq + x, tr - th + k, ch, gl * m * 1.0, gl * m * 0.62, gl * m * 0.18); } }
+  const sg = [" o ", "/|\\", "_/\\_"]; for (let y = 0; y < 3; y++) for (let x = 0; x < sg[y].length; x++) if (sg[y][x] !== ' ') glyph(fq - 10 + x, frow - 1 + y, sg[y][x], 0.25 + 0.6 * flick * (x > 1 ? 1 : 0.4), 0.14 + 0.25 * flick * (x > 1 ? 1 : 0.4), 0.1);
+  for (let k = -5; k <= 5; k++) glyph(fq + k, frow + 1, Math.abs(k) > 3 ? "o" : k % 2 ? "=" : "#", Math.abs(k) > 3 ? 0.45 : 0.55 * flick + 0.2, Math.abs(k) > 3 ? 0.38 : 0.22, Math.abs(k) > 3 ? 0.35 : 0.08);
+  for (let k = 0; k < 8; k++) { const hw = 4.6 * (1 - k / 8.5);
+    for (let x = -4; x <= 4; x++) { const f = (1 - Math.abs(x + Math.sin(t * 6 + k * 1.3) * 0.5 * k / 5) / hw) * (0.5 + 0.9 * vnoise(x * 0.8 + 20, k * 0.7 - t * 5)); if (f < 0.22) continue;
+      const hot = f * (1 - k / 9);
+      glyph(fq + x, frow - k, hot > 0.7 ? '@' : hot > 0.5 ? '#' : hot > 0.33 ? (x < 0 ? '(' : ')') : k > 3 ? "'" : '^', 1, 0.3 + 0.75 * hot, 0.05 + 0.6 * hot * hot); } }
+  for (let qq = -9; qq <= 9; qq++) for (let rr = -6; rr <= 2; rr++) { const e = (qq * qq * 0.4 + rr * rr) / 36; if (e < 1) light(fq + qq, frow - 2 + rr, (1 - e) * 0.3 * flick, (1 - e) * 0.13 * flick, (1 - e) * 0.03); }
+  if (Math.random() < 0.5) sparks.push({ x: fx + (Math.random() - 0.5) * 20, y: fy - 50, vx: (Math.random() - 0.5) * 16, vy: -(25 + Math.random() * 45), life: 1.2 + Math.random() * 2, age: 0 });
+  for (let k = sparks.length - 1; k >= 0; k--) { const s = sparks[k]; s.age += dt; if (s.age > s.life) { sparks.splice(k, 1); continue; }
+    s.x += (s.vx + Math.sin(t * 3 + k) * 10) * dt; s.y += s.vy * dt; const f = 1 - s.age / s.life;
+    glyph(s.x / CW, s.y / CH, f > 0.6 ? '*' : f > 0.3 ? "'" : '.', f, f * (0.35 + 0.4 * f), 0.05 + f * f * 0.2); }
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000, dt);
+  // resolve the light buffer: brightness picks the ramp character, hue is kept, overbright drifts to white
+  for (let i = 0; i < N; i++) {
+    if (chb[i]) continue;
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

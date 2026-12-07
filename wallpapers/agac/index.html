@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Yılbaşı Ağacı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02040d; }
+  body { background: radial-gradient(ellipse 70% 55% at 50% 58%, #1b1430 0%, #0b0d22 45%, #04060f 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.9) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A rotating 3D Christmas tree drawn with ASCII characters.
+// Layered drooping boughs, chasing multicolour string lights, glass ornaments, a golden ribbon shedding
+// stardust, a radiant star, gifts, a mirror-floor reflection, a snowy village, aurora, snow and Santa.
+const FPS = 24, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, zb, chb, cob, snow, village;
+
+// palette: every colour gets a dim twin at index+1 (used for the floor reflection)
+const PAL = [];
+function pal(r, g, b, a = 1) { PAL.push(`rgba(${r},${g},${b},${a})`, `rgba(${r},${g},${b},${a * 0.22})`); return PAL.length - 2; }
+const hsl = (h, s, l) => { s /= 100; l /= 100; const k = n => (n + h / 30) % 12, a = s * Math.min(l, 1 - l);
+  const f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1))); return [f(0) * 255 | 0, f(8) * 255 | 0, f(4) * 255 | 0]; };
+const GREEN = []; for (let i = 0; i < 7; i++) { const [r, gg, b] = hsl(128 + i * 3, 70 + i * 3, 17 + i * 7.5); GREEN.push(pal(r, gg, b)); }
+const HUES = 24, BULB = [], HALO = [];
+for (let i = 0; i < HUES; i++) { const [r, gg, b] = hsl(i * 360 / HUES, 100, 62); BULB.push(pal(r, gg, b)); HALO.push(pal(r, gg, b, .35)); }
+const C = {
+  gold: pal(255, 205, 80), goldHi: pal(255, 245, 200), dust: pal(255, 225, 150, .7),
+  star: pal(255, 225, 110), starHi: pal(255, 255, 235), ray: pal(255, 220, 140, .45),
+  trunk: pal(120, 72, 40), floor: pal(120, 110, 170, .35),
+  snow: [pal(190, 210, 255, .3), pal(215, 230, 255, .6), pal(245, 250, 255, .95)],
+  aur: [pal(70, 240, 170, .38), pal(90, 170, 255, .32), pal(190, 110, 255, .3)],
+  moon: pal(255, 248, 225), moonGlow: pal(255, 240, 200, .25),
+  roof: pal(210, 225, 255, .55), house: pal(60, 60, 100, .45), win: pal(255, 190, 90),
+  sleigh: pal(235, 55, 50), deer: pal(200, 150, 100), trail: pal(255, 220, 130, .75),
+};
+const ORN = [[255, 60, 70], [255, 200, 60], [70, 150, 255], [255, 110, 200], [150, 240, 255], [180, 100, 255]].map(([r, gg, b]) => ({ base: pal(r, gg, b), hi: pal(Math.min(255, r + 90), Math.min(255, gg + 90), Math.min(255, b + 90)) }));
+const GIFT = [[220, 40, 60], [50, 110, 235], [240, 185, 50], [40, 170, 110], [170, 80, 220]].map(([r, gg, b]) => pal(r, gg, b));
+const BOW = pal(255, 240, 210);
+
+let seed = 11; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+// --- tree model (cylindrical: y 0 top -> 1 bottom) ---
+const TIERS = 7;
+const radiusAt = y => { const tier = Math.min(TIERS - 1, Math.floor(y * TIERS)), f = y * TIERS - tier;
+  return (0.05 + y * 0.95) * (0.62 + 0.38 * Math.pow(f, 0.7)); };          // each tier flares out then steps in
+const needles = [];
+for (let i = 0; i < 9000; i++) {
+  const y = Math.pow(rnd(), 0.75), rmax = radiusAt(y);
+  const r = rmax * (0.55 + 0.45 * Math.sqrt(rnd()));
+  needles.push({ y: y + (r / rmax) * 0.012, a: rnd() * 6.2832, r, v: rnd() });  // tips droop a little
+}
+const bulbs = [];                                                           // 3 interleaved spirals of lights
+for (let s = 0; s < 3; s++) for (let i = 0; i < 95; i++) {
+  const u = i / 95, y = 0.06 + u * 0.9;
+  bulbs.push({ y, a: u * 5.5 * 6.2832 + s * 2.094, r: radiusAt(y) * 1.02, u, s });
+}
+const ornaments = [];
+for (let i = 0; i < 46; i++) { const y = 0.12 + rnd() * 0.82; ornaments.push({ y, a: rnd() * 6.2832, r: radiusAt(y) * 0.97, o: ORN[i % ORN.length], tw: rnd() * 6 }); }
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  zb = new Float32Array(COLS * ROWS); chb = new Array(COLS * ROWS); cob = new Uint16Array(COLS * ROWS);
+  snow = Array.from({ length: 360 }, () => ({ x: Math.random() * W, y: Math.random() * H, z: Math.random(), ph: Math.random() * 6.3 }));
+  village = []; let x = -20;
+  while (x < W + 40) { const w = 40 + Math.random() * 70, h = 26 + Math.random() * 46; village.push({ x, w, h, wins: Math.random() }); x += w + 6 + Math.random() * 30; }
+}
+function plot(px, py, z, ch, col) {
+  const q = Math.floor(px / CW), r = Math.floor(py / CH);
+  if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; if (z < zb[i]) return;
+  zb[i] = z; chb[i] = ch; cob[i] = col;
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  zb.fill(-1e9); chb.fill(undefined);
+  const cx = W / 2, top = H * 0.12, hgt = H * 0.62, R = hgt * 0.43, rot = t * 0.32, floorY = top + hgt + CH * 2.5;
+  const proj = (a, r) => { const x = Math.sin(a) * r, z = Math.cos(a) * r; return [cx + x * R / (1 - z * 0.18), z]; };
+
+  // sky: moon, aurora, distant village
+  const mx = W * 0.82, my = H * 0.14;
+  for (let k = 0; k < 40; k++) { const a = k / 40 * 6.2832; for (let d = 0; d < 3.2; d += 0.8) plot(mx + Math.cos(a) * d * CW * 1.6, my + Math.sin(a) * d * CH, -200, d < 2.6 ? '@' : '.', d < 2.6 ? C.moon : C.moonGlow); }
+  for (let k = 0; k < 3; k++) for (let x = 0; x < W; x += CW) {
+    const y = H * (0.06 + 0.045 * k) + Math.sin(x * 0.0035 + t * 0.25 + k * 2.1) * H * 0.05;
+    for (let d = 0; d < 6; d++) plot(x, y + d * CH, -300, d % 2 ? ':' : "'", C.aur[k]);
+  }
+  for (const v of village) {
+    const base = floorY - CH * 0.5;
+    for (let yy = 0; yy < v.h; yy += CH) for (let xx = 0; xx < v.w; xx += CW) {
+      const winOn = (Math.floor(xx / CW) % 3 === 1) && (Math.floor(yy / CH) % 2 === 1) && Math.sin(v.wins * 40 + xx + yy + Math.floor(t / 7)) > -0.2;
+      plot(v.x + xx, base - v.h + yy, -150, winOn ? '#' : ':', winOn ? C.win : C.house);
+    }
+    for (let xx = -CW; xx < v.w + CW; xx += CW) plot(v.x + xx, base - v.h - CH * (1 - Math.abs(xx - v.w / 2) / (v.w / 2 + CW)) * 1.4, -149, '^', C.roof);
+  }
+
+  // needles: shading = light from upper-left + depth, slight colour variation
+  for (const n of needles) {
+    const [px, z] = proj(n.a + rot, n.r);
+    const lit = Math.max(0, 0.55 * z - 0.35 * Math.sin(n.a + rot) + 0.45) * (0.65 + 0.35 * n.v);
+    const li = Math.min(6, Math.floor(lit * 7));
+    plot(px, top + n.y * hgt, z, ' .,:;+*#'[1 + Math.min(6, li)], GREEN[li]);
+  }
+  for (let y = 0; y < 2.2; y++) for (let x = -2; x <= 2; x++) plot(cx + x * CW, top + hgt + y * CH, -0.6, '#', C.trunk);
+
+  // golden ribbon, sparkle travelling down it, stardust falling off
+  for (let u = 0; u < 1; u += 0.0022) {
+    const y = 0.04 + u * 0.93, a = u * 3.6 * 6.2832 + rot + 1.2;
+    const [px, z] = proj(a, radiusAt(y) * 1.04); if (z < -0.1) continue;
+    const hi = Math.abs(((u * 9 - t * 0.6) % 1 + 1) % 1 - 0.5) < 0.04;
+    plot(px, top + y * hgt, z + 0.06, hi ? '*' : '~', hi ? C.goldHi : C.gold);
+    if (hi && rnd() < 0.25) { const fall = rnd(); plot(px + (rnd() - .5) * 14, top + y * hgt + fall * 60, z + 0.1, fall < 0.4 ? '*' : '.', C.dust); }
+  }
+  // chasing multicolour lights with halos
+  for (const b of bulbs) {
+    const [px, z] = proj(b.a + rot, b.r); if (z < -0.25) continue;
+    const py = top + b.y * hgt;
+    const hue = Math.floor(((b.u * 3 + b.s * 0.33 - t * 0.25) % 1 + 1) % 1 * HUES);
+    const on = Math.sin(t * 4 - b.u * 30 + b.s) > -0.4;
+    if (!on) { plot(px, py, z + 0.05, 'o', HALO[hue]); continue; }
+    plot(px, py, z + 0.12, '@', BULB[hue]);
+    plot(px - CW, py, z + 0.07, '.', HALO[hue]); plot(px + CW, py, z + 0.07, '.', HALO[hue]);
+    plot(px, py - CH, z + 0.07, "'", HALO[hue]);
+  }
+  // glass ornaments: 3x2 balls with a highlight
+  for (const o of ornaments) {
+    const [px, z] = proj(o.a + rot, o.r); if (z < -0.1) continue;
+    const py = top + o.y * hgt, tw = Math.sin(t * 2.5 + o.tw) > 0.75;
+    plot(px - CW, py, z + 0.1, '(', o.o.base); plot(px + CW, py, z + 0.1, ')', o.o.base);
+    plot(px, py, z + 0.11, tw ? '@' : 'O', tw ? o.o.hi : o.o.base);
+    plot(px, py - CH, z + 0.11, 'v', C.gold);
+  }
+  // radiant star
+  const sp = 1.5 + 0.18 * Math.sin(t * 2.6), sy = top - CH * 1.1;
+  for (let k = 0; k < 10; k++) {
+    const a = k / 10 * 6.2832 + Math.sin(t * 0.6) * 0.2, rr = (k % 2 ? 1.0 : 2.4) * CH * sp;
+    for (let d = 0; d < rr; d += CW * 0.55) plot(cx + Math.sin(a) * d * 1.2, sy - Math.cos(a) * d, 10, d < CH * 0.9 ? '@' : '*', d < CH * 0.9 ? C.starHi : C.star);
+  }
+  for (let k = 0; k < 16; k++) { const a = k / 16 * 6.2832 + t * 0.15, L = (k % 2 ? 4 : 7) * CH * (0.85 + 0.15 * Math.sin(t * 3 + k));
+    for (let d = CH * 2.4; d < L; d += CW) plot(cx + Math.sin(a) * d * 1.2, sy - Math.cos(a) * d, -5, k % 2 ? '.' : "'", C.ray); }
+
+  // gifts
+  const base = top + hgt + CH * 1.8;
+  [[-1.05, 8, 5, 0], [-0.68, 6, 4, 1], [-0.35, 5, 3, 4], [0.32, 7, 4, 2], [0.7, 6, 6, 3], [1.05, 5, 4, 1]].forEach(([fx, w, h, ci]) => {
+    const gx = cx + fx * R;
+    for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+      const mid = xx === Math.floor(w / 2) || yy === Math.floor(h / 2);
+      plot(gx + (xx - w / 2) * CW, base + (yy - h + 1) * CH, 5, mid ? '#' : (xx + yy) % 2 ? '=' : '-', mid ? BOW : GIFT[ci]);
+    }
+    plot(gx - CW, base - h * CH, 5, '>', BOW); plot(gx, base - h * CH, 5, 'o', BOW); plot(gx + CW, base - h * CH, 5, '<', BOW);
+  });
+  for (let x = 0; x < W; x += CW) plot(x, floorY, -80, (x / CW + Math.floor(t * 2)) % 7 ? '_' : '.', C.floor);
+
+  // Santa's sleigh every ~26 s
+  const cyc = (t % 26) / 26;
+  if (cyc < 0.5) {
+    const p = cyc / 0.5, sx = W * (1.12 - 1.35 * p), syy = H * (0.25 + 0.07 * Math.sin(p * 6.28));
+    for (let k = 0; k < 4; k++) { const dx = sx - (k + 1) * CW * 6, bob = Math.sin(t * 9 + k) * 2;
+      ['Y', '/', '#', '#', '\\'].forEach((ch, j) => plot(dx + j * CW, syy + bob - (j === 0 ? CH : 0), 20, ch, C.deer)); }
+    ['\\', '_', '#', '#', '#', '/', ')'].forEach((ch, j) => plot(sx + j * CW, syy, 20, ch, C.sleigh));
+    for (let j = 0; j < 46; j++) plot(sx + CW * 7 + j * CW * 1.3, syy + Math.sin(j * 0.35 + t * 3) * 5, 19, j % 3 ? '.' : '*', C.trail);
+  }
+  // snow
+  for (const f of snow) {
+    f.y += 0.35 + f.z * 1.5; f.x += Math.sin(t * 0.7 + f.ph) * 0.45 + 0.15;
+    if (f.y > H) { f.y = -5; f.x = Math.random() * W; } if (f.x > W) f.x = 0;
+    plot(f.x, f.y, f.z > 0.88 ? 30 : -60, f.z > 0.88 ? '*' : f.z > 0.5 ? '+' : '.', C.snow[f.z > 0.88 ? 2 : f.z > 0.5 ? 1 : 0]);
+  }
+  // mirror floor: reflect the rows above the floor line, dimmed and rippling
+  const fr = Math.floor(floorY / CH);
+  for (let r = fr + 1; r < ROWS; r++) {
+    const src = fr - (r - fr); if (src < 0) break;
+    const shift = Math.round(Math.sin(r * 0.9 + t * 2) * 1.2);
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q; if (chb[i] !== undefined) continue;
+      const s = src * COLS + Math.min(COLS - 1, Math.max(0, q + shift));
+      if (chb[s] !== undefined && zb[s] > -100) { chb[i] = chb[s]; cob[i] = cob[s] + 1; }
+    }
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  const buckets = PAL.map(() => []);
+  for (let i = 0; i < chb.length; i++) if (chb[i] !== undefined) buckets[cob[i]].push(i);
+  for (let p = 0; p < PAL.length; p++) {
+    const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (const i of b) ctx.fillText(chb[i], (i % COLS) * CW, Math.floor(i / COLS) * CH);
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

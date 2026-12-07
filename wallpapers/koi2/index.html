@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Koi Yin-Yang II</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02090d; }
+  body { background: radial-gradient(ellipse at 50% 48%, #0c2a30 0%, #061a20 45%, #020a0e 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.6) saturate(1.35); mix-blend-mode: screen; opacity: .75; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Koi Yin-Yang II: a white kohaku and a black-and-gold showa koi chase each other around one circle,
+// always exactly half a turn apart (they never overlap), together drawing a living taijitu in the water.
+// Shaded, scaled bodies with flowing fins, caustic light on the water, lily pads, lotus, drifting petals, ripples.
+const FPS = 22, CW = 6, CH = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, zb, pads, petals, ripples = [];
+
+// palette of base colours, each with 6 brightness steps
+const PAL = [];
+function shades(r, g, b, a = 1) { const base = PAL.length; for (let k = 0; k < 6; k++) { const f = 0.35 + k * 0.13; PAL.push(`rgba(${Math.min(255, r * f) | 0},${Math.min(255, g * f) | 0},${Math.min(255, b * f) | 0},${a})`); } return base; }
+const S = {
+  white: shades(255, 252, 245), red: shades(255, 80, 45), black: shades(70, 78, 92), gold: shades(255, 200, 80),
+  finW: shades(230, 240, 255, .7), finG: shades(255, 210, 120, .7), eye: shades(30, 30, 40),
+  water: shades(70, 170, 190, .35), caustic: shades(140, 230, 240, .55), ink: shades(30, 70, 95, .9), inkL: shades(190, 240, 255, .95),
+  pad: shades(70, 175, 110, .9), padE: shades(140, 230, 160, .95), lotus: shades(255, 140, 200), lotusC: shades(255, 225, 110),
+  petal: shades(255, 185, 210, .9), ripple: shades(150, 225, 245, .45),
+};
+const RAMP = ".:-=+*%#@";
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Array(COLS * ROWS); cob = new Uint16Array(COLS * ROWS); zb = new Float32Array(COLS * ROWS);
+  const m = Math.min(W, H);
+  pads = [[.12, .2, .085, 1], [.88, .17, .07, 0], [.1, .8, .075, 0], [.9, .78, .09, 1], [.77, .5, .05, 0], [.24, .52, .045, 1]]
+    .map(([x, y, r, lotus], i) => ({ x: x * W, y: y * H, r: r * m * 1.4, lotus, notch: i * 1.9 + .6, bob: i }));
+  petals = Array.from({ length: 34 }, () => ({ x: Math.random() * W, y: Math.random() * H, a: Math.random() * 6.3, s: .3 + Math.random() * .7 }));
+}
+function put(q, r, z, ch, col) {
+  if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; if (z < zb[i]) return; zb[i] = z; chb[i] = ch; cob[i] = col;
+}
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5; return s - Math.floor(s); };
+
+// --- koi ---
+const N = 34;
+function spineOf(k, t, R, cx, cy) {
+  const speed = 0.28, phase = t * speed + k * Math.PI;              // exactly opposite on the same circle
+  const len = R * 1.45;                                               // body arc < half the circumference
+  const pts = [];
+  for (let j = 0; j < N; j++) {
+    const u = j / (N - 1);
+    const a = phase - (u * len) / R;
+    const wig = Math.sin(t * 5.2 - u * 6 + k) * Math.pow(u, 1.6) * R * 0.13;
+    const rr = R + wig;
+    pts.push([cx + Math.cos(a) * rr, cy + Math.sin(a) * rr * 0.92]);
+  }
+  return pts;
+}
+const widthAt = u => u < .12 ? .62 + .38 * Math.sin(u / .12 * Math.PI / 2) : u < .8 ? 1 - Math.pow((u - .12) / .68, 1.7) * .78 : .22 - (u - .8) * .6;
+
+function drawKoi(k, t, R, cx, cy) {
+  const sp = spineOf(k, t, R, cx, cy), w0 = R * 0.23;
+  const xs = sp.map(p => p[0]), ys = sp.map(p => p[1]);
+  const pad = w0 * 3.2;
+  const q0 = Math.floor((Math.min(...xs) - pad) / CW), q1 = Math.ceil((Math.max(...xs) + pad) / CW);
+  const r0 = Math.floor((Math.min(...ys) - pad) / CH), r1 = Math.ceil((Math.max(...ys) + pad) / CH);
+  const kohaku = k === 0;
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) {
+    const px = q * CW + CW / 2, py = r * CH + CH / 2;
+    // nearest point on the spine polyline -> (u along body, signed lateral distance d)
+    let best = 1e9, bu = 0, bd = 0;
+    for (let j = 0; j < N - 1; j++) {
+      const [ax, ay] = sp[j], [bx, by] = sp[j + 1], vx = bx - ax, vy = by - ay, l2 = vx * vx + vy * vy;
+      let f = ((px - ax) * vx + (py - ay) * vy) / l2; f = f < 0 ? 0 : f > 1 ? 1 : f;
+      const dx = px - (ax + vx * f), dy = py - (ay + vy * f), dd = dx * dx + dy * dy;
+      if (dd < best) { best = dd; bu = (j + f) / (N - 1); bd = (vx * dy - vy * dx) / Math.sqrt(l2); }
+    }
+    const dist = Math.sqrt(best), w = w0 * widthAt(bu);
+    if (dist < w && bu > 0.001) {
+      const s = bd / w;                                         // -1..1 across the body
+      const shade = Math.sqrt(Math.max(0, 1 - s * s)) * (0.75 + 0.25 * (s < 0 ? 1 : 0.6));
+      const lvl = Math.max(0, Math.min(5, Math.floor(shade * 6)));
+      // colour pattern lives in body space so it moves with the fish
+      const n = Math.sin(bu * 15 + s * 2.2 + k * 4) + Math.sin(bu * 7.3 - s * 3.1 + k) * 0.8;
+      let col;
+      if (kohaku) col = bu < .06 ? S.white : n > 0.55 ? S.red : S.white;
+      else col = bu < .06 ? S.gold : n > 0.9 ? S.gold : n < -0.6 ? S.white : S.black;
+      const scale = (Math.floor(bu * 60) + Math.floor((s + 1) * 3)) % 2 ? ')' : '(';
+      const ch = Math.abs(s) > 0.82 ? (s > 0 ? '\\' : '/') : bu < .05 ? '@' : (lvl > 3 ? scale : RAMP[3 + lvl]);
+      put(q, r, 3 + shade, ch, col + lvl);
+      continue;
+    }
+    // fins: pectoral pair near the head, flowing tail fan
+    const finCol = kohaku ? S.finW : S.finG;
+    if (bu > .14 && bu < .3 && dist < w0 * (2.2 + 0.4 * Math.sin(t * 4 + k)) && dist > w * 0.9) {
+      const along = (bu - .14) / .16;
+      if (dist < w + w0 * 1.6 * (1 - along)) put(q, r, 1, along < .5 ? '~' : '-', finCol + 3);
+    }
+    if (bu > .965) {
+      const [tx, ty] = sp[N - 1], [px2, py2] = sp[N - 4];
+      const ta = Math.atan2(ty - py2, tx - px2), dx = px - tx, dy = py - ty;
+      const rr = Math.hypot(dx, dy), aa = Math.atan2(dy, dx) - ta - Math.sin(t * 5 + k) * 0.4;
+      const ang = Math.atan2(Math.sin(aa), Math.cos(aa));
+      if (rr < w0 * 1.7 && Math.abs(ang) < 0.55 * (0.6 + 0.4 * rr / (w0 * 1.7)) && (Math.abs(Math.sin(ang * 11)) > 0.35 || rr < w0 * 0.5))
+        put(q, r, 1, Math.abs(Math.sin(ang * 9 + rr * 0.2)) > 0.6 ? '|' : ':', finCol + (rr < w0 * 0.9 ? 4 : 2));
+    }
+  }
+  // eyes
+  const [hx, hy] = sp[0], [nx, ny] = sp[2], ha = Math.atan2(hy - ny, hx - nx);
+  for (const side of [-1, 1]) {
+    const ex = hx - Math.cos(ha) * w0 * .45 + Math.cos(ha + side * Math.PI / 2) * w0 * .45;
+    const ey = hy - Math.sin(ha) * w0 * .45 + Math.sin(ha + side * Math.PI / 2) * w0 * .45;
+    put(Math.floor(ex / CW), Math.floor(ey / CH), 9, 'o', S.eye + 1);
+  }
+  return sp[N - 1];
+}
+
+let last = 0, lastRip = [0, 0];
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(undefined); zb.fill(-1e9);
+  const cx = W / 2, cy = H / 2, m = Math.min(W, H), R = m * 0.27;
+
+  // water caustics: bright where two moving interference patterns line up
+  for (let r = 0; r < ROWS; r += 1) for (let q = (r & 1); q < COLS; q += 2) {
+    const x = q * CW * 0.011, y = r * CH * 0.011;
+    const v = Math.sin(x * 2.1 + t * 0.6 + Math.sin(y * 1.7 - t * 0.4)) + Math.sin(y * 2.4 - t * 0.5 + Math.sin(x * 1.3 + t * 0.3));
+    if (v > 1.35) put(q, r, -10, v > 1.7 ? '~' : '-', S.caustic + (v > 1.7 ? 3 : 1));
+    else if (hash(q, r) < 0.02) put(q, r, -11, '.', S.water + 2);
+  }
+  // faint ink taijitu under the fish, slowly turning against their swim
+  const rot = -t * 0.07, Ri = R * 0.66;
+  for (let r = Math.floor((cy - Ri) / CH); r <= Math.ceil((cy + Ri) / CH); r++) for (let q = Math.floor((cx - Ri) / CW); q <= Math.ceil((cx + Ri) / CW); q++) {
+    const dx = q * CW + CW / 2 - cx, dy = (r * CH + CH / 2 - cy) / 0.92, d = Math.hypot(dx, dy);
+    if (d > Ri) continue;
+    const x = dx * Math.cos(rot) - dy * Math.sin(rot), y = dx * Math.sin(rot) + dy * Math.cos(rot);
+    const top = Math.hypot(x, y + Ri / 2), bot = Math.hypot(x, y - Ri / 2);
+    let light = top < Ri / 2 ? false : bot < Ri / 2 ? true : x > 0;
+    const dotT = top < Ri * .14, dotB = bot < Ri * .14;
+    if (dotT) light = true; if (dotB) light = false;
+    const edge = d > Ri - CH * 1.1;
+    if (edge) put(q, r, -5, "O", S.inkL + 5);
+    else if (dotT || dotB) put(q, r, -5, "@", light ? S.inkL + 5 : S.ink + 1);
+    else if (light) put(q, r, -6, hash(r, q) < .5 ? "#" : "%", S.inkL + 3);
+    else put(q, r, -6, hash(q, r) < .5 ? ":" : ".", S.ink + 4);
+  }
+  // lily pads and lotus
+  for (const p of pads) {
+    const bob = Math.sin(t * .6 + p.bob) * 2;
+    for (let r = Math.floor((p.y - p.r) / CH); r <= Math.ceil((p.y + p.r) / CH); r++) for (let q = Math.floor((p.x - p.r) / CW); q <= Math.ceil((p.x + p.r) / CW); q++) {
+      const dx = q * CW - p.x, dy = (r * CH - p.y - bob) / 0.8, d = Math.hypot(dx, dy); if (d > p.r) continue;
+      const a = Math.atan2(dy, dx), da = Math.abs(((a - p.notch) % 6.283 + 9.42) % 6.283 - 3.14);
+      if (da < .25 && d > p.r * .1) continue;
+      const vein = Math.abs(Math.sin((a - p.notch) * 5)) < .15;
+      put(q, r, 0, d > p.r - CW ? 'o' : vein ? '/' : ':', d > p.r - CW ? S.padE + 4 : S.pad + (vein ? 4 : 2));
+    }
+    if (p.lotus) {
+      const L = p.r * .55 * (1 + .05 * Math.sin(t * 1.2 + p.bob));
+      for (let r = Math.floor((p.y - L) / CH); r <= Math.ceil((p.y + L) / CH); r++) for (let q = Math.floor((p.x - L) / CW); q <= Math.ceil((p.x + L) / CW); q++) {
+        const dx = q * CW - p.x, dy = (r * CH - p.y) / .85, d = Math.hypot(dx, dy), a = Math.atan2(dy, dx) + t * .05;
+        if (d < L * .18) { put(q, r, 2, '@', S.lotusC + 5); continue; }
+        const pet = L * (.4 + .6 * Math.abs(Math.cos(a * 4)));
+        if (d < pet) put(q, r, 2, d > pet * .7 ? '*' : '+', S.lotus + (d > pet * .6 ? 4 : 5));
+      }
+    }
+  }
+  // ripples spawned by the tails
+  ripples = ripples.filter(rp => t - rp.t < 3);
+  for (const rp of ripples) {
+    const age = t - rp.t, rad = age * 34, n = Math.max(16, rad * .5 | 0);
+    for (let k = 0; k < n; k++) { const a = k / n * 6.283; put(Math.floor((rp.x + Math.cos(a) * rad) / CW), Math.floor((rp.y + Math.sin(a) * rad * .8) / CH), -2, '~', S.ripple + Math.max(0, 4 - Math.floor(age * 1.6))); }
+  }
+  for (let k = 0; k < 2; k++) {
+    const tail = drawKoi(k, t, R, cx, cy);
+    if (t - lastRip[k] > 1.1) { lastRip[k] = t; ripples.push({ x: tail[0], y: tail[1], t }); }
+  }
+  // petals drifting on the surface
+  for (const p of petals) {
+    p.x += .25 * p.s + Math.sin(t * .4 + p.a) * .2; p.y += .12 * p.s; p.a += .01;
+    if (p.x > W + 10) p.x = -10; if (p.y > H + 10) p.y = -10;
+    put(Math.floor(p.x / CW), Math.floor(p.y / CH), 8, ['*', "'", 'o', '`'][Math.floor(p.a * 2) % 4], S.petal + 3 + Math.floor(p.s * 2));
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  const buckets = PAL.map(() => []);
+  for (let i = 0; i < chb.length; i++) if (chb[i] !== undefined) buckets[cob[i]].push(i);
+  for (let p = 0; p < PAL.length; p++) {
+    const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (const i of b) ctx.fillText(chb[i], (i % COLS) * CW, Math.floor(i / COLS) * CH);
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

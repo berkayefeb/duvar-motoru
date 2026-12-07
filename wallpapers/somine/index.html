@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Şömine Başı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0d0607; }
+  body { background: radial-gradient(ellipse 70% 80% at 50% 62%, #3a1708 0%, #24100c 35%, #150a0d 70%, #0b0609 100%); }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A cosy living room on Christmas Eve, in ASCII: a brick fireplace with a simulated fire, sparks and
+// glowing logs, stockings and a garland on the mantel, a decorated tree with blinking lights and gifts,
+// a window with falling snow and a moon, an armchair with cocoa, and a cat asleep on the rug.
+// Every surface has three light levels and the firelight flickers across the whole room.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const under = document.createElement('canvas'), uctx = under.getContext('2d');   // static soft light layer
+let W, H, DPR, COLS, ROWS, N, S, chb, cob, sch, sco, dch, dco, buckets;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1), a0 = a[3] === undefined ? 1 : a[3], b0 = b[3] === undefined ? 1 : b[3];
+  return P(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, +(a0 + (b0 - a0) * k).toFixed(2)); });
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const putE = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (chb[i]) return; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') put(q + i, r, s[i], col); };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const R = Math.round, rnd = Math.random;
+function glow(x, y, r, rgb, a) { const gr = uctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); uctx.fillStyle = gr; uctx.fillRect(x - r, y - r, r * 2, r * 2); }
+let warm = 40, fq, fr, mr, ow, oh, wx0, wx1, wy0, wy1, glass, lm, dz, heat, fw, fh, sparks, pops, tl, wl, tq, ttop, wsnow, cq, cr, candles, gl, mugq, mugr, wreath;
+
+// lit surfaces: three entries (shadow, normal, firelit); emissive things: three identical entries
+const L3 = (r, g, b) => { P(r * .46, g * .44, b * .6); P(r * .74, g * .7, b * .7); P(Math.min(255, r * 1.1 + 14), Math.min(255, g * 1.02 + 4), b * .9); return PAL.length - 3; };
+const E = (r, g, b, a = 1) => { P(r, g, b, a); P(r, g, b, a); P(r, g, b, a); return PAL.length - 3; };
+const WALL = L3(104, 66, 80), WALL2 = L3(140, 96, 84);
+const FLR = [L3(92, 56, 36), L3(128, 80, 48), L3(165, 108, 64)];
+const BR = [L3(128, 52, 44), L3(152, 64, 48), L3(176, 82, 58)], BACK = L3(70, 30, 26);
+const STONE = [L3(120, 112, 108), L3(165, 155, 148)], MAN = [L3(110, 68, 40), L3(160, 106, 62), L3(196, 140, 86)];
+const FIRE = [[110, 15, 8, .75], [190, 35, 10, .9], [240, 75, 12, 1], [255, 120, 20, 1], [255, 165, 35, 1], [255, 205, 70, 1], [255, 235, 130, 1], [255, 250, 215, 1]].map(k => E(...k));
+const LOG = [L3(70, 40, 26), L3(118, 72, 42)], EMBER = [E(200, 50, 15), E(255, 130, 30)], IRONC = L3(60, 60, 70);
+const TREE = [L3(14, 62, 38), L3(22, 98, 52), L3(36, 136, 66), L3(70, 172, 88)], GAR = L3(235, 190, 80), TRUNK = L3(96, 60, 36);
+const LC = [[255, 70, 60], [255, 210, 70], [90, 200, 255], [255, 110, 220], [120, 255, 140]].map(k => [E(k[0] * .38, k[1] * .38, k[2] * .38), E(k[0], k[1], k[2])]);
+const ORN = [L3(235, 50, 60), L3(250, 200, 70), L3(80, 150, 240), L3(230, 110, 200)];
+const STARC = [E(255, 215, 90), E(255, 245, 170)];
+const RED = L3(215, 42, 48), WHITE = L3(245, 240, 232), GREEN = L3(40, 150, 70), GOLD = L3(240, 190, 70), BLUE = L3(60, 110, 215), PURP = L3(150, 80, 200), TEAL = L3(50, 120, 130), CREAM = L3(225, 205, 165);
+const CUR = [L3(112, 26, 40), L3(160, 40, 52), L3(205, 64, 70)];
+const FRAME = [L3(120, 80, 50), L3(170, 120, 76)];
+const NIGHT = [E(60, 80, 140, .7), E(110, 135, 195, .85), E(175, 195, 235, 1), E(232, 240, 255, 1)];
+const MOON = [E(200, 190, 160), E(240, 228, 190), E(255, 248, 222)], OPINE = E(30, 70, 80), OWIN = E(255, 200, 100);
+const CAT = [L3(186, 100, 40), L3(226, 140, 58), L3(250, 188, 108)], PINK = L3(255, 140, 150), DARK = L3(40, 22, 18);
+const RUGD = L3(96, 34, 48);
+const CHAIR = [L3(34, 84, 92), L3(52, 118, 124), L3(84, 156, 158)];
+const ZC = [E(255, 240, 210, .95), E(255, 230, 200, .65), E(255, 220, 190, .35)], STEAM = [E(230, 225, 230, .6), E(230, 225, 230, .3)];
+const CANDLE = L3(240, 230, 205), CFL = [E(255, 180, 60), E(255, 235, 150)];
+
+const inOpen = (q, r) => { const x = Math.abs(q - fq), y = r - (fr - oh); return y >= 0 && r < fr && x <= (y === 0 ? ow - 5 : y === 1 ? ow - 2 : y === 2 ? ow - 1 : ow); };
+function brick(q, r) { const o = q + (r % 2) * 3 + 600, m = o % 6, n = hash((o / 6) | 0, r); put(q, r, m === 0 ? '[' : m === 5 ? ']' : '_', BR[n < .3 ? 0 : n < .75 ? 1 : 2]); }
+function gift(q, base, w, h, body, rib, pat) {
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const vr = x === (w >> 1) || x === (w >> 1) - 1, hr = y === (h >> 1), lid = y === 0;
+    put(q + x, base - h + 1 + y, vr ? '|' : hr || lid ? '=' : x === 0 ? '[' : x === w - 1 ? ']' : pat[(x + y) % pat.length], vr || hr ? rib : body); }
+  const m = q + (w >> 1) - 1; text(m - 3, base - h, '(_)@@(_)', rib); text(m - 1, base - h - 1, '\\/\\/', rib);
+}
+function stocking(q, r, col, pat, sw) {
+  const rows = ['[%%%%]', '[%%%%]', ' |##| ', ' |##| ', ' |##|_ ', ' |####)', " '---' "];
+  for (let y = 0; y < rows.length; y++) { const o = y > 3 ? sw : 0, s = rows[y];
+    for (let x = 0; x < s.length; x++) { const ch = s[x]; if (ch === ' ') continue; put(q + x + o, r + y, ch === '#' ? pat[(x + y) % pat.length] : ch, y < 2 ? WHITE : col); } }
+  put(q + 2, r - 1, '|', GOLD);
+}
+function chair(cx, b) {
+  const w = R(15 * S), bh = R(12 * S), top = b - R(20 * S);
+  for (let y = 0; y < bh; y++) { const hw = w - 3 - (y === 0 ? 3 : y === 1 ? 1 : 0);
+    for (let x = -hw; x <= hw; x++) put(cx + x, top + y, y === 0 ? '_' : Math.abs(x) === hw ? (x < 0 ? '(' : ')') : (x + 40) % 6 === 0 && y % 3 === 2 ? 'o' : (x + y) % 2 ? ':' : '#', CHAIR[y < 2 || x < -hw + 3 ? 2 : (x + 40) % 6 === 0 && y % 3 === 2 ? 0 : 1]); }
+  for (let y = R(7 * S); y < R(18 * S); y++) for (const sx of [-1, 1]) for (let k = 0; k < 6; k++) { const x = sx * (w - k), top2 = y === R(7 * S);
+    put(cx + x, top + y, top2 ? (k === 0 ? (sx < 0 ? '(' : ')') : '=') : k === 0 || k === 5 ? '|' : '#', CHAIR[top2 ? 2 : k < 2 && sx < 0 ? 2 : 1]); }
+  for (let y = R(11 * S); y < R(18 * S); y++) for (let x = -w + 6; x <= w - 6; x++) { const c0 = y < R(13 * S);
+    put(cx + x, top + y, c0 ? (y === R(11 * S) ? '_' : '=') : y === R(13 * S) ? '-' : (x + 50) % 5 === 0 ? '|' : ':', CHAIR[c0 ? 2 : y === R(13 * S) ? 0 : 1]); }
+  for (const sx of [-1, 1]) { put(cx + sx * (w - 2), top + R(18 * S), 'U', FRAME[1]); put(cx + sx * (w - 3), top + R(18 * S), 'U', FRAME[1]); }
+  // plaid blanket over the right arm
+  for (let y = R(5 * S); y < R(15 * S); y++) for (let x = w - 8; x <= w + 1; x++) put(cx + x, top + y, y === R(15 * S) - 1 ? '"' : (x + y) % 3 === 0 ? '+' : (x % 2 ? '#' : '='), (x + y) % 3 === 0 ? CREAM : y % 4 < 2 ? RED : GREEN);
+}
+
+function build() {
+  fq = R(COLS * .5); fr = R(ROWS * .735); mr = fr - R(36 * S); ow = R(19 * S); oh = R(23 * S);
+  const bw = R(32 * S), mw = R(37 * S), cw = R(27 * S);
+  // wallpaper, wainscot, plank floor
+  for (let r = 0; r < fr - 2; r++) for (let q = 0; q < COLS; q++) { if (q % 8 === 0 && r % 4 === 0) put(q, r, '+', WALL); else if (q % 8 === 4 && r % 4 === 2) put(q, r, '*', WALL); else if (q % 8 === 4 && r % 4 === 0) put(q, r, '.', WALL); }
+  for (let q = 0; q < COLS; q++) { put(q, fr - 2, '=', WALL2); put(q, fr - 1, q % 12 === 0 ? '|' : '_', WALL2); }
+  for (let r = fr; r < ROWS; r++) for (let q = 0; q < COLS; q++) { const pr = (r - fr) % 3, pl = ((r - fr) / 3) | 0, n = hash(q, r);
+    if (pr === 2) put(q, r, '_', FLR[0]); else if (hash((q / 2) | 0, pl * 7) < .035) put(q, r, '|', FLR[0]); else if (n < .3) put(q, r, n < .12 ? '~' : '-', FLR[n < .05 ? 2 : 1]); }
+  // window: night sky, moon, hills and pines outside; frame, sill and curtains inside
+  wx0 = R(COLS * .055); wx1 = R(COLS * .255); wy0 = R(ROWS * .11); wy1 = R(ROWS * .5);
+  glass = new Uint8Array(N);
+  const wm = (wx0 + wx1) >> 1, wh = (wy0 + wy1) >> 1, mq = wx0 + (wx1 - wx0) * .72, mrw = wy0 + (wy1 - wy0) * .26, MR = 5.2 * S;
+  for (let r = wy0; r <= wy1; r++) for (let q = wx0; q <= wx1; q++) { const i = r * COLS + q, n = hash(q, r);
+    chb[i] = 32; glass[i] = 1;
+    const hill = wy1 - 6 * S - Math.sin((q - wx0) * .13) * 2 * S - Math.sin((q - wx0) * .05 + 1) * 2 * S;
+    const d = Math.hypot((q - mq) / ASP, r - mrw) / MR;
+    if (d < 1) { const cr8 = hash((q / 3) | 0, (r / 2) | 0) * .5 + Math.sin(q * .7 + r) * .15; put(q, r, cr8 > .42 ? 'o' : d > .8 ? '#' : '@', MOON[cr8 > .42 ? 0 : d > .75 ? 1 : 2]); }
+    else if (d < 1.7 && n < (1.7 - d) * .5) put(q, r, '.', NIGHT[1]);
+    else if (r >= hill) put(q, r, r - hill < 1 ? '~' : n < .3 ? '-' : n < .6 ? '.' : n < .8 ? '~' : ':', NIGHT[r - hill < 1 ? 3 : n < .3 ? 2 : 1]);
+    else if (n < .025) put(q, r, n < .008 ? '+' : '.', NIGHT[2]); }
+  for (const [px, ph] of [[.16, 9], [.3, 6], [.9, 7]]) { const x = R(wx0 + (wx1 - wx0) * px), b = R(wy1 - 5 * S), h = R(ph * S);
+    for (let y = 0; y < h; y++) { const half = (y * .5) | 0; for (let dx = -half; dx <= half; dx++) put(x + dx, b - h + y, y === 0 ? '^' : '#', y % 3 === 2 || y === 0 ? NIGHT[2] : OPINE); } }
+  text(R(wx0 + (wx1 - wx0) * .5), R(wy1 - 8 * S), '/^\\', NIGHT[2]); text(R(wx0 + (wx1 - wx0) * .5), R(wy1 - 7 * S), '[#]', OWIN);
+  for (let q = wx0; q <= wx1; q++) { const n = hash(q, 77); put(q, wy1, n < .5 ? '@' : '#', NIGHT[3]); if (n < .6) put(q, wy1 - 1, n < .3 ? '%' : '~', NIGHT[3]); }
+  for (let r = wy0 - 1; r <= wy1 + 1; r++) for (let q = wx0 - 2; q <= wx1 + 2; q++) { const edge = q < wx0 || q > wx1 || r < wy0 || r > wy1, mul = Math.abs(q - wm) < 1 || r === wh;
+    if (edge || mul) { put(q, r, edge ? (r < wy0 || r > wy1 ? '=' : '#') : q === wm ? '|' : '=', FRAME[edge ? 1 : 0]); glass[r * COLS + q] = 0; } }
+  for (const [fx, fy, sx, sy] of [[wx0, wy0, 1, 1], [wm + 1, wy0, 1, 1], [wx1, wh + 1, -1, 1], [wm - 1, wh + 1, -1, 1], [wx0, wy1 - 2, 1, -1]])
+    for (let k = 0; k < 5; k++) for (let j = 0; j < 5 - k; j++) if (hash(fx + k, fy + j) < .6) put(fx + sx * k * 2, fy + sy * j, k + j < 2 ? '*' : '.', NIGHT[2]);
+  for (let q = wx0 - 4; q <= wx1 + 4; q++) { put(q, wy1 + 2, '=', FRAME[1]); put(q, wy1 + 3, q % 2 ? '-' : '_', FRAME[0]); }
+  const ct = wy0 - R(4 * S), cb = wy1 + R(8 * S), cwd = R(9 * S);
+  for (const sx of [-1, 1]) for (let r = ct; r <= cb; r++) { const tie = r === R(wy0 + (wy1 - wy0) * .62), wd = cwd - (Math.abs(r - (wy0 + (wy1 - wy0) * .62)) < 6 * S ? R(2.5 * S - Math.abs(r - (wy0 + (wy1 - wy0) * .62)) * .4) : 0);
+    for (let k = 0; k < wd; k++) { const q = sx < 0 ? wx0 - 6 * S + k : wx1 + 6 * S - k, f = ((k + Math.sin(r * .13 + sx) * 1.2 + 40) | 0) % 4;
+      put(R(q), r, tie ? '=' : r === cb ? '"' : '|)|('[f], tie ? GOLD : CUR[f === 1 ? 2 : f === 3 ? 0 : 1]); } }
+  for (let q = R(wx0 - 8 * S); q <= wx1 + 8 * S; q++) { put(q, ct - 2, '=', GOLD); const sc = (q + 50) % 8;
+    for (let y = 0; y < 3; y++) if (y < 2 || (sc > 1 && sc < 6)) put(q, ct - 1 + y, y === 2 ? (sc === 2 ? '\\' : sc === 5 ? '/' : '_') : '#', y === 2 ? GOLD : CUR[y ? 1 : 2]); }
+  put(R(wx0 - 9 * S), ct - 2, 'O', GOLD); put(R(wx1 + 9 * S), ct - 2, 'O', GOLD);
+  glow((wm + .5) * CW, wh * CH, 300 * S, '120,150,255', .13);
+  // armchair and a side table with cocoa and cookies
+  chair(R(COLS * .135), fr + R(8 * S));
+  const tx = R(COLS * .235), ty = fr - R(3 * S);
+  text(tx - 1, ty, '.============.', MAN[2]); text(tx, ty + 1, "'-----,,-----'", MAN[1]);
+  for (let r = ty + 2; r < fr + 6 * S; r++) { put(tx + 6, r, '|', MAN[0]); put(tx + 7, r, '|', MAN[1]); }
+  text(tx + 3, R(fr + 6 * S), '__/||\\__', MAN[1]);
+  mugq = tx + 2; mugr = ty - 3; text(mugq, mugr, '.___.', WHITE); text(mugq, mugr + 1, '|###|)', RED); text(mugq, mugr + 2, '\\___/', RED); text(mugq + 1, mugr + 1, '***', WHITE);
+  text(tx + 8, ty - 1, '(oOo@)', GOLD);
+  // chimney breast, bunting, wreath
+  for (let r = 0; r < mr; r++) for (let q = fq - cw; q <= fq + cw; q++) brick(q, r);
+  for (let r = 0; r < mr; r++) { put(fq - cw - 1, r, '|', STONE[0]); put(fq + cw + 1, r, '|', STONE[0]); }
+  const msg = 'MUTLU*YILLAR', by = R(ROWS * .075);
+  for (let i = 0; i < msg.length; i++) { const u = (i + .5) / msg.length, q = R(fq - 35 * S + u * 70 * S), r = R(by + 3 * S * 4 * u * (1 - u)), col = [RED, GREEN, GOLD][i % 3];
+    if (msg[i] === '*') { put(q, r, '*', STARC[1]); continue; }
+    text(q - 2, r, '[   ]', col); put(q, r, msg[i], WHITE); text(q - 1, r + 1, '\\_/', col); }
+  for (let q = R(fq - 37 * S); q <= fq + 37 * S; q++) { const u = (q - (fq - 35 * S)) / (70 * S); const r = R(by - 1 + 3 * S * 4 * u * (1 - u)); if (chb[r * COLS + q] !== 91 && chb[r * COLS + q] !== 93 && !/[A-Z]/.test(CHS[chb[r * COLS + q]])) put(q, r, '-', GOLD); }
+  const wr = R(mr - 14 * S), WR = 9 * S; wreath = [];
+  for (let r = R(wr - WR / ASP - 1); r <= wr + WR / ASP + 1; r++) for (let q = R(fq - WR - 1); q <= fq + WR + 1; q++) { const d = Math.hypot(q - fq, (r - wr) * ASP) / WR, n = hash(q, r);
+    if (d > .52 && d < 1.02) { put(q, r, n < .3 ? '@' : n < .6 ? '#' : n < .8 ? '*' : '&', TREE[n < .25 ? 1 : n < .7 ? 2 : 3]); if (n > .93) put(q, r, 'o', RED); else if (hash(r, q) > .93) wreath.push({ q, r, k: wreath.length }); } }
+  text(fq - 3, R(wr + WR / ASP), '(_)@(_)', RED); text(fq - 2, R(wr + WR / ASP) + 1, '/| |\\', RED);
+  // fireplace: brick surround, dark arched opening, stone hearth, wooden mantel
+  for (let r = mr + 2; r < fr; r++) for (let q = fq - bw; q <= fq + bw; q++) { if (!inOpen(q, r)) { brick(q, r); continue; }
+    const n = hash(q, r); chb[r * COLS + q] = 32; if (n < .22) put(q, r, n < .1 ? '_' : n < .16 ? '[' : ']', BACK); }
+  for (let r = fr - oh - 1; r < fr; r++) for (let q = fq - ow - 2; q <= fq + ow + 2; q++) if (!inOpen(q, r) && (inOpen(q - 1, r) || inOpen(q + 1, r) || inOpen(q, r + 1) || inOpen(q - 2, r) || inOpen(q + 2, r)))
+    put(q, r, inOpen(q, r + 1) ? '=' : '#', STONE[inOpen(q, r + 1) ? 1 : 0]);
+  for (let q = fq - bw - 6; q <= fq + bw + 6; q++) { put(q, fr, '=', STONE[1]); put(q, fr + 1, (q + 100) % 9 === 0 ? '|' : '_', STONE[0]); }
+  for (let q = fq - mw; q <= fq + mw; q++) { put(q, mr, '=', MAN[2]); put(q, mr + 1, Math.abs(q - fq) === mw ? '|' : '#', MAN[1]); if (Math.abs(q - fq) < mw - 1) put(q, mr + 2, Math.abs(Math.abs(q - fq) - bw) < 2 ? 'V' : '-', MAN[0]); }
+  // mantel garland, candles, a small clock
+  gl = [];
+  for (let q = fq - mw + 2; q <= fq + mw - 2; q++) { const u = ((q - fq + mw) % 18) / 18, dip = R(Math.sin(u * Math.PI) * 1.6), n = hash(q, 3);
+    put(q, mr + 1 + dip, n < .35 ? '*' : n < .7 ? '&' : '~', TREE[n < .3 ? 2 : 3]); if (n > .55 && dip < 2) put(q, mr + 2 + dip, n < .8 ? '^' : '*', TREE[1]);
+    if (q % 5 === 0) put(q, mr + 1 + dip, 'o', RED); if (q % 5 === 2) gl.push({ q, r: mr + 2 + dip, k: gl.length }); }
+  candles = [];
+  for (const cx of [-33, -28, 28, 33]) { const q = fq + R(cx * S), hh = 3 + (Math.abs(cx) === 28 ? 1 : 0); for (let y = 1; y <= hh; y++) { put(q, mr - y, '[', CANDLE); put(q + 1, mr - y, ']', CANDLE); } candles.push({ q, r: mr - hh - 1 }); }
+  text(fq - 4, mr - 4, '.-"""-.', GOLD); text(fq - 5, mr - 3, '/ \\ |   \\', GOLD); text(fq - 5, mr - 2, '|   o   |', GOLD); text(fq - 5, mr - 1, "'._____.'", GOLD);
+  // rug
+  const rq = fq - R(2 * S), rr = fr + R(12.5 * S), RX = 52 * S, RY = 7.2 * S;
+  for (let r = R(rr - RY); r <= rr + RY; r++) for (let q = R(rq - RX - 2); q <= rq + RX + 2; q++) { const d = Math.hypot((q - rq) / RX, (r - rr) / RY);
+    if (d > 1.03) continue; if (d > 1) { if (q % 2) put(q, r, '"', CREAM); continue; }
+    if (d > .88) put(q, r, '%', RED); else if (d > .76) put(q, r, (q + r) % 2 ? '=' : '~', CREAM); else if (d > .68) put(q, r, '#', RED);
+    else put(q, r, (q + r * 3) % 12 === 0 ? '+' : (q + r * 2) % 4 === 1 ? ':' : '.', (q + r * 3) % 12 === 0 ? CREAM : RUGD); }
+  cq = fq - R(2 * S); cr = fr + R(11 * S);
+  // christmas tree with garlands and baubles (lights and star are animated)
+  tq = R(COLS * .835); const tb = fr + R(6 * S), th = R(55 * S), tmw = 25 * S; ttop = tb - th; tl = [];
+  for (let y = 0; y < th; y++) { const tier = R(9 * S), saw = (y % tier) / tier, half = R(tmw * (y / th) * (.68 + .32 * saw)), r = ttop + y;
+    for (let x = -half; x <= half; x++) { const e = half - Math.abs(x), n = hash(tq + x, y), n2 = hash(x * 1.7 + 9, y * 2.3 + 5);
+      let ch = e === 0 ? (x < 0 ? '/' : '\\') : n < .3 ? '*' : n < .55 ? '^' : n < .75 ? '#' : n < .9 ? '&' : '%', col = TREE[clamp(Math.floor(n * 2 + (saw > .85 ? -.6 : .8) + (x < 0 ? .7 : 0)), 0, 3)];
+      const gp = ((x * .55 + y) % 11 + 11) % 11; if (gp < 1 && e > 0) { ch = '~'; col = GAR; }
+      put(tq + x, r, ch, col);
+      if (e > 0 && n2 < .05) tl.push({ q: tq + x, r, k: tl.length }); else if (e > 1 && n2 > .955) { put(tq + x, r, n < .5 ? 'O' : '@', ORN[(n * 40 | 0) % 4]); if (y > 3) put(tq + x, r - 1, "'", GOLD); } } }
+  for (let y = 0; y < R(4 * S); y++) for (let x = -2; x <= 1; x++) put(tq + x, tb + y, '|', TRUNK);
+  for (let y = 0; y < R(4 * S); y++) for (let x = -6 + y; x <= 5 - y; x++) put(tq + x, tb + R(2 * S) + y, y === 0 ? '=' : x === -6 + y ? '\\' : x === 5 - y ? '/' : '#', y === 0 ? GOLD : RED);
+  glow(tq * CW, (ttop + th * .6) * CH, 330 * S, '255,220,150', .1);
+  // gifts
+  const gb = fr + R(13 * S);
+  gift(tq - R(34 * S), gb - 1, R(13 * S), R(7 * S), RED, GOLD, '#');
+  gift(tq - R(22 * S), gb + 2, R(16 * S), R(9 * S), GREEN, RED, ':x');
+  gift(tq + R(8 * S), gb + 1, R(18 * S), R(10 * S), BLUE, WHITE, '*.');
+  gift(tq + R(22 * S), gb - 3, R(11 * S), R(8 * S), PURP, GOLD, '%');
+  gift(tq - R(7 * S), gb + 4, R(12 * S), R(6 * S), GOLD, RED, 'o.');
+  gift(tq - R(46 * S), gb + 3, R(10 * S), R(5 * S), WHITE, GREEN, '/\\');
+  // light map: distance falloff from the fire, plus a fixed dither so the level edges stay soft
+  lm = new Float32Array(N); dz = new Float32Array(N); const k2 = Math.pow(58 * S, 2);
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) { const dx = q - fq, dy = (r - (fr - 9 * S)) * ASP; lm[r * COLS + q] = 1 / (1 + (dx * dx + dy * dy) / k2); dz[r * COLS + q] = (hash(q, r) - .5) * .09; }
+  fw = R(32 * S); fh = R(17 * S); heat = new Float32Array(fw * (fh + 1)); sparks = []; pops = []; warm = 40;
+  wsnow = Array.from({ length: 90 }, (_, i) => ({ x: wx0 + rnd() * (wx1 - wx0), y: wy0 + rnd() * (wy1 - wy0), z: i % 3, ph: rnd() * 6.3 }));
+}
+
+function draw(t) {
+  const f = .86 + .1 * Math.sin(t * 9.1) + .07 * Math.sin(t * 14.7 + 1) + .05 * Math.sin(t * 23.3 + 2) + (rnd() - .5) * .06;
+  // soft fire glow under the characters
+  const gx = (fq + .5) * CW, gy = (fr - 8 * S) * CH, gr = ctx.createRadialGradient(gx, gy, 0, gx, gy, 520 * S);
+  gr.addColorStop(0, `rgba(255,140,40,${(.3 * f).toFixed(3)})`); gr.addColorStop(.4, `rgba(255,110,30,${(.1 * f).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,100,30,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  // snow outside the window
+  for (const s of wsnow) { s.y += .1 + s.z * .07; s.x += Math.sin(t * .8 + s.ph) * .06 + .03; if (s.y > wy1 - 1) { s.y = wy0; s.x = wx0 + rnd() * (wx1 - wx0); } if (s.x > wx1) s.x = wx0;
+    const i = (s.y | 0) * COLS + (s.x | 0); if (glass[i]) { chb[i] = s.z === 2 ? 42 : 46; cob[i] = NIGHT[1 + s.z]; } }
+  // fire: heat rises from a hot bed, cools and wanders sideways
+  const half = fw / 2;
+  for (let it = warm; it > 0; it--) {
+  for (let x = 0; x < fw; x++) { const p = 1 - Math.pow(Math.abs(x - half + .5) / half, 2.2); heat[fh * fw + x] = p * (.72 + rnd() * .45) * (.9 + .1 * f); }
+  for (let y = 0; y < fh; y++) for (let x = 0; x < fw; x++) { const sx = clamp(x + ((rnd() * 3) | 0) - 1 + (rnd() < .18 ? (x < half ? 1 : -1) : 0), 0, fw - 1);
+    heat[y * fw + x] = Math.max(0, heat[(y + 1) * fw + sx] - rnd() * 1.95 / fh); }
+  } warm = 1;
+  const fx0 = fq - (fw >> 1), fy0 = fr - 2 - fh;
+  for (let y = 0; y < fh; y++) for (let x = 0; x < fw; x++) { const v = heat[y * fw + x]; if (v < .07) continue; const q = fx0 + x, r = fy0 + y; if (!inOpen(q, r)) continue;
+    put(q, r, '.:^*)(#%@'[Math.min(8, v * 9.5 | 0)], FIRE[Math.min(7, v * 8.6 | 0)]); }
+  // logs, embers and andirons in front of the flames
+  for (let x = -R(13 * S); x <= R(13 * S); x++) { const e = hash(x, (t * 4) | 0) < .22, e2 = hash(x + 9, (t * 3) | 0) < .3, end = Math.abs(x) >= R(13 * S) - 1;
+    put(fq + x, fr - 1, end ? (x < 0 ? '(' : ')') : e ? '*' : x % 4 === 0 ? '=' : '#', e ? EMBER[1] : LOG[x % 3 === 0 ? 1 : 0]);
+    if (Math.abs(x) < R(10 * S)) put(fq + x + 2, fr - 2, Math.abs(x) >= R(10 * S) - 1 ? (x < 0 ? '(' : ')') : e2 ? '%' : '=', e2 ? EMBER[hash(x, 5) < .5 ? 1 : 0] : LOG[x % 2 ? 1 : 0]); }
+  for (const sx of [-1, 1]) for (let y = 1; y <= 5; y++) put(fq + sx * R(15 * S), fr - y, y === 5 ? 'o' : '|', IRONC);
+  // sparks rise inside the opening; now and then one pops out onto the hearth
+  if (rnd() < .5) sparks.push({ x: fq + (rnd() - .5) * 18 * S, y: fr - 6 * S - rnd() * 6 * S, vx: (rnd() - .5) * .4, vy: -(.25 + rnd() * .5), life: 0, max: 14 + rnd() * 26 });
+  if (rnd() < .035) pops.push({ x: fq + (rnd() - .5) * 14 * S, y: fr - 4, vx: (rnd() - .5) * 1.5, vy: -(.5 + rnd() * .6), life: 0, max: 26 + rnd() * 14 });
+  let n = 0;
+  for (const s of sparks) { s.life++; s.x += s.vx; s.y += s.vy; s.vx += (rnd() - .5) * .12; if (s.life >= s.max) continue; sparks[n++] = s;
+    if (inOpen(R(s.x), R(s.y))) put(R(s.x), R(s.y), s.life < s.max * .5 ? '*' : s.life < s.max * .8 ? "'" : '.', FIRE[s.life < s.max * .4 ? 7 : s.life < s.max * .75 ? 5 : 3]); }
+  sparks.length = n; n = 0;
+  for (const s of pops) { s.life++; s.x += s.vx; s.y += s.vy; s.vy += .07; s.vx *= .97; if (s.y > fr + 2) { s.y = fr + 2; s.vy = 0; s.vx = 0; } if (s.life >= s.max) continue; pops[n++] = s;
+    put(R(s.x), R(s.y), s.life < 12 ? '*' : '.', FIRE[s.life < 10 ? 7 : s.life < 20 ? 5 : 2]); }
+  pops.length = n;
+  // stockings sway a little
+  [[-25, RED, '#x'], [-8, GREEN, '#o'], [5, BLUE, '*#'], [22, RED, '=#']].forEach(([x, col, pat], i) => stocking(fq + R(x * S), mr + 3 + (Math.abs(x) < 10 ? 1 : 0), col, pat, Math.sin(t * 1.1 + i * 1.7) > .75 ? 1 : 0));
+  // candle flames, garland and wreath lights
+  for (const k of candles) { const fl = Math.sin(t * 12 + k.q) + Math.sin(t * 7.1 + k.q * 2); put(k.q + (fl > 1.2 ? 1 : 0), k.r, fl > .3 ? '(' : ')', CFL[fl > -.4 ? 1 : 0]); put(k.q + (fl < -1.2 ? 1 : 0), k.r - 1, fl > 0 ? "'" : '.', CFL[0]); }
+  for (const l of gl) { const on = Math.sin(t * 2.4 + l.k * 2.1) > -.2; put(l.q, l.r, on ? '@' : 'o', LC[l.k % 5][on ? 1 : 0]); }
+  for (const l of wreath) { const on = Math.sin(t * 1.7 + l.k * 1.3) > 0; put(l.q, l.r, on ? '*' : '.', LC[(l.k + 1) % 5][on ? 1 : 0]); }
+  // tree lights: four phases chasing each other, plus a pulsing star
+  const mode = (t / 9 | 0) % 3;
+  for (const l of tl) { const g4 = l.k % 4, on = mode === 0 ? Math.sin(t * 2.6 - g4 * 1.57) > -.25 : mode === 1 ? ((t * 2.5 | 0) + g4) % 4 < 2 : hash(l.k, (t * 3) | 0) > .35;
+    put(l.q, l.r, on ? '@' : 'o', LC[l.k % 5][on ? 1 : 0]); }
+  const sp = Math.sin(t * 3) * .5 + .5, sr = ttop - 2;
+  text(tq - 1, sr, '/@\\', STARC[1]); text(tq - 2, sr + 1, '<@@@>', STARC[1]); text(tq - 1, sr + 2, '\\@/', STARC[1]); put(tq, sr - 1, 'A', STARC[1]);
+  if (sp > .3) { put(tq, sr - 2, '|', STARC[0]); put(tq - 4, sr + 1, '-', STARC[0]); put(tq + 4, sr + 1, '-', STARC[0]); put(tq - 3, sr - 1, '\\', STARC[0]); put(tq + 3, sr - 1, '/', STARC[0]); put(tq - 3, sr + 3, '/', STARC[0]); put(tq + 3, sr + 3, '\\', STARC[0]); }
+  if (sp > .75) { put(tq, sr - 3, '.', STARC[0]); put(tq - 6, sr + 1, '.', STARC[0]); put(tq + 6, sr + 1, '.', STARC[0]); put(tq - 5, sr - 2, '.', STARC[0]); put(tq + 5, sr - 2, '.', STARC[0]); }
+  // cocoa steam
+  for (let k = 0; k < 3; k++) { const p = (t * .35 + k / 3) % 1, y = mugr - 1 - p * 5; put(mugq + 1 + k + R(Math.sin(t * 1.5 + k * 2 + p * 5)), R(y), p < .5 ? ')' : '(', STEAM[p < .55 ? 0 : 1]); }
+  // the cat: curled up, breathing, tail tip twitching
+  const br = Math.sin(t * 1.25) * .5 + .5, rx = 18 * S, ry = (4.2 + br * .8) * S, lo = 3.6 * S;
+  for (let r = R(cr - ry - 1); r <= cr + lo + 1; r++) for (let q = R(cq - rx - 2); q <= cq + rx + 2; q++) { const dx = (q - cq) / rx, dy = r <= cr ? (r - cr) / ry : (r - cr) / lo, d = dx * dx + dy * dy;
+    if (d > 1.22) continue; if (d > 1) { put(q, r, ' ', DARK); continue; }
+    const st = Math.sin(q * .8 + dy * 2.4) > .78 && dy < .5;
+    put(q, r, st ? '%' : d > .74 && dy < 0 ? '@' : '#', CAT[st ? 0 : dy < -.4 ? 2 : 1]); }
+  const hq = cq - R(15 * S), hy = cr + R(1 * S), hrx = 7 * S, hry = 3.1 * S, et = R(hy - hry) - 1;
+  for (let r = R(hy - hry - 1); r <= hy + hry + 1; r++) for (let q = R(hq - hrx - 2); q <= hq + hrx + 2; q++) { const dx = (q - hq) / hrx, dy = (r - hy) / hry, d = dx * dx + dy * dy;
+    if (d > 1.5) continue; if (d > 1) { if (r >= et + 1) put(q, r, ' ', DARK); continue; }
+    put(q, r, dy < -.35 && Math.abs(dx) < .45 && (q & 1) ? '|' : '@', dy < -.35 && Math.abs(dx) < .45 && (q & 1) ? CAT[0] : dy > .25 && Math.abs(dx) < .5 ? WHITE : CAT[2]); }
+  for (const ex of [-5, 2]) { text(hq + ex, et - 1, ' /\\ ', CAT[1]); text(hq + ex, et, '/##\\', CAT[1]); put(hq + ex + 1, et, '^', PINK); put(hq + ex + 2, et, '^', PINK); }
+  text(hq - 4, hy, '\\_/', DARK); text(hq + 2, hy, '\\_/', DARK); put(hq, hy + 1, 'v', PINK); text(hq - 1, hy + 2, '\'-\'', DARK);
+  text(hq - 12, hy + 1, '==--', WHITE); text(hq + 9, hy + 1, '--==', WHITE);
+  text(hq - 5, R(hy + hry) + 1, '(uu)', WHITE); text(hq + 2, R(hy + hry) + 1, '(uu)', WHITE);
+  const tw = Math.sin(t * .8) > .9 || Math.sin(t * 2.3) > .97, tlq = cq + R(17 * S), trr = cr + R(lo);
+  for (let k = 0; k < R(24 * S); k++) { const tip = k > R(20 * S), y = trr + (k < 2 ? -1 : 0) - (tw && k > R(18 * S) ? 1 : 0); put(tlq - k, y, tip ? '=' : '#', tip ? WHITE : CAT[k % 4 === 0 ? 0 : 2]); put(tlq - k, y + 1, tip ? '"' : '~', tip ? WHITE : CAT[1]); }
+  for (let i = 0; i < 3; i++) { const p = (t * .4) % 1; put(hq + 4 + i * 3 + R(Math.sin(t * .9 + i) * .8), R(et - 2 - i * 2.2 - p * 2.2), i ? 'Z' : 'z', ZC[i === 2 ? (p > .5 ? 2 : 1) : i]); }
+  // apply the light level: each cell picks shadow / normal / firelit from the flickering light map
+  for (let i = 0; i < N; i++) if (chb[i] > 32) { const v = lm[i] * f + dz[i]; cob[i] += v > .56 ? 2 : v > .25 ? 1 : 0; }
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  under.width = Math.ceil(W / 2); under.height = Math.ceil(H / 2); uctx.setTransform(.5, 0, 0, .5, 0, 0);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS; S = ROWS / 90;
+  dch = new Uint8Array(N); dco = new Uint16Array(N); sch = new Uint8Array(N); sco = new Uint16Array(N);
+  buckets = PAL.map(() => []);
+  chb = sch; cob = sco; build(); chb = dch; cob = dco;      // static layer is drawn once, copied every frame
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.set(sch); cob.set(sco);
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(under, 0, 0, W, H);
+  draw(t);
+  for (let p = 0; p < buckets.length; p++) buckets[p].length = 0;
+  for (let i = 0; i < N; i++) if (chb[i] > 32) buckets[cob[i]].push(i);
+  for (let p = 0; p < buckets.length; p++) { const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

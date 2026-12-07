@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kuzey Işıkları</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #01040a; }
+  body { background: linear-gradient(180deg, #020611 0%, #051226 45%, #071a2c 62%, #030a14 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.8) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Northern lights over a mountain lake, in ASCII: rippling aurora curtains with vertical rays,
+// layered snowy peaks, a still lake mirroring it all, a lakeside cabin with smoke, a campfire with
+// sparks, twinkling stars and the occasional shooting star.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, ridges, stars, sparks, smoke, lake;
+
+const PAL = []; const pal = s => (PAL.push(s, s.replace(/[\d.]+\)$/, m => (parseFloat(m) * 0.3).toFixed(3) + ')')), PAL.length - 2);
+const AUR = []; // green -> teal -> violet -> pink, 4 intensities each
+[[60, 255, 150], [60, 230, 210], [130, 120, 255], [220, 100, 230]].forEach(([r, g, b]) => { for (let k = 1; k <= 4; k++) AUR.push(pal(`rgba(${r},${g},${b},${Math.min(1, 0.3 * k).toFixed(2)})`)); });
+const STAR = [pal('rgba(200,215,255,0.4)'), pal('rgba(235,240,255,0.9)')];
+const MTN = [pal("rgba(75,100,150,0.55)"), pal("rgba(50,70,110,0.85)"), pal("rgba(28,40,64,1)")], SNOWC = pal("rgba(220,235,255,0.55)");
+const CABIN = pal('rgba(90,60,45,1)'), WINDOW = pal('rgba(255,190,90,1)'), SMOKE = pal('rgba(170,180,200,0.25)');
+const FIRE = [pal('rgba(255,70,30,1)'), pal('rgba(255,150,40,1)'), pal('rgba(255,230,120,1)')], SPARK = pal('rgba(255,200,90,0.9)');
+const SHORE = pal('rgba(110,130,170,0.35)'), METEOR = pal('rgba(240,250,255,0.95)');
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Array(COLS * ROWS); cob = new Uint16Array(COLS * ROWS);
+  lake = Math.floor(ROWS * 0.66);
+  // ridge heights (in rows) for three mountain layers
+  ridges = [0, 1, 2].map(L => { const arr = []; const ph = L * 1.7;
+    for (let q = 0; q < COLS; q++) { const x = q / COLS;
+      const h = (0.12 + L * 0.05) + 0.1 * Math.sin(x * (5 + L) + ph) + 0.05 * Math.sin(x * (17 + L * 5) + ph * 2) + 0.025 * Math.sin(x * 47 + ph);
+      arr.push(lake - Math.floor(h * ROWS * (1.1 - L * 0.25))); }
+    return arr; });
+  stars = Array.from({ length: 380 }, () => ({ q: Math.floor(Math.random() * COLS), r: Math.floor(Math.random() * lake * 0.8), ph: Math.random() * 6.3, b: Math.random() }));
+  sparks = []; smoke = [];
+}
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+
+let last = 0, meteor = null;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(undefined);
+
+  for (const s of stars) { const tw = Math.sin(t * (1 + s.b * 2) + s.ph); if (tw > -0.4) put(s.q, s.r, s.b > 0.85 && tw > 0.6 ? '*' : '.', STAR[s.b > 0.85 ? 1 : 0]); }
+  // shooting star now and then
+  if (!meteor && Math.random() < 0.006) meteor = { q: Math.random() * COLS * 0.7 + COLS * 0.2, r: Math.random() * lake * 0.3, life: 0 };
+  if (meteor) { meteor.life++; for (let k = 0; k < 10; k++) put(Math.floor(meteor.q - meteor.life * 2.2 + k * 1.5), Math.floor(meteor.r + meteor.life * 0.9 - k * 0.6), k === 0 ? '*' : '-', k < 3 ? METEOR : STAR[0]); if (meteor.life > 22) meteor = null; }
+
+  // aurora: two curtains; each column has a wavy base line and rays reaching up
+  for (let band = 0; band < 2; band++) for (let q = 0; q < COLS; q++) {
+    const x = q / COLS;
+    const base = lake * (0.42 + band * 0.12) + Math.sin(x * 6 + t * 0.22 + band * 2) * lake * 0.08 + Math.sin(x * 15 - t * 0.35) * lake * 0.03;
+    const ray = 0.5 + 0.5 * Math.sin(q * 0.35 + Math.sin(q * 0.05 + t * 0.4) * 4 + t * 1.3);
+    const strength = 1.5 * (0.35 + 0.65 * ray) * (0.6 + 0.4 * Math.sin(x * 3 + t * 0.15 + band)) * (band ? 0.75 : 1);
+    const height = lake * (0.22 + 0.18 * ray);
+    for (let k = 0; k < height; k++) {
+      const r = Math.floor(base - k); if (r < 0) break;
+      const f = k / height;                              // 0 at the bottom edge, 1 at the top
+      const I = strength * (f < 0.08 ? f / 0.08 : Math.pow(1 - f, 1.3));
+      if (I < 0.07) continue;
+      const hue = Math.min(3, Math.floor(f * 3.2 + band * 0.6));
+      const lvl = Math.min(3, Math.floor(I * 5));
+      put(q, r, lvl > 2 ? "|" : lvl > 1 ? "!" : lvl ? ":" : ".", AUR[hue * 4 + lvl]);
+    }
+  }
+  // mountains, back to front, with snowy caps
+  ridges.forEach((rg, L) => {
+    for (let q = 0; q < COLS; q++) for (let r = rg[q]; r < lake; r++) {
+      const cap = r - rg[q] < 1 + L && L > 0;
+      const slope = q > 0 ? rg[q] - rg[q - 1] : 0;
+      put(q, r, r === rg[q] ? (slope > 0 ? '\\' : slope < 0 ? '/' : '^') : cap ? '*' : (L === 2 ? '#' : ':'), cap ? SNOWC : MTN[L]);
+    }
+  });
+  // cabin with a warm window and rising smoke
+  const cq = Math.floor(COLS * 0.22), cr = lake - 1;
+  for (let y = 0; y < 6; y++) for (let x = 0; x < 14; x++) { const w = (x === 3 || x === 4 || x === 9 || x === 10) && (y === 2 || y === 3); put(cq + x, cr - y, w ? "#" : (x === 0 || x === 13 ? "|" : "="), w ? WINDOW : CABIN); }
+  for (let x = -2; x < 16; x++) { const hh = Math.max(0, 7 - Math.abs(x - 6.5)); for (let y = 0; y <= hh; y++) put(cq + x, cr - 6 - y, y === Math.floor(hh) ? "^" : "#", y === Math.floor(hh) ? SNOWC : CABIN); }
+  if (Math.random() < 0.3) smoke.push({ x: cq + 11, y: cr - 11, life: 0 });
+  smoke = smoke.filter(s => (s.life++, s.y -= 0.25, s.x += 0.15 + Math.sin(t + s.life * 0.1) * 0.1, s.life < 60));
+  for (const s of smoke) put(Math.floor(s.x), Math.floor(s.y), s.life < 20 ? 'o' : '.', SMOKE);
+  // campfire with sparks
+  const fq = Math.floor(COLS * 0.62), fr = lake - 1;
+  for (let k = 0; k < 24; k++) {
+    const h = Math.abs(Math.sin(t * 9 + k * 1.7)) * 6 * (1 - Math.abs(k - 11.5) / 12);
+    for (let y = 0; y < h; y++) put(fq + Math.floor(k / 3), fr - y, y > h - 1 ? "'" : y > 1 ? '^' : 'A', FIRE[Math.min(2, Math.floor(y))]);
+  }
+  put(fq - 1, fr, '=', CABIN); put(fq + 6, fr, '=', CABIN);
+  if (Math.random() < 0.6) sparks.push({ x: fq + 3, y: fr - 3, vx: (Math.random() - 0.5) * 0.4, life: 0 });
+  sparks = sparks.filter(s => (s.life++, s.y -= 0.35, s.x += s.vx + Math.sin(t * 3 + s.life) * 0.1, s.life < 26));
+  for (const s of sparks) put(Math.floor(s.x), Math.floor(s.y), s.life < 10 ? '*' : '.', SPARK);
+
+  // lake: mirror everything above with gentle horizontal ripples and dimmed colours
+  for (let q = 0; q < COLS; q++) put(q, lake, '~', SHORE);
+  for (let r = lake + 1; r < ROWS; r++) {
+    const src = lake - (r - lake) * 1.15 | 0; if (src < 0) break;
+    const amp = 0.6 + (r - lake) * 0.06;
+    for (let q = 0; q < COLS; q++) {
+      const sh = Math.round(Math.sin(r * 0.8 + t * 1.6 + q * 0.03) * amp);
+      const s = src * COLS + Math.min(COLS - 1, Math.max(0, q + sh));
+      if (chb[s] === undefined) continue;
+      put(q, r, (r + q) % 5 === 0 ? '~' : chb[s], cob[s] + 1);
+    }
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  const buckets = PAL.map(() => []);
+  for (let i = 0; i < chb.length; i++) if (chb[i] !== undefined) buckets[cob[i]].push(i);
+  for (let p = 0; p < PAL.length; p++) {
+    const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (const i of b) ctx.fillText(chb[i], (i % COLS) * CW, Math.floor(i / COLS) * CH);
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

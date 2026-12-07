@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Dokuz Kuyruklu Tilki</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  body { background: linear-gradient(180deg, #03040f 0%, #070a24 30%, #0e1540 60%, #17215a 85%, #1e2a68 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A nine-tailed spirit fox sitting on the ridge of a shrine roof in front of a giant moon, in ASCII:
+// the nine tails fan out behind it and each sways on its own rhythm, the fox breathes, turns its head and
+// flicks an ear, blue foxfire flames drift around it, paper lanterns sway under the eaves beside a red
+// torii and a stone lantern, and thin clouds and mist slide past.
+
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, SC, chb, cob, mask;
+const PAL = [], FILL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const RAMP = (a, b, n, al = 1) => { const o = []; for (let k = 0; k < n; k++) { const u = n > 1 ? k / (n - 1) : 0; o.push(P(Math.round(a[0] + (b[0] - a[0]) * u), Math.round(a[1] + (b[1] - a[1]) * u), Math.round(a[2] + (b[2] - a[2]) * u), al)); } return o; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const pput = (x, y, ch, col) => put(Math.floor(x / CW), Math.floor(y / CH), ch, col);
+
+// --- shape rasterisers: each fills a smooth vector underlay (FILL[id]) and marks the cell mask with id ---
+let bq0, bq1, br0, br1;
+const begin = () => { bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1; };
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+  if (FILL[id]) { const l = Math.sqrt(L), nx = -dy / l, ny = dx / l; ctx.fillStyle = FILL[id];
+    ctx.beginPath(); ctx.arc(x1, y1, r1, 0, 6.2832); ctx.fill(); ctx.beginPath(); ctx.arc(x2, y2, r2, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x1 + nx * r1, y1 + ny * r1); ctx.lineTo(x2 + nx * r2, y2 + ny * r2); ctx.lineTo(x2 - nx * r2, y2 - ny * r2); ctx.lineTo(x1 - nx * r1, y1 - ny * r1); ctx.fill(); }
+}
+const px_ = new Float32Array(40), py_ = new Float32Array(40);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+  if (FILL[id]) { ctx.fillStyle = FILL[id]; ctx.beginPath(); ctx.moveTo(px_[0], py_[0]); for (let k = 1; k < n; k++) ctx.lineTo(px_[k], py_[k]); ctx.fill(); }
+}
+function ell(cx, cy, rx, ry, id) {
+  const q0 = Math.max(0, Math.floor((cx - rx) / CW)), q1 = Math.min(COLS - 1, Math.floor((cx + rx) / CW)), r0 = Math.max(0, Math.floor((cy - ry) / CH)), r1 = Math.min(ROWS - 1, Math.floor((cy + ry) / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = ((q + 0.5) * CW - cx) / rx, y = ((r + 0.5) * CH - cy) / ry; if (x * x + y * y < 1) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+  if (FILL[id]) { ctx.fillStyle = FILL[id]; ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, 6.2832); ctx.fill(); }
+}
+// turn the mask into characters: fn(i, q, r, id, up, dn, lf, rt) with edge flags, then clear it
+function shade(fn) {
+  if (bq1 < 0) return; const C = COLS;
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) { const i = r * C + q, id = mask[i]; if (!id) continue;
+    fn(i, q, r, id, r === 0 || mask[i - C] !== id, r === ROWS - 1 || mask[i + C] !== id, q === 0 || mask[i - 1] !== id, q === C - 1 || mask[i + 1] !== id); }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+  begin();
+}
+function line(x1, y1, x2, y2, col, chr) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = chr || (a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '-' : sl ? '/' : '\\');
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+// --- static layers: characters plus a solid cell-resolution underlay, built once per resize ---
+function mkLayer() { const cv = document.createElement('canvas'); cv.width = COLS; cv.height = ROWS; const x = cv.getContext('2d'); return { cv, x, im: x.createImageData(COLS, ROWS), ch: new Array(N), co: new Uint8Array(N), idx: null }; }
+function LS(L, q, r, ch, col, R, G, B, A) { if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; const i = r * COLS + q; L.ch[i] = ch; L.co[i] = col;
+  if (R !== undefined) { const d = L.im.data; d[i * 4] = R; d[i * 4 + 1] = G; d[i * 4 + 2] = B; d[i * 4 + 3] = A === undefined ? 255 : A; } }
+function LDone(L) { L.x.putImageData(L.im, 0, 0); const a = []; for (let i = 0; i < N; i++) if (L.ch[i] !== undefined) a.push(i); L.idx = new Int32Array(a); }
+function LDraw(L) { ctx.imageSmoothingEnabled = false; ctx.drawImage(L.cv, 0, 0, COLS * CW, ROWS * CH); ctx.imageSmoothingEnabled = true; const a = L.idx; for (let k = 0; k < a.length; k++) { const i = a[k]; chb[i] = L.ch[i]; cob[i] = L.co[i]; } }
+// drifting cloud band (three octaves of sine noise, bright rim on the upper edge)
+let prevD;
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp, ramp2, lx, ly, lr2) {
+  prevD.fill(0); const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15), dy = (r + 0.5) * CH - ly;
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      let lvl = Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0)), rp = ramp;
+      if (ramp2) { const dx = (q + 0.5) * CW - lx; if (Math.exp(-(dx * dx + dy * dy) / lr2) > 0.3) { rp = ramp2; } }
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = rp[lvl];
+    } }
+}
+const BK = [];
+function flush() {
+  const C = COLS; while (BK.length < PAL.length) BK.push([]);
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) { const b = BK[p]; if (!b.length) continue; ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); } }
+  chb.fill(undefined);
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight; SC = Math.min(W / 1512, H / 982);
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); mask = new Uint8Array(N); prevD = new Float32Array(COLS); begin();
+  build();
+}
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;   // optional time offset (?t=seconds) for previewing
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 20 + T0, dt = Math.min(0.1, Math.max(0, t - tPrev)); tPrev = t;
+  ctx.clearRect(0, 0, W, H);
+  draw(t, dt);
+  flush();
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+const STAR = [P(140, 150, 210, .5), P(200, 210, 255, .8), P(255, 255, 255)];
+const MOON = [P(255, 251, 228), P(248, 238, 204), P(230, 218, 186), P(204, 194, 176), P(170, 166, 170)];
+const HILL = [P(34, 44, 96), P(56, 72, 136)];
+const CLD = [P(60, 72, 140, .5), P(92, 108, 176, .65), P(132, 148, 208, .8), P(180, 194, 236, .9), P(232, 238, 255)];
+const TILE = [P(40, 52, 108), P(62, 80, 146), P(96, 120, 190), P(150, 176, 236), P(214, 230, 255)];
+const WOOD = [P(120, 36, 40), P(190, 56, 50), P(255, 110, 84)], SHOJI = [P(150, 84, 44), P(214, 140, 66), P(255, 200, 110)];
+const TORII = [P(150, 30, 40), P(226, 60, 54), P(255, 130, 100)], STONE = [P(70, 80, 130), P(110, 124, 180), P(176, 190, 236)];
+const LAN = [P(255, 120, 50), P(255, 190, 90), P(255, 240, 180)];
+const FUR = [P(104, 124, 210), P(150, 170, 236), P(255, 255, 255)], FURL = [P(150, 168, 236), P(196, 208, 250), P(255, 255, 255)], FURD = [P(74, 90, 176), P(112, 132, 212), P(216, 226, 255)], INK = P(50, 62, 150);
+const TLA = [P(190, 204, 255), P(226, 234, 255), P(255, 255, 255)], TLB = [P(170, 186, 250), P(206, 218, 255), P(248, 250, 255)], TIP = [P(120, 220, 255), P(196, 244, 255), P(255, 255, 255)];
+const FOXF = [P(40, 120, 255), P(80, 200, 255), P(190, 244, 255), P(255, 255, 255)], EAR = [P(255, 150, 170), P(255, 200, 210)], EYE = P(255, 214, 90), NOSE = P(30, 30, 70);
+FILL.push(null, '#c2cdf4', '#e2e8ff', '#8090d6', '#6f84dc', '#5f74cc', '#1f9cf0', '#1250c0', '#aeeaff', '#c0607e', '#141b56');
+
+let Lsky, Lfront, stars, moonX, moonY, MRp, fx, base, lanterns, toroI;
+function build() {
+  const C = COLS; seed = 23;
+  Lsky = mkLayer(); Lfront = mkLayer();
+  fx = W * 0.47; const ridgeR = Math.round(ROWS * 0.6); base = ridgeR * CH - 2;
+  moonX = W * 0.535; moonY = H * 0.345; MRp = 262 * SC;
+  const mq = moonX / CW, mr = moonY / CH, MR = MRp / CW;
+  for (let r = Math.floor(mr - MR / ASP) - 1; r <= mr + MR / ASP + 1; r++) for (let q = Math.floor(mq - MR) - 1; q <= mq + MR + 1; q++) { const x = q + 0.5 - mq, y = (r + 0.5 - mr), d = Math.hypot(x, y * ASP) / MR; if (d > 1 || q < 0 || q >= C || r < 0 || r >= ROWS) continue;
+    const n = Math.sin(x * 0.21 + y * 0.36 + 1) + Math.sin(x * 0.09 - y * 0.52 + 2) + Math.sin(x * 0.37 + y * 0.15) * 0.6 + Math.sin(x * 0.6 - y * 0.8) * 0.25, cr = n > 1.25 ? 2 : n > 0.6 ? 1 : 0;
+    LS(Lsky, q, r, d > 0.965 ? '*' : cr === 2 ? 'o' : cr === 1 ? '%' : hash(x, y) < 0.5 ? '@' : '#', MOON[Math.min(4, cr + (d > 0.86 ? 1 : 0) + (d > 0.965 ? 1 : 0) + (x < -MR * 0.55 ? 1 : 0))]); }
+  // far hills
+  for (let q = 0; q < C; q++) { const top = Math.round(ROWS * 0.76 - Math.abs(Math.sin(q * 0.035 + 2)) * 6 - Math.abs(Math.sin(q * 0.09 + 1)) * 2.5 - Math.sin(q * 0.5) * 0.5);
+    for (let r = top; r < ROWS; r++) { const h = hash(q, r); LS(Lsky, q, r, r === top ? (h < 0.5 ? '^' : 'A') : h < 0.2 ? '^' : h < 0.5 ? ':' : '.', HILL[r < top + 2 ? 1 : 0], 12, 16, 44); } }
+  LDone(Lsky);
+  stars = [];
+  for (let k = 0; k < 240; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * ROWS * 0.74); if (Lsky.ch[r * C + q] === undefined) stars.push({ i: r * C + q, ph: rnd() * 6.3, w: 0.5 + rnd() * 2.2, b: rnd() }); }
+
+  // shrine roof: curved ridge, sweeping hips, upturned eaves, tile ribs fanning out towards the eave
+  const cq = Math.round(C * 0.5), eaveR = Math.round(ROWS * 0.775), rh = Math.round(C * 0.215), eh = Math.round(C * 0.33), F = Lfront;
+  lanterns = [];
+  for (let q = cq - eh; q <= cq + eh; q++) { const x = q - cq, ax = Math.abs(x), u = ax / eh, re = Math.round(eaveR - Math.pow(u, 3.5) * 9);
+    const top = ax <= rh ? ridgeR + 1 - Math.round(Math.pow(ax / rh, 4) * 2) : Math.round(ridgeR - 1 + (eaveR - 9 - ridgeR + 1) * Math.pow((ax - rh) / (eh - rh), 0.75));
+    for (let r = top; r <= re; r++) { const v = Math.max(0, Math.min(1, (r - ridgeR) / (eaveR - ridgeR))), wAt = rh + (eh - rh) * v, f = x / wAt * 19 + 0.08, fr = f - Math.floor(f), rib = fr < 0.17, sh = 1 - v * 0.5;
+      if (r === re) LS(F, q, r, q % 2 ? 'U' : 'u', TILE[4], 40, 52, 104);
+      else if (r === top && ax > rh) LS(F, q, r, x < 0 ? '/' : '\\', TILE[4], 40, 52, 104);
+      else if (rib) LS(F, q, r, ax < wAt * 0.14 ? '|' : x < 0 ? '/' : '\\', TILE[sh > 0.7 ? 3 : 2], 28, 38, 84);
+      else LS(F, q, r, r % 2 ? '_' : (q + r) % 3 ? ':' : '.', TILE[r % 2 ? (sh > 0.7 ? 2 : 1) : 0], 18, 24, 58); }
+    if (ax <= rh + 1) { const rr = ridgeR - Math.round(Math.pow(Math.min(1, ax / rh), 4) * 2); LS(F, q, rr - 1, ax > rh - 1 ? (x < 0 ? '(' : ')') : '=', TILE[4], 60, 76, 140); LS(F, q, rr, '#', TILE[2], 30, 40, 90); LS(F, q, rr + 1, '=', TILE[3], 30, 40, 90); }
+    // hall under the eaves: beam, red pillars, glowing paper screens
+    if (ax <= eh * 0.84) for (let r = re + 1; r < ROWS; r++) { const d = r - re, m = ((x % 15) + 15) % 15, pil = m < 2;
+      if (d === 1) LS(F, q, r, '=', WOOD[0], 30, 10, 18);
+      else if (d === 2) LS(F, q, r, pil ? '#' : '-', WOOD[1], 70, 20, 24);
+      else if (pil) LS(F, q, r, m ? ']' : '[', WOOD[m ? 2 : 1], 84, 22, 24);
+      else LS(F, q, r, (m - 2) % 4 === 3 ? '|' : d % 3 === 0 ? '-' : ':', SHOJI[(m - 2) % 4 === 3 || d % 3 === 0 ? 0 : hash(q, r) < 0.6 ? 1 : 2], 88, 50, 26); }
+    if (ax <= eh * 0.84 && (((x % 15) + 15) % 15) === 8) lanterns.push({ q, r: re + 3, ph: hash(q, 3) * 6.28 });
+  }
+  for (let sd = -1; sd <= 1; sd += 2) for (let k = 0; k < 4; k++) LS(F, cq + sd * (rh + 1 + k), ridgeR - 3 - k, sd < 0 ? '\\' : '/', TILE[4], 60, 76, 140);
+  // torii on the left
+  const tq = Math.round(C * 0.085), tr = Math.round(ROWS * 0.635);
+  for (let x = -15; x <= 15; x++) { const up = Math.abs(x) > 11 ? (Math.abs(x) > 13 ? 2 : 1) : 0;
+    LS(F, tq + x, tr - up, '=', TORII[2], 120, 24, 28); LS(F, tq + x, tr + 1 - up, '#', TORII[1], 96, 18, 24); if (Math.abs(x) < 13) LS(F, tq + x, tr + 2, '=', TORII[0], 70, 14, 22);
+    if (Math.abs(x) <= 11) { LS(F, tq + x, tr + 6, '=', TORII[2], 110, 22, 26); LS(F, tq + x, tr + 7, '-', TORII[0], 70, 14, 22); } }
+  for (let sd = -1; sd <= 1; sd += 2) for (let r = tr + 2; r < ROWS; r++) for (let k = 0; k < 3; k++) { const q = tq + sd * 8 + k - 1 + Math.round(sd * (r - tr) * 0.04); LS(F, q, r, k === 0 ? '[' : k === 2 ? ']' : '#', TORII[k === 2 ? 2 : k], k === 2 ? 130 : 96, 20, 26); }
+  for (let r = tr + 3; r < tr + 6; r++) for (let k = -1; k <= 1; k++) LS(F, tq + k, r, k ? '|' : '#', TORII[1], 96, 18, 24);
+  // stone lantern on the right
+  const sq = Math.round(C * 0.925), sr = Math.round(ROWS * 0.7);
+  const row = (r, hw, ch, col, R, G, B) => { for (let x = -hw; x <= hw; x++) LS(F, sq + x, r, typeof ch === 'string' ? ch : ch(x), col, R, G, B); };
+  LS(F, sq, sr - 2, 'o', STONE[2], 50, 58, 104); row(sr - 1, 1, x => x < 0 ? '/' : x > 0 ? '\\' : '^', STONE[2], 50, 58, 104); row(sr, 5, x => x === -5 ? '/' : x === 5 ? '\\' : '=', STONE[2], 50, 58, 104); row(sr + 1, 6, '~', STONE[1], 36, 42, 84);
+  for (let r = sr + 2; r < sr + 5; r++) row(r, 3, x => Math.abs(x) === 3 ? '|' : '#', STONE[1], 36, 42, 84);
+  toroI = []; for (let r = sr + 2; r < sr + 5; r++) for (let x = -1; x <= 1; x++) toroI.push(r * C + sq + x);
+  row(sr + 5, 4, '=', STONE[2], 50, 58, 104); for (let r = sr + 6; r < ROWS; r++) row(r, r > sr + 12 ? 3 : 1, x => x === 0 ? '#' : '|', STONE[r % 2], 30, 36, 76);
+  LDone(F);
+}
+
+const RADT = u => u < 0.62 ? 8 + 13 * Math.sin(u / 0.62 * 1.5708) : 21 * Math.pow(Math.cos((u - 0.62) / 0.38 * 1.5708), 0.75) + 2.5;
+function tail(k, t, rx, ry) {
+  const s = SC * 1.3, a0 = (-12 + k * 15.6) * 0.01745, L = (258 + 40 * Math.sin(k * 0.42 + 0.3)) * s, n = 14, w = 0.42 + hash(k, 7) * 0.3, ph = hash(k, 8) * 6.28, curl = (k - 4) * 0.085;
+  for (let pass = 0; pass < 2; pass++) { let x = rx, y = ry, lx = x, ly = y;   // dark outline first, then the fur, so overlapping tails stay separate
+    for (let j = 1; j <= n; j++) { const u = j / n, a = a0 + (0.26 * Math.sin(t * w + ph - u * 2.4) + 0.1 * Math.sin(t * w * 2.3 + ph * 2 - u * 4.2)) * u + curl * u * u + 0.24 * Math.sin(u * 3.3 + k * 1.9) * u;
+      x += Math.cos(a) * L / n; y -= Math.sin(a) * L / n;
+      if (pass) capsule(lx, ly, x, y, RADT((j - 1) / n) * s, RADT(u) * s, u > 0.74 ? 6 : 4 + (k & 1)); else capsule(lx, ly, x, y, RADT((j - 1) / n) * s + 4, RADT(u) * s + 4, 10);
+      lx = x; ly = y; } }
+}
+let OUT = 0;
+const cap = (x1, y1, x2, y2, r1, r2, id) => OUT ? capsule(x1, y1, x2, y2, r1 + 4, r2 + 4, 10) : capsule(x1, y1, x2, y2, r1, r2, id);
+const tri = (id) => { if (OUT) { const mx = (px_[0] + px_[1] + px_[2]) / 3, my = (py_[0] + py_[1] + py_[2]) / 3; for (let k = 0; k < 3; k++) { const dx = px_[k] - mx, dy = py_[k] - my, l = Math.hypot(dx, dy) + 0.01; px_[k] += dx / l * 9; py_[k] += dy / l * 9; } poly(3, 10); } else poly(3, id); };
+function fox(t) {
+  const s = SC * 1.3, C = COLS, br = Math.sin(t * 1.1) * 1.5 * s, look = Math.sin(t * 0.23) * Math.sin(t * 0.071 + 1), tw = Math.pow(Math.max(0, Math.sin(t * 0.37)), 40) * Math.sin(t * 14) * 5 * s;
+  const X = x => fx + x * s, Y = y => base - y * s;
+  for (let k = 0; k < 9; k++) tail(k, t, X(72), Y(40));
+  const hx = X(-46) + look * 5 * s, hy = Y(192) + Math.abs(look) * 3 * s - br * 0.5;
+  for (OUT = 1; OUT >= 0; OUT--) {
+    cap(X(-20), Y(84), X(-25), Y(6), 12 * s, 8 * s, 3);                                  // far foreleg
+    if (OUT) ell(X(36), Y(46), 58 * s + 4, 47 * s + 4, 10); else ell(X(36), Y(46), 58 * s, 47 * s, 1);   // haunch
+    cap(X(22), Y(62), X(-22), Y(130), 44 * s + br, 33 * s + br, 1);                      // torso
+    cap(X(12), Y(9), X(-14), Y(5), 11 * s, 8 * s, 1);                                    // hind foot
+    cap(X(-38), Y(90), X(-46), Y(6), 14 * s, 9 * s, 1); cap(X(-46), Y(6), X(-60), Y(4), 8 * s, 7 * s, 1);
+    cap(X(-26), Y(138), hx + 8 * s, hy + 16 * s, 26 * s, 20 * s, 1);                     // neck
+    cap(X(-32), Y(128), X(-38), Y(72), 22 * s, 13 * s, 2);                               // chest ruff
+    px_[0] = hx - 26 * s; py_[0] = hy - 14 * s; px_[1] = hx - 22 * s; py_[1] = hy - 72 * s; px_[2] = hx - 1 * s; py_[2] = hy - 22 * s; tri(3);   // far ear
+    if (OUT) ell(hx, hy, 30 * s + 4, 26 * s + 4, 10); else ell(hx, hy, 30 * s, 26 * s, 1);
+    px_[0] = hx + 6 * s; py_[0] = hy + 4 * s; px_[1] = hx + 44 * s; py_[1] = hy + 30 * s; px_[2] = hx + 0 * s; py_[2] = hy + 26 * s; tri(2);     // cheek tuft
+    cap(hx - 14 * s, hy + 5 * s, hx - 62 * s, hy + 17 * s, 14 * s, 4.5 * s, 2);                                                                  // muzzle
+    px_[0] = hx - 6 * s; py_[0] = hy - 16 * s; px_[1] = hx + 10 * s + tw; py_[1] = hy - 84 * s; px_[2] = hx + 29 * s; py_[2] = hy - 10 * s; tri(1);
+    if (!OUT) { px_[0] = hx + 3 * s; py_[0] = hy - 24 * s; px_[1] = hx + 11 * s + tw; py_[1] = hy - 64 * s; px_[2] = hx + 21 * s; py_[2] = hy - 20 * s; poly(3, 9); }
+  }
+  OUT = 0;
+  shade((i, q, r, id, up, dn, lf, rt) => { const h = hash(q * 0.7, r * 1.3);
+    if (id === 10) { chb[i] = ' '; return; }
+    if (id === 9) { chb[i] = '^'; cob[i] = EAR[h < 0.5 ? 0 : 1]; return; }
+    if (id >= 4) { const E = id === 6 ? TIP : id === 4 ? TLA : TLB;
+      chb[i] = id === 6 ? (up ? '^' : h < 0.5 ? '*' : '+') : lf ? '(' : rt ? ')' : up ? '~' : dn ? '_' : h < 0.3 ? '/' : h < 0.55 ? ':' : h < 0.8 ? ',' : '\'';
+      cob[i] = up || lf || rt ? E[2] : h < 0.55 ? E[1] : E[0]; return; }
+    const E = id === 1 ? FUR : id === 2 ? FURL : FURD;
+    chb[i] = up ? (h < 0.5 ? '^' : '"') : lf ? '(' : rt ? ')' : dn ? '_' : h < 0.3 ? '/' : h < 0.55 ? '|' : h < 0.78 ? ',' : ';';
+    cob[i] = up || lf || rt ? E[2] : h < 0.6 ? E[1] : E[0]; });
+  // ink lines: thigh, foreleg, shoulder
+  for (let k = 0; k <= 16; k++) { const a = 2.5 - k * 0.15, x = X(40) + Math.cos(a) * 46 * s, y = Y(40) - Math.sin(a) * 40 * s; pput(x, y, a > 1.9 ? '/' : a > 1.2 ? '-' : a > 0.5 ? '\\' : '|', INK); }
+  line(X(-31), Y(84), X(-36), Y(10), INK, '|'); line(X(-12), Y(120), X(-6), Y(86), INK, '\\'); line(X(-52), Y(10), X(-60), Y(10), INK, '_');
+  const blink = (t % 6.3) < 0.16;
+  pput(hx - 13 * s, hy - 5 * s, blink ? '-' : '@', EYE); pput(hx - 20 * s, hy - 5 * s, blink ? '-' : '<', EYE); pput(hx - 66 * s, hy + 16 * s, 'o', NOSE);
+}
+function foxfire(t, front) {
+  const s = SC, C = COLS;
+  for (let k = 0; k < 7; k++) { const dep = Math.sin(t * 0.11 + k * 2.1); if ((dep >= 0) !== front) continue;
+    const x = fx + 30 * s + (300 + 60 * hash(k, 1)) * (k % 2 ? 1 : -1) * s * (0.75 + 0.5 * hash(k, 4)) + Math.sin(t * (0.12 + hash(k, 2) * 0.1) + k * 1.9) * 150 * s;
+    const y = base - (120 + hash(k, 3) * 300) * s + Math.sin(t * (0.19 + hash(k, 5) * 0.12) + k) * 50 * s, z = (1.0 + 0.35 * hash(k, 6)) * s, fl = Math.sin(t * 7 + k * 2) * 0.5 + Math.sin(t * 11.3 + k) * 0.5;
+    const gr = ctx.createRadialGradient(x, y, 0, x, y, 80 * z); gr.addColorStop(0, 'rgba(70,170,255,.5)'); gr.addColorStop(0.4, 'rgba(40,110,255,.2)'); gr.addColorStop(1, 'rgba(30,80,255,0)'); ctx.fillStyle = gr; ctx.fillRect(x - 80 * z, y - 80 * z, 160 * z, 160 * z);
+    ell(x, y, 15 * z, 15 * z, 7);
+    px_[0] = x - 14 * z; py_[0] = y - 3 * z; px_[1] = x - 6 * z + fl * 2 * z; py_[1] = y - 26 * z; px_[2] = x + (2 + fl * 5) * z; py_[2] = y - (48 + fl * 6) * z; px_[3] = x + 8 * z; py_[3] = y - 22 * z; px_[4] = x + 14 * z; py_[4] = y - 3 * z; poly(5, 7);
+    ell(x, y + 2 * z, 8 * z, 8 * z, 8);
+    for (let j = 1; j < 5; j++) pput(x + Math.sin(t * 2.2 + k + j * 1.7) * 9 * z, y + (16 + j * 11) * z, j < 3 ? '+' : '.', FOXF[j < 3 ? 1 : 0]); }
+  shade((i, q, r, id, up, dn, lf, rt) => { if (id === 8) { chb[i] = '@'; cob[i] = FOXF[3]; } else { chb[i] = up ? '^' : lf ? '(' : rt ? ')' : dn ? 'u' : '*'; cob[i] = FOXF[up || lf || rt ? 1 : 2]; } });
+}
+function draw(t, dt) {
+  const C = COLS;
+  // moon halo and disc under the characters
+  let gr = ctx.createRadialGradient(moonX, moonY, MRp * 0.3, moonX, moonY, MRp * 2.6); gr.addColorStop(0, 'rgba(255,236,190,.34)'); gr.addColorStop(0.36, 'rgba(160,160,240,.17)'); gr.addColorStop(1, 'rgba(90,110,220,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(232,220,180,.55)'; ctx.beginPath(); ctx.arc(moonX, moonY, MRp, 0, 6.2832); ctx.fill();
+  LDraw(Lsky);
+  for (const s of stars) { const b = Math.sin(t * s.w + s.ph); if (b > -0.6) { chb[s.i] = b > 0.85 && s.b > 0.7 ? '*' : s.b > 0.5 ? '+' : '.'; cob[s.i] = STAR[b > 0.85 ? 2 : s.b > 0.5 ? 1 : 0]; } }
+  clouds(Math.round(ROWS * 0.06), Math.round(ROWS * 0.3), t, 0.04, 0.026, 0.66, 3, CLD);
+  clouds(Math.round(ROWS * 0.6), Math.round(ROWS * 0.86), t, -0.05, 0.036, 0.5, 3, CLD);
+  foxfire(t, false);
+  LDraw(Lfront);
+  // lantern light: stone lantern window, paper lanterns under the eaves
+  const fl = hash(Math.floor(t * 6), 1);
+  for (let k = 0; k < toroI.length; k++) { chb[toroI[k]] = k % 3 === 1 ? '@' : '#'; cob[toroI[k]] = LAN[k % 3 === 1 ? 2 : fl < 0.4 ? 0 : 1]; }
+  for (const l of lanterns) { const sw = Math.sin(t * 1.1 + l.ph) * 2.2, x = (l.q + 0.5) * CW + sw, y = (l.r + 0.5) * CH;
+    gr = ctx.createRadialGradient(x, y, 0, x, y, 46); gr.addColorStop(0, 'rgba(255,170,70,.55)'); gr.addColorStop(1, 'rgba(255,120,40,0)'); ctx.fillStyle = gr; ctx.fillRect(x - 46, y - 46, 92, 92);
+    ctx.fillStyle = '#c8501c'; ctx.beginPath(); ctx.ellipse(x, y, 10, 14, 0, 0, 6.2832); ctx.fill();
+    put(l.q, l.r - 2, '|', WOOD[2]); const qq = Math.floor(x / CW);
+    put(qq - 1, l.r - 1, '.', LAN[1]); put(qq, l.r - 1, '-', LAN[1]); put(qq + 1, l.r - 1, '.', LAN[1]);
+    put(qq - 1, l.r, '(', LAN[1]); put(qq, l.r, '@', LAN[2]); put(qq + 1, l.r, ')', LAN[1]);
+    put(qq - 1, l.r + 1, '\'', LAN[0]); put(qq, l.r + 1, '=', LAN[0]); put(qq + 1, l.r + 1, '\'', LAN[0]); }
+  fox(t);
+  foxfire(t, true);
+  gr = ctx.createLinearGradient(0, H * 0.84, 0, H); gr.addColorStop(0, 'rgba(110,130,220,0)'); gr.addColorStop(1, 'rgba(120,140,230,.22)'); ctx.fillStyle = gr; ctx.fillRect(0, H * 0.84, W, H * 0.16);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

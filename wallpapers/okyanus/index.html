@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Derin Okyanus</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #010a16; }
+  body { background: linear-gradient(180deg, #0b5576 0%, #07385a 18%, #052640 42%, #03162a 70%, #020b17 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// The deep ocean in ASCII: god-rays fall from the rippling surface, a great whale glides past with
+// slow fluke strokes, schools of fish swirl as boids, bioluminescent jellyfish pulse upward trailing
+// tentacles, bubbles rise, kelp sways on the sea floor and marine snow drifts down through it all.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, floor, snow, bubbles, kelp, jellies, fish, whale, rays;
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const SURF = [pal('rgba(120,220,255,.35)'), pal('rgba(190,245,255,.7)')];
+const RAY = [pal('rgba(110,200,240,.10)'), pal('rgba(130,215,250,.2)'), pal('rgba(160,230,255,.32)'), pal('rgba(200,245,255,.48)')];
+const SNOW = [pal('rgba(170,210,230,.18)'), pal('rgba(200,230,245,.38)')];
+const WH = [pal("rgba(30,58,88,1)"), pal("rgba(44,78,112,1)"), pal("rgba(66,104,140,1)"), pal("rgba(100,140,172,1)"), pal("rgba(165,195,215,1)")];
+const WRIM = pal('rgba(150,225,255,.9)'), WEYE = pal('rgba(235,245,255,1)');
+const FISH = [[pal('rgba(190,215,235,.95)'), pal('rgba(120,150,180,.7)')], [pal('rgba(255,200,90,.95)'), pal('rgba(220,140,60,.7)')]];
+const JEL = [[pal('rgba(90,240,255,1)'), pal('rgba(90,240,255,.55)'), pal('rgba(90,240,255,.25)')],
+             [pal('rgba(255,110,210,1)'), pal('rgba(255,110,210,.55)'), pal('rgba(255,110,210,.25)')],
+             [pal('rgba(175,130,255,1)'), pal('rgba(175,130,255,.55)'), pal('rgba(175,130,255,.25)')]];
+const BUB = [pal('rgba(170,230,255,.4)'), pal('rgba(210,245,255,.75)')];
+const KELP = [pal('rgba(30,110,80,.9)'), pal('rgba(50,150,100,.95)'), pal('rgba(90,190,120,1)')];
+const SAND = [pal('rgba(70,80,90,.8)'), pal('rgba(110,115,115,.85)')], ROCK = pal('rgba(40,50,62,1)');
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Array(COLS * ROWS); cob = new Uint8Array(COLS * ROWS);
+  floor = new Int16Array(COLS);
+  for (let q = 0; q < COLS; q++) floor[q] = Math.floor(ROWS - 4 - 2.5 * Math.sin(q * 0.03 + 1) - 1.2 * Math.sin(q * 0.11) - (Math.abs(q - COLS * 0.82) < 12 ? 4 * Math.cos((q - COLS * 0.82) / 12 * 1.57) : 0));
+  snow = Array.from({ length: 220 }, () => ({ x: Math.random() * COLS, y: Math.random() * ROWS, s: 0.03 + Math.random() * 0.08, ph: Math.random() * 6.3 }));
+  bubbles = [];
+  kelp = Array.from({ length: Math.floor(COLS / 7) }, (_, i) => { const q = Math.floor(i * 7 + Math.random() * 5); return { q, h: 6 + Math.floor(Math.random() * ROWS * 0.22), ph: Math.random() * 6.3, k: Math.floor(Math.random() * 3) }; });
+  jellies = Array.from({ length: 6 }, (_, i) => ({ x: COLS * (0.08 + i * 0.16 + Math.random() * 0.06), y: ROWS * (0.3 + Math.random() * 0.7), s: 0.8 + Math.random() * 0.6, ph: Math.random() * 6.3, col: i % 3 }));
+  fish = [];
+  for (let s = 0; s < 2; s++) { const cx = COLS * (0.3 + s * 0.4), cy = ROWS * (0.45 + s * 0.15);
+    for (let k = 0; k < 55; k++) fish.push({ x: cx + (Math.random() - 0.5) * 20, y: cy + (Math.random() - 0.5) * 8, vx: (Math.random() - 0.5), vy: (Math.random() - 0.5) * 0.3, s }); }
+  whale = whale || { x: COLS * 0.55 };
+  rays = Array.from({ length: 7 }, (_, i) => ({ x: COLS * (0.05 + i * 0.15 + Math.random() * 0.05), w: 3 + Math.random() * 6, ph: Math.random() * 6.3 }));
+}
+const put = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(undefined);
+
+  // surface shimmer and god-rays slanting down, fading with depth
+  for (let q = 0; q < COLS; q++) { const s = Math.sin(q * 0.15 + t * 1.5) + Math.sin(q * 0.07 - t); put(q, Math.round(1 + s * 0.6), s > 0.8 ? '~' : '-', SURF[s > 0.8 ? 1 : 0]); if (hash(q, Math.floor(t * 4)) < 0.15) put(q, 3 + Math.round(s), '.', SURF[0]); }
+  const rayLen = ROWS * 0.85;
+  for (const ry of rays) {
+    const str = 0.55 + 0.45 * Math.sin(t * 0.35 + ry.ph), sway = Math.sin(t * 0.2 + ry.ph) * 4;
+    for (let r = 2; r < rayLen; r++) {
+      const f = r / rayLen, cx = ry.x + sway + r * 0.35, w = ry.w * (1 + f * 1.8);
+      for (let q = Math.floor(cx - w); q <= cx + w; q++) {
+        const I = str * (1 - Math.abs(q - cx) / (w + 0.5)) * Math.pow(1 - f, 1.4);
+        if (I > 0.05 && hash(q + Math.floor(t * 3), r) < I * 1.3) put(q, r, I > 0.5 ? '|' : I > 0.3 ? ':' : I > 0.15 ? "'" : '.', RAY[Math.min(3, Math.floor(I * 5))]);
+      }
+    }
+  }
+  // marine snow
+  for (const s of snow) { s.y += s.s; s.x += Math.sin(t * 0.5 + s.ph) * 0.03; if (s.y > ROWS) { s.y = 0; s.x = Math.random() * COLS; } put(s.x, s.y, s.s > 0.08 ? ',' : '.', SNOW[s.s > 0.07 ? 1 : 0]); }
+
+  // jellyfish: pulsing bells drifting upward, trailing wavy tentacles
+  for (const j of jellies) {
+    const pulse = Math.sin(t * 1.6 * j.s + j.ph), push = Math.max(0, -Math.cos(t * 1.6 * j.s + j.ph));
+    j.y -= 0.03 + push * 0.12 * j.s; j.x += Math.sin(t * 0.2 + j.ph) * 0.05;
+    if (j.y < -16) { j.y = ROWS + 4; j.x = Math.random() * COLS; }
+    const P = JEL[j.col], bw = 5.5 + pulse * 1.3, bh = 4, prof = [0.4, 0.78, 0.95, 1];
+    for (let y = 0; y < bh; y++) { const w = Math.round(bw * prof[y] * (y === bh - 1 ? 1 + pulse * 0.08 : 1));
+      for (let x = -w; x <= w; x++) { const edge = Math.abs(x) === w;
+        const ch = y === 0 ? (edge ? (x < 0 ? '.' : '.') : '-') : y === bh - 1 ? (x % 2 ? 'w' : 'v') : edge ? (y === 1 ? (x < 0 ? '/' : '\\') : (x < 0 ? '(' : ')')) : (y === 1 ? (Math.abs(x) < 2 ? 'O' : ':') : 'o');
+        put(j.x + x, j.y + y, ch, edge || y === 0 || y === bh - 1 ? P[0] : P[1]); } }
+    for (let k = 0; k < 6; k++) { const bx = j.x - bw * 0.8 + k * bw * 0.32, len = 8 + (k % 3) * 3;
+      for (let y = 0; y < len; y++) put(bx + Math.sin(t * 2 + y * 0.45 + k + j.ph) * (0.4 + y * 0.12), j.y + bh + y, y % 3 === 2 ? ':' : '|', P[y < len * 0.4 ? 1 : 2]); }
+  }
+
+  // whale: body profile along its length, gentle undulation, fluke stroke, long pectoral fin
+  const L = Math.min(COLS * 0.48, 112), asp = CH / CW;
+  whale.x += 0.11; if (whale.x - L > COLS + 10) whale.x = -20;
+  const hx = whale.x, wy = ROWS * 0.36 + Math.sin(t * 0.13) * 3, stroke = Math.sin(t * 0.9), TH = L * 0.088;
+  const yc = u => wy + Math.pow(u, 2.5) * stroke * TH * 1.1 + u * 1.5;
+  for (let q = Math.floor(hx - L); q <= hx; q++) {
+    if (q < 0 || q >= COLS) continue;
+    const u = (hx - q) / L; if (u > 0.93) continue;
+    const base = (u < 0.3 ? 0.3 + 0.7 * Math.sin(u / 0.3 * 1.5708) : 1 - Math.pow((u - 0.3) / 0.63, 1.6) * 0.88) + (Math.abs(u - 0.62) < 0.03 ? 0.12 : 0);
+    const top = TH * base * (u < 0.25 ? 0.7 + u * 0.8 : 0.9), bot = TH * base * 1.15, cy = yc(u);
+    for (let r = Math.floor(cy - top); r <= cy + bot; r++) {
+      const v = r < cy ? (r - cy) / top : (r - cy) / bot;                 // -1 back .. +1 belly
+      let lvl = v < -0.55 ? 1 : v < 0.2 ? 0 : v < 0.55 ? 2 : 3, ch = hash(q, r) < 0.5 ? '#' : '%';
+      if (v > 0.3 && u < 0.5 && (r % 2 === 0)) { ch = '='; lvl = 4; }       // throat grooves
+      if (v <= -0.8) { put(q, r, r === Math.floor(cy - top) ? '_' : '#', WRIM); continue; }
+      if (v > 0.9) ch = '-';
+      if (lvl === 0 && hash(q * 3, r) < 0.08) ch = '.';
+      put(q, r, ch, WH[lvl]);
+    }
+  }
+  // tail flukes: two lobes that flex with the stroke
+  const ux = hx - L * 0.93, uy = yc(0.93), fl = stroke * 0.8;
+  for (let k = 0; k < 13; k++) { const d = k / 12;
+    put(ux - k * 0.9, uy - d * 6 * (1 - fl * 0.5) + d * d * 2 + fl * k * 0.3, k > 10 ? '\'' : '\\', k < 4 ? WH[1] : WRIM);
+    put(ux - k * 0.9, uy + d * 6 * (1 + fl * 0.5) - d * d * 2 + fl * k * 0.3, k > 10 ? ',' : '/', k < 4 ? WH[1] : WRIM);
+    if (k < 9) { put(ux - k * 0.9, uy - d * 4 + fl * k * 0.3 + 1, '#', WH[0]); put(ux - k * 0.9, uy + d * 4 + fl * k * 0.3 - 1, '#', WH[0]); } }
+  // pectoral fin and eye
+  const fu = 0.24, fq = hx - L * fu, fy = yc(fu) + TH * 0.8, fw = Math.sin(t * 0.7) * 0.4;
+  for (let k = 0; k < 20; k++) { const x = fq - k * 1.1, y = fy + k * (0.45 + fw * 0.3); put(x, y, '\\', k > 16 ? WRIM : WH[3]); put(x + 1, y, '#', WH[2]); }
+  put(hx - L * 0.11, yc(0.11) + 1, 'o', WEYE);
+  put(hx - L * 0.02, yc(0.02) + 2, '=', WH[3]);
+
+  // fish: two boid schools that flock, wander and swerve around the whale
+  for (const f of fish) {
+    let ax = 0, ay = 0, cx = 0, cy = 0, vx = 0, vy = 0, n = 0;
+    for (const o of fish) { if (o === f || o.s !== f.s) continue; const dx = o.x - f.x, dy = (o.y - f.y) * asp, d2 = dx * dx + dy * dy;
+      if (d2 < 140) { cx += o.x; cy += o.y; vx += o.vx; vy += o.vy; n++; if (d2 < 10) { ax -= dx / (d2 + 0.5) * 0.25; ay -= dy / (d2 + 0.5) * 0.25 / asp; } } }
+    if (n) { ax += (cx / n - f.x) * 0.0015 + (vx / n - f.vx) * 0.06; ay += (cy / n - f.y) * 0.0015 + (vy / n - f.vy) * 0.06; }
+    // wandering target per school, keeps them circling the open water
+    const tx = COLS * (0.5 + 0.35 * Math.sin(t * 0.07 + f.s * 3)), ty = ROWS * (0.5 + 0.22 * Math.sin(t * 0.11 + f.s * 2));
+    ax += (tx - f.x) * 0.0006; ay += (ty - f.y) * 0.0012;
+    const wdx = f.x - (hx - L * 0.45), wdy = (f.y - wy) * asp * 1.8; const wd = Math.hypot(wdx, wdy);
+    if (wd < L * 0.6) { ax += wdx / wd * 0.06; ay += wdy / wd * 0.03; }
+    f.vx += ax; f.vy += ay;
+    const sp = Math.hypot(f.vx, f.vy * asp), mx = 0.9, mn = 0.35;
+    if (sp > mx) { f.vx *= mx / sp; f.vy *= mx / sp; } else if (sp < mn) { f.vx *= mn / sp; f.vy *= mn / sp; }
+    f.x += f.vx; f.y += f.vy;
+    if (f.y < 4) f.vy += 0.05; if (f.y > ROWS - 8) f.vy -= 0.05;
+    if (f.x < -10) f.x = COLS + 9; if (f.x > COLS + 10) f.x = -9;
+    const dir = f.vx >= 0 ? 1 : -1, P = FISH[f.s];
+    put(f.x, f.y, dir > 0 ? '>' : '<', P[0]); put(f.x - dir, f.y, f.s ? '=' : '-', P[1]);
+  }
+
+  // sea floor, rocks and swaying kelp
+  for (const k of kelp) { const base = floor[Math.min(COLS - 1, k.q)];
+    for (let y = 0; y < k.h; y++) { const f = y / k.h, x = k.q + Math.sin(t * 0.9 + k.ph - y * 0.22) * f * 3;
+      put(x, base - y, Math.sin(t * 0.9 + k.ph - y * 0.22) > 0 ? ')' : '(', KELP[Math.min(2, k.k + (y > k.h * 0.6 ? 1 : 0))]);
+      if (y % 4 === 2) put(x + (y % 8 === 2 ? 1 : -1), base - y, y % 8 === 2 ? '>' : '<', KELP[k.k]); } }
+  for (let q = 0; q < COLS; q++) for (let r = floor[q]; r < ROWS; r++) { const h = hash(q, r);
+    const rock = Math.abs(q - COLS * 0.82) < 11 && r < floor[q] + 3;
+    put(q, r, r === floor[q] ? (rock ? '^' : h < 0.5 ? '_' : '.') : rock ? '#' : h < 0.3 ? '.' : h < 0.6 ? ':' : ',', rock ? ROCK : SAND[r === floor[q] ? 1 : 0]); }
+
+  // bubbles: from a vent among the rocks, and stray ones from the floor
+  if (Math.random() < 0.5) bubbles.push({ x: COLS * 0.82 + (Math.random() - 0.5) * 4, y: floor[Math.floor(COLS * 0.82)] - 4, v: 0.25 + Math.random() * 0.3, ph: Math.random() * 6.3 });
+  if (Math.random() < 0.15) { const q = Math.floor(Math.random() * COLS); bubbles.push({ x: q, y: floor[q] - 1, v: 0.2 + Math.random() * 0.3, ph: Math.random() * 6.3 }); }
+  bubbles = bubbles.filter(b => (b.y -= b.v, b.x += Math.sin(t * 3 + b.ph) * 0.2, b.y > 2));
+  for (const b of bubbles) put(b.x, b.y, b.y < ROWS * 0.35 ? 'O' : b.y < ROWS * 0.7 ? 'o' : '.', BUB[b.y < ROWS * 0.5 ? 1 : 0]);
+
+  ctx.clearRect(0, 0, W, H);
+  // soft light shafts under the characters
+  for (const ry of rays) { const str = 0.55 + 0.45 * Math.sin(t * 0.35 + ry.ph), sway = Math.sin(t * 0.2 + ry.ph) * 4, x0 = (ry.x + sway) * CW, x1 = (ry.x + sway + rayLen * 0.35) * CW, y1 = rayLen * CH;
+    const gr = ctx.createLinearGradient(0, 0, 0, y1); gr.addColorStop(0, `rgba(150,225,255,${0.09 * str})`); gr.addColorStop(1, 'rgba(150,225,255,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(x0 - ry.w * CW, 0); ctx.lineTo(x0 + ry.w * CW, 0); ctx.lineTo(x1 + ry.w * 2.8 * CW, y1); ctx.lineTo(x1 - ry.w * 2.8 * CW, y1); ctx.fill(); }
+  const buckets = PAL.map(() => []);
+  for (let i = 0; i < chb.length; i++) if (chb[i] !== undefined) buckets[cob[i]].push(i);
+  for (let p = 0; p < PAL.length; p++) {
+    const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (const i of b) ctx.fillText(chb[i], (i % COLS) * CW, Math.floor(i / COLS) * CH);
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

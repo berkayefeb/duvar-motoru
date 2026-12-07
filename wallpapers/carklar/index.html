@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Buhar Çarkları</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0c0806; }
+  body { background: radial-gradient(ellipse at 40% 45%, #2a1a10 0%, #1a100a 45%, #0c0705 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.4); mix-blend-mode: screen; opacity: .8; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A steampunk clockwork, in ASCII: trains of brass, copper, bronze and steel gears that really mesh
+// (speeds follow their tooth counts), a big clock face showing the real local time with ticking hands
+// and a small digital plate, a seconds pendulum with its escape wheel, crank-driven pistons that vent
+// steam, a glowing furnace porthole, twitching pressure gauges, blinking lamps and riveted plates.
+const FPS = 20, CW = 7, CH = 11, TAU = Math.PI * 2;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bgC = document.createElement('canvas'), bgX = bgC.getContext('2d'), fgC = document.createElement('canvas'), fgX = fgC.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, fch, fco, SC, gears, clock, pend, esc, gauges, furnace, pistonH, pistonV, lamps, steam, TH, PITCH;
+
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const metal = (d, m, l, h) => ({ ramp: [P(...d), P(...m), P(...l), P(...h)], dark: `rgb(${d.map(v => Math.round(v * 0.62)).join(",")})`, mid: `rgb(${d.map(v => Math.round(v * 1.05)).join(",")})` });
+const BRASS = metal([130, 92, 30], [196, 146, 52], [244, 200, 92], [255, 238, 176]);
+const COPPER = metal([128, 58, 32], [204, 104, 58], [244, 152, 98], [255, 212, 176]);
+const BRONZE = metal([100, 72, 42], [156, 114, 64], [200, 160, 100], [238, 210, 156]);
+const STEELM = metal([70, 86, 104], [122, 142, 164], [182, 200, 218], [232, 242, 252]);
+const METALS = [BRASS, COPPER, BRONZE, STEELM];
+const STEEL = P(210, 222, 236), PLATE = [P(58, 40, 30, .8), P(84, 60, 44, .9), P(120, 88, 60)], PIPE = [P(150, 78, 44), P(214, 122, 72), P(255, 184, 130)];
+const FACE = [P(70, 52, 40, .7), P(120, 90, 60), P(255, 196, 90), P(255, 236, 170)], HAND = [P(255, 244, 214), P(240, 206, 130), P(255, 70, 60)];
+const NIX = [P(255, 150, 50), P(255, 214, 120)], GA = [P(255, 190, 80), P(255, 236, 170), P(90, 230, 200), P(190, 255, 235), P(255, 80, 60)];
+const FIREC = [P(255, 250, 210), P(255, 210, 90), P(255, 140, 40), P(214, 70, 30)], STEAMC = [P(250, 250, 255, .95), P(220, 226, 240, .7), P(190, 200, 220, .45), P(170, 180, 200, .25)];
+const LAMP = [P(255, 70, 60), P(255, 200, 80), P(90, 240, 150), P(90, 60, 50)];
+const BK = PAL.map(() => []);
+
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const och = a => { const m = ((a % Math.PI) + Math.PI) % Math.PI; return m < 0.39 || m > 2.75 ? '=' : m < 1.18 ? '\\' : m < 1.96 ? '|' : '/'; };
+const X = x => W / 2 + (x - 720) * SC, Y = y => H / 2 + (y - 450) * SC;
+function line(x1, y1, x2, y2, col, chOverride) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, ch = chOverride || och(Math.atan2(y2 - y1, x2 - x1));
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch === '=' ? '-' : ch, col);
+}
+function text(s, x, y, col, buf, cb) { const q0 = Math.round(x / CW - s.length / 2), r = Math.floor(y / CH); for (let k = 0; k < s.length; k++) { const q = q0 + k; if (q < 0 || q >= COLS || r < 0 || r >= ROWS || s[k] === ' ') continue; const i = r * COLS + q; (buf || chb)[i] = s[k]; (cb || cob)[i] = col; } }
+
+// --- gears -------------------------------------------------------------------------------------------
+function mkGear(x, y, Nt, m, w, parent, alpha) {
+  const r = Nt * PITCH / TAU, G = { N: Nt, r, M: METALS[m], w, parent, th: 0, c0: 0, front: false };
+  if (parent) { const a = alpha * Math.PI / 180, d = parent.r + r; G.x = parent.x + Math.cos(a) * d; G.y = parent.y + Math.sin(a) * d; G.c0 = a * (1 + parent.N / Nt) + Math.PI; }
+  else { G.x = X(x); G.y = Y(y); }
+  G.rim = Math.max(7 * SC, r * 0.17); G.hub = Math.max(9 * SC, r * 0.24); G.S = Nt >= 30 ? 6 : Nt >= 20 ? 5 : 4; G.sw = Math.max(4.5 * SC, r * 0.085); G.solid = r < 44 * SC; G.dash = [Math.PI * r / Nt, Math.PI * r / Nt];
+  const R = r + TH + 1, q0 = Math.max(0, Math.floor((G.x - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((G.x + R) / CW)), r0 = Math.max(0, Math.floor((G.y - R) / CH)), r1 = Math.min(ROWS - 1, Math.floor((G.y + R) / CH));
+  const idx = [], dd = [], aa = [];
+  for (let rr = r0; rr <= r1; rr++) for (let q = q0; q <= q1; q++) { const dx = (q + 0.5) * CW - G.x, dy = (rr + 0.5) * CH - G.y, d = Math.hypot(dx, dy); if (d <= R) { idx.push(rr * COLS + q); dd.push(d); aa.push(Math.atan2(dy, dx)); } }
+  G.n = idx.length; G.i = Int32Array.from(idx); G.d = Float32Array.from(dd); G.a = Float32Array.from(aa);
+  G.tc = aa.map(a => och(a + Math.PI / 2)); G.rc = aa.map(a => och(a)); G.l = Uint8Array.from(aa.map(a => { const l = Math.cos(a + 2.2); return l > 0.45 ? 2 : l > -0.4 ? 1 : 0; }));
+  return G;
+}
+function gearVec(G) {
+  const r = G.r, th = G.th, root = r - TH, rimIn = root - G.rim;
+  ctx.strokeStyle = G.M.mid; ctx.lineWidth = TH * 2; ctx.setLineDash(G.dash); ctx.beginPath(); ctx.arc(G.x, G.y, r, th, th + TAU); ctx.stroke(); ctx.setLineDash(NODASH);
+  ctx.strokeStyle = ctx.fillStyle = G.M.dark;
+  if (G.solid) { ctx.beginPath(); ctx.arc(G.x, G.y, root, 0, TAU); ctx.fill(); ctx.fillStyle = '#0d0806'; const rm = (G.hub + rimIn + G.rim) / 2, hr = Math.max(3, (rimIn + G.rim - G.hub) * 0.3);
+    ctx.beginPath(); for (let s = 0; s < G.S; s++) { const a = th + (s + 0.5) * TAU / G.S; ctx.moveTo(G.x + Math.cos(a) * rm + hr, G.y + Math.sin(a) * rm); ctx.arc(G.x + Math.cos(a) * rm, G.y + Math.sin(a) * rm, hr, 0, TAU); } ctx.fill(); return; }
+  ctx.lineWidth = G.rim; ctx.beginPath(); ctx.arc(G.x, G.y, root - G.rim / 2, 0, TAU); ctx.stroke();
+  ctx.lineWidth = G.sw * 2; ctx.beginPath(); for (let s = 0; s < G.S; s++) { const a = th + (s + 0.5) * TAU / G.S, cs = Math.cos(a), sn = Math.sin(a); ctx.moveTo(G.x + cs * G.hub * 0.5, G.y + sn * G.hub * 0.5); ctx.lineTo(G.x + cs * rimIn, G.y + sn * rimIn); } ctx.stroke();
+  ctx.beginPath(); ctx.arc(G.x, G.y, G.hub, 0, TAU); ctx.fill();
+}
+const NODASH = [];
+function gearAscii(G) {
+  const r = G.r, th = G.th, outer = r + TH, root = r - TH, rimIn = root - G.rim, hub = G.hub, S = G.S, sw = G.sw, k = G.N / TAU, M = G.M.ramp, ax = 5.5 * SC, sk = S / TAU;
+  const rm = (hub + rimIn + G.rim) / 2, hr = Math.max(3, (rimIn + G.rim - hub) * 0.3) + 2, D = G.d, A = G.a, I = G.i, L = G.l;
+  for (let j = 0; j < G.n; j++) { const d = D[j], a = A[j] - th; let ch, col;
+    if (d > root) { if (d > outer) continue; let f = a * k; f -= Math.floor(f); if (f >= 0.5) continue; ch = d > r ? '#' : '%'; col = M[L[j] + 1]; }
+    else if (!G.solid && d > rimIn) { ch = G.tc[j]; col = M[L[j]]; }
+    else if (d < hub) { ch = d < ax ? 'O' : '@'; col = d < ax ? STEEL : M[2]; }
+    else { let f = a * sk; f -= Math.floor(f); const sa = (f - 0.5) * TAU / S;
+      if (G.solid) { const hx = d * Math.cos(sa) - rm, hy = d * Math.sin(sa); if (hx * hx + hy * hy < hr * hr) continue; ch = d > rimIn ? G.tc[j] : ':'; col = M[d > rimIn ? L[j] : 0]; }
+      else { if (Math.abs(d * Math.sin(sa)) > sw) continue; ch = G.rc[j]; col = M[1]; } }
+    chb[I[j]] = ch; cob[I[j]] = col; }
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); fch = new Array(N); fco = new Uint8Array(N);
+  SC = Math.min(W / 1440, H / 900); PITCH = 22 * SC; TH = 7 * SC;
+  bgC.width = fgC.width = W; bgC.height = fgC.height = H;
+
+  // riveted back plates and pipework
+  const pw = 34, ph = 15;
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) { const i = r * COLS + q, sx = (q + (Math.floor(r / ph) % 2) * 17) % pw, sy = r % ph;
+    if (sy === 0) { sch[i] = sx % 6 === 3 ? 'o' : '-'; sco[i] = PLATE[sx % 6 === 3 ? 1 : 0]; } else if (sx === 0) { sch[i] = sy % 4 === 2 ? 'o' : '|'; sco[i] = PLATE[sy % 4 === 2 ? 1 : 0]; }
+    else if (hash(q, r) < 0.012) { sch[i] = hash(r, q) < 0.5 ? '.' : ','; sco[i] = PLATE[0]; } }
+  bgX.clearRect(0, 0, W, H); bgX.lineCap = 'butt';
+  const pipe = (x1, y1, x2, y2) => { const ax = X(x1), ay = Y(y1), bx = X(x2), by = Y(y2), hz = Math.abs(by - ay) < 1;
+    bgX.strokeStyle = '#4a2413'; bgX.lineWidth = 12 * SC; bgX.beginPath(); bgX.moveTo(ax, ay); bgX.lineTo(bx, by); bgX.stroke(); bgX.strokeStyle = '#7c4020'; bgX.lineWidth = 4 * SC; bgX.beginPath(); bgX.moveTo(ax - (hz ? 0 : 2), ay - (hz ? 2 : 0)); bgX.lineTo(bx - (hz ? 0 : 2), by - (hz ? 2 : 0)); bgX.stroke();
+    const n = Math.ceil(Math.max(Math.abs(bx - ax) / CW, Math.abs(by - ay) / CH));
+    for (let k = 0; k <= n; k++) { const q = Math.floor((ax + (bx - ax) * k / n) / CW), r = Math.floor((ay + (by - ay) * k / n) / CH); if (q < 0 || q >= COLS || r < 0 || r >= ROWS) continue; const fl = k % 14 === 7 || k === 0 || k === n; sch[r * COLS + q] = fl ? '#' : hz ? '=' : 'H'; sco[r * COLS + q] = PIPE[fl ? 2 : (k % 3 ? 0 : 1)]; } };
+  pipe(150, 42, 1190, 42); pipe(640, 42, 640, 60); pipe(150, 42, 150, 100); pipe(1404, 790, 1404, 655); pipe(1372, 790, 1404, 790); pipe(634, 852, 1404, 852); pipe(1404, 852, 1404, 812); pipe(100, 500, 100, 200); pipe(900, 42, 900, 20);
+
+  // gear trains (tooth count, metal, parent, angle): children take speed and phase from their parent
+  const G0 = mkGear(907, 360, 40, 0, 0.3), G1 = mkGear(0, 0, 16, 1, 0, G0, -60), G2 = mkGear(0, 0, 28, 2, 0, G0, 50), G3 = mkGear(0, 0, 14, 3, 0, G2, -25), G5 = mkGear(0, 0, 20, 1, 0, G0, -140);
+  const G6 = mkGear(0, 0, 24, 0, 0, G2, 110), G7 = mkGear(0, 0, 12, 3, 0, G6, 175), G8 = mkGear(0, 0, 18, 1, 0, G7, 160), G9 = mkGear(0, 0, 10, 0, 0, G1, -10);
+  const TL = mkGear(95, 120, 20, 2, -0.45), TL2 = mkGear(0, 0, 12, 0, 0, TL, 20), BL = mkGear(100, 770, 24, 1, 0.5), BL2 = mkGear(0, 0, 14, 3, 0, BL, -35);
+  const CG = mkGear(432, 430, 22, 2, 0), CG2 = mkGear(0, 0, 12, 0, 0, CG, 35); CG.front = CG2.front = true; CG.clock = true;
+  esc = mkGear(1246, 122, 15, 3, 0); esc.esc = true;
+  gears = [G0, G1, G2, G3, G5, G6, G7, G8, G9, TL, TL2, BL, BL2, CG, CG2, esc];
+  clock = { x: X(432), y: Y(430), R: 285 * SC }; pend = { x: X(1318), y: Y(63), L: 440 * SC, R: 46 * SC };
+  gauges = [{ x: X(640), y: Y(104), r: 46 * SC, hue: 0, ph: 0 }, { x: X(1345), y: Y(655), r: 44 * SC, hue: 2, ph: 2 }];
+  furnace = { x: X(590), y: Y(785), r: 42 * SC };
+  pistonH = { g: G6, pin: 48 * SC, L: 232 * SC, y: Y(790), x0: X(1172), x1: X(1372), h: 22 * SC };
+  pistonV = { g: BL, pin: 46 * SC, L: 150 * SC, x: X(100), y0: Y(500), y1: Y(640), w: 22 * SC };
+  lamps = Array.from({ length: 6 }, (_, k) => ({ x: X(742 + k * 30), y: Y(78), k }));
+  steam = Array.from({ length: 170 }, () => ({ x: 0, y: 0, vx: 0, vy: 0, life: 0, max: 1 }));
+
+  // front static layer: clock face, gauges, furnace ring, cylinders (vector fill + ASCII)
+  fgX.clearRect(0, 0, W, H);
+  const F = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; fch[r * COLS + q] = ch; fco[r * COLS + q] = col; };
+  const dial = (cx, cy, R, bez, face, M) => { fgX.fillStyle = face; fgX.beginPath(); fgX.arc(cx, cy, R, 0, TAU); fgX.fill(); fgX.strokeStyle = M.dark; fgX.lineWidth = bez; fgX.beginPath(); fgX.arc(cx, cy, R - bez / 2, 0, TAU); fgX.stroke();
+    for (let r = Math.floor((cy - R) / CH); r <= (cy + R) / CH; r++) for (let q = Math.floor((cx - R) / CW); q <= (cx + R) / CW; q++) { const dx = (q + 0.5) * CW - cx, dy = (r + 0.5) * CH - cy, d = Math.hypot(dx, dy); if (d > R + 2) continue;
+      const a = Math.atan2(dy, dx), l = Math.cos(a + 2.2);
+      if (d > R - bez) { const riv = Math.abs(((a / TAU * 24) % 1 + 1) % 1 - 0.5) < 0.09 && d < R - bez * 0.25 && d > R - bez * 0.8; F(q, r, riv ? 'o' : d > R - 3 ? och(a + Math.PI / 2) : '#', M.ramp[riv ? 3 : l > 0.45 ? 2 : l > -0.4 ? 1 : 0]); }
+      else F(q, r, ' ', 0); } };
+  dial(clock.x, clock.y, clock.R, 17 * SC, "#1c110a", BRASS);
+  const cR = clock.R;
+  for (let k = 0; k < 60; k++) { const a = k / 60 * TAU - Math.PI / 2, hr = k % 5 === 0, r1 = cR - 26 * SC;
+    if (hr) for (const o of [-0.012, 0.012]) line(clock.x + Math.cos(a + o) * (r1 - 16 * SC), clock.y + Math.sin(a + o) * (r1 - 16 * SC), clock.x + Math.cos(a + o) * (r1 + 3), clock.y + Math.sin(a + o) * (r1 + 3), 0);
+    else F(Math.floor((clock.x + Math.cos(a) * r1) / CW), Math.floor((clock.y + Math.sin(a) * r1) / CH), '.', FACE[1]); }
+  for (let i = 0; i < N; i++) if (chb[i] !== undefined) { fch[i] = chb[i]; fco[i] = FACE[3]; chb[i] = undefined; }   // hour marks drawn via line()
+  ['XII', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI'].forEach((s, k) => { const a = k / 12 * TAU - Math.PI / 2, rr = cR - 62 * SC; text(s, clock.x + Math.cos(a) * rr + CW / 2, clock.y + Math.sin(a) * rr, FACE[2], fch, fco); });
+  for (let k = 0; k < 120; k++) { const a = k / 120 * TAU, rr = cR * 0.5; F(Math.floor((clock.x + Math.cos(a) * rr) / CW), Math.floor((clock.y + Math.sin(a) * rr) / CH), k % 2 ? '.' : ':', FACE[0]); }
+  text('* TEMPUS FUGIT *', clock.x, clock.y - cR * 0.36, FACE[1], fch, fco);
+  for (const G of gauges) { dial(G.x, G.y, G.r, 8 * SC, '#0e0a08', G.hue ? STEELM : COPPER);
+    for (let k = 0; k <= 10; k++) { const a = Math.PI * 0.8 + k / 10 * Math.PI * 1.4, rr = G.r - 15 * SC; F(Math.floor((G.x + Math.cos(a) * rr) / CW), Math.floor((G.y + Math.sin(a) * rr) / CH), k > 7 ? '!' : k % 5 === 0 ? '|' : '.', GA[k > 7 ? 4 : G.hue]); }
+    text(G.hue ? 'PSI' : 'BAR', G.x, G.y + G.r * 0.42, GA[G.hue], fch, fco); }
+  dial(furnace.x, furnace.y, furnace.r, 9 * SC, '#1a0a04', BRONZE);
+  // cylinders
+  const box = (x0, y0, x1, y1, hz) => { fgX.fillStyle = '#17100c'; fgX.fillRect(x0, y0, x1 - x0, y1 - y0); fgX.strokeStyle = '#6a3a1c'; fgX.lineWidth = 5 * SC; fgX.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    const q0 = Math.floor(x0 / CW), q1 = Math.floor(x1 / CW), r0 = Math.floor(y0 / CH), r1 = Math.floor(y1 / CH);
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const e = r === r0 || r === r1, s = q === q0 || q === q1; F(q, r, e && s ? '+' : e ? '=' : s ? '|' : ' ', COPPER.ramp[e && s ? 3 : (q + r) % 4 === 0 ? 2 : 1]); } };
+  box(pistonH.x0, pistonH.y - pistonH.h, pistonH.x1, pistonH.y + pistonH.h, true); box(pistonV.x - pistonV.w, pistonV.y0, pistonV.x + pistonV.w, pistonV.y1, false);
+}
+
+function hand(a, len, back, wd, col, colStr) {
+  const cs = Math.cos(a), sn = Math.sin(a), x1 = clock.x - cs * back, y1 = clock.y - sn * back, x2 = clock.x + cs * len, y2 = clock.y + sn * len;
+  ctx.strokeStyle = colStr; ctx.lineWidth = wd; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); ctx.lineCap = 'butt';
+  line(x1, y1, x2, y2, col); if (wd > 7) { line(x1 - sn * wd * 0.35, y1 + cs * wd * 0.35, x2 - sn * wd * 0.2, y2 + cs * wd * 0.2, col); line(x1 + sn * wd * 0.35, y1 - cs * wd * 0.35, x2 + sn * wd * 0.2, y2 - cs * wd * 0.2, col); }
+  put(Math.floor(x2 / CW), Math.floor(y2 / CH), col === HAND[2] ? '*' : '@', col);
+}
+function puff(x, y, vx, vy, n) { for (const p of steam) { if (p.life > 0) continue; p.x = x + (Math.random() - 0.5) * 8; p.y = y; p.vx = vx + (Math.random() - 0.5) * 26; p.vy = vy - Math.random() * 30; p.max = p.life = 1.6 + Math.random() * 2.2; if (--n <= 0) break; } }
+
+let last = 0, tPrev = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 20, dt = Math.min(0.1, t - tPrev); tPrev = t;
+  const D = new Date(), ms = D.getMilliseconds(), sec = D.getSeconds(), mn = D.getMinutes(), hr = D.getHours();
+  const tick = 1 - Math.pow(1 - Math.min(1, ms / 170), 3), secE = sec - 1 + tick + (ms < 260 ? Math.sin(ms / 260 * Math.PI * 3) * 0.06 * (1 - ms / 260) : 0), secF = sec + ms / 1000;
+  for (let i = 0; i < N; i++) chb[i] = sch[i];
+  cob.set(sco);
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(bgC, 0, 0, W, H);
+
+  // gear angles: roots turn freely, children are slaved to their parents; the clock's own pair follows the seconds
+  for (const G of gears) G.th = G.esc ? secE * TAU / G.N : G.clock ? secE * TAU / 60 * 3 : G.parent ? -G.parent.th * G.parent.N / G.N + G.c0 : t * G.w;
+  for (const G of gears) if (!G.front) { gearVec(G); gearAscii(G); }
+  // connecting rods and piston heads (behind the cylinder walls' ASCII, in front of the gears)
+  { const p = pistonH, G = p.g, px = G.x + Math.cos(G.th) * p.pin, py = G.y + Math.sin(G.th) * p.pin, sx = px + Math.sqrt(p.L * p.L - (p.y - py) * (p.y - py)), hx = sx + 64 * SC;
+    ctx.strokeStyle = '#5c6a7c'; ctx.lineWidth = 7 * SC; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(sx, p.y); ctx.lineTo(hx, p.y); ctx.stroke();
+    line(px, py, sx, p.y, STEELM.ramp[2]); line(sx, p.y, hx, p.y, STEELM.ramp[3], '='); put(Math.floor(px / CW), Math.floor(py / CH), '@', STEEL); put(Math.floor(sx / CW), Math.floor(p.y / CH), 'O', STEEL);
+    p.hx = hx; p.ext = (hx - p.x0) / (p.x1 - p.x0); }
+  { const p = pistonV, G = p.g, px = G.x + Math.cos(G.th) * p.pin, py = G.y + Math.sin(G.th) * p.pin, sy = py - Math.sqrt(p.L * p.L - (p.x - px) * (p.x - px)), hy = sy - 56 * SC;
+    ctx.strokeStyle = '#5c6a7c'; ctx.lineWidth = 7 * SC; ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(p.x, sy); ctx.lineTo(p.x, hy); ctx.stroke();
+    line(px, py, p.x, sy, STEELM.ramp[2]); line(p.x, sy, p.x, hy, STEELM.ramp[3], 'H'); put(Math.floor(px / CW), Math.floor(py / CH), '@', STEEL); put(Math.floor(p.x / CW), Math.floor(sy / CH), 'O', STEEL);
+    p.hy = hy; p.ext = (p.y1 - hy) / (p.y1 - p.y0); }
+
+  ctx.drawImage(fgC, 0, 0, W, H);
+  for (let i = 0; i < N; i++) if (fch[i] !== undefined) { chb[i] = fch[i]; cob[i] = fco[i]; }
+  // piston heads inside their cylinders
+  { const p = pistonH, q = Math.floor(p.hx / CW), r0 = Math.floor((p.y - p.h) / CH) + 1, r1 = Math.floor((p.y + p.h) / CH) - 1;
+    ctx.fillStyle = '#8a98aa'; ctx.fillRect(p.hx - 5 * SC, p.y - p.h + 4, 12 * SC, p.h * 2 - 8);
+    for (let r = r0; r <= r1; r++) { put(q, r, '#', STEELM.ramp[3]); put(q + 1, r, ']', STEELM.ramp[2]); for (let k = Math.floor(p.x0 / CW) + 1; k < q; k++) if (r === Math.floor(p.y / CH)) put(k, r, '=', STEELM.ramp[2]); }
+    if (p.rising && p.ext < p.prev) puff(p.x1 + 4, p.y - p.h, 22, -34, 10); p.rising = p.ext > p.prev; p.prev = p.ext; }
+  { const p = pistonV, r = Math.floor(p.hy / CH), q0 = Math.floor((p.x - p.w) / CW) + 1, q1 = Math.floor((p.x + p.w) / CW) - 1;
+    ctx.fillStyle = '#8a98aa'; ctx.fillRect(p.x - p.w + 4, p.hy - 5 * SC, p.w * 2 - 8, 12 * SC);
+    for (let q = q0; q <= q1; q++) { put(q, r, '#', STEELM.ramp[3]); put(q, r + 1, '=', STEELM.ramp[2]); } for (let k = r + 2; k < Math.floor(p.y1 / CH); k++) put(Math.floor(p.x / CW), k, 'H', STEELM.ramp[2]);
+    if (p.rising && p.ext < p.prev) puff(p.x, p.y0 - 4, 6, -40, 10); p.rising = p.ext > p.prev; p.prev = p.ext; }
+
+  // clock: its own little gear pair behind the hands, digital plate, then hour / minute / second hands
+  for (const G of gears) if (G.front) { gearVec(G); gearAscii(G); }
+  const two = v => (v < 10 ? '0' : '') + v, cy2 = clock.y + clock.R * 0.42;
+  ctx.fillStyle = '#241008'; ctx.fillRect(clock.x - 46 * SC - 14, cy2 - 6, 92 * SC + 28, CH + 12); ctx.strokeStyle = '#8a5a24'; ctx.lineWidth = 2; ctx.strokeRect(clock.x - 46 * SC - 14, cy2 - 6, 92 * SC + 28, CH + 12);
+  text(two(hr) + (ms < 500 ? ':' : ' ') + two(mn) + (ms < 500 ? ':' : ' ') + two(sec), clock.x, cy2 + 4, NIX[1]);
+  ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = 6;
+  hand(((hr % 12) + mn / 60) / 12 * TAU - Math.PI / 2, clock.R * 0.5, 16 * SC, 11 * SC, HAND[0], '#6e5a38');
+  hand((mn + secF / 60) / 60 * TAU - Math.PI / 2, clock.R * 0.76, 22 * SC, 8 * SC, HAND[1], '#5c4a26');
+  hand(secE / 60 * TAU - Math.PI / 2, clock.R * 0.82, 44 * SC, 3 * SC, HAND[2], '#7a1c18');
+  ctx.shadowBlur = 0; ctx.fillStyle = '#c89a44'; ctx.beginPath(); ctx.arc(clock.x, clock.y, 9 * SC, 0, TAU); ctx.fill();
+  put(Math.floor(clock.x / CW), Math.floor(clock.y / CH), '@', HAND[0]);
+
+  // pendulum: one swing per second, with the anchor rocking over the escape wheel
+  { const a = 0.3 * Math.sin(Math.PI * secF), bx = pend.x + Math.sin(a) * pend.L, by = pend.y + Math.cos(a) * pend.L;
+    ctx.strokeStyle = '#7a8898'; ctx.lineWidth = 5 * SC; ctx.beginPath(); ctx.moveTo(pend.x, pend.y); ctx.lineTo(bx, by); ctx.stroke();
+    ctx.strokeStyle = '#8a6a2a'; ctx.lineWidth = 6 * SC; ctx.beginPath(); for (const s of [-1, 1]) { const aa = a + Math.PI / 2 + s * 0.95; ctx.moveTo(pend.x, pend.y); ctx.lineTo(pend.x + Math.cos(aa) * 78 * SC, pend.y + Math.sin(aa) * 78 * SC); line(pend.x, pend.y, pend.x + Math.cos(aa) * 78 * SC, pend.y + Math.sin(aa) * 78 * SC, BRASS.ramp[2]); } ctx.stroke();
+    line(pend.x, pend.y, bx, by, STEELM.ramp[2]);
+    let gr = ctx.createRadialGradient(bx - pend.R * 0.3, by - pend.R * 0.3, 2, bx, by, pend.R); gr.addColorStop(0, '#b88a30'); gr.addColorStop(1, '#4a3210'); ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(bx, by, pend.R, 0, TAU); ctx.fill();
+    for (let r = Math.floor((by - pend.R) / CH); r <= (by + pend.R) / CH; r++) for (let q = Math.floor((bx - pend.R) / CW); q <= (bx + pend.R) / CW; q++) { const dx = (q + 0.5) * CW - bx, dy = (r + 0.5) * CH - by, d = Math.hypot(dx, dy) / pend.R; if (d > 1) continue;
+      const l = (-dx - dy) / pend.R * 0.6 + 0.5 - d * 0.2; put(q, r, d > 0.82 ? och(Math.atan2(dy, dx) + Math.PI / 2) : l > 0.75 ? '@' : l > 0.45 ? '#' : '%', BRASS.ramp[d > 0.82 ? 2 : l > 0.75 ? 3 : l > 0.45 ? 2 : 1]); }
+    put(Math.floor(pend.x / CW), Math.floor(pend.y / CH), 'O', STEEL); }
+
+  // gauges: needles twitch around a slowly wandering pressure
+  for (const G of gauges) { const v = 0.55 + Math.sin(t * 0.31 + G.ph) * 0.22 + Math.sin(t * 7 + G.ph) * 0.02 + (pistonH.rising ? 0.04 : 0), a = Math.PI * 0.8 + v * Math.PI * 1.4, x2 = G.x + Math.cos(a) * (G.r - 20 * SC), y2 = G.y + Math.sin(a) * (G.r - 20 * SC);
+    let gr = ctx.createRadialGradient(G.x, G.y, 0, G.x, G.y, G.r - 8 * SC); gr.addColorStop(0, G.hue ? 'rgba(70,220,190,.34)' : 'rgba(255,170,60,.36)'); gr.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(G.x, G.y, G.r - 8 * SC, 0, TAU); ctx.fill();
+    ctx.strokeStyle = G.hue ? '#baffee' : '#ffe6a8'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(G.x, G.y); ctx.lineTo(x2, y2); ctx.stroke();
+    line(G.x, G.y, x2, y2, GA[G.hue + 1]); put(Math.floor(G.x / CW), Math.floor(G.y / CH), 'O', GA[G.hue + 1]); }
+  // furnace porthole
+  { const f = furnace, R = f.r - 9 * SC, fl = 0.75 + 0.25 * Math.sin(t * 9) * Math.sin(t * 5.3);
+    let gr = ctx.createRadialGradient(f.x, f.y + R * 0.4, 0, f.x, f.y, f.r * 2.4); gr.addColorStop(0, `rgba(255,170,50,${(0.55 * fl).toFixed(3)})`); gr.addColorStop(0.4, `rgba(255,90,20,${(0.2 * fl).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,60,10,0)'); ctx.fillStyle = gr; ctx.fillRect(f.x - f.r * 2.4, f.y - f.r * 2.4, f.r * 4.8, f.r * 4.8);
+    for (let r = Math.floor((f.y - R) / CH); r <= (f.y + R) / CH; r++) for (let q = Math.floor((f.x - R) / CW); q <= (f.x + R) / CW; q++) { const dx = (q + 0.5) * CW - f.x, dy = (r + 0.5) * CH - f.y; if (dx * dx + dy * dy > R * R) continue;
+      const hgt = (R - dy) / (2 * R), n = Math.sin(q * 1.3 + t * 7 + Math.sin(r * 0.9 - t * 9) * 1.5) * 0.5 + 0.5 + (hash(q + Math.floor(t * 12), r) - 0.5) * 0.5, e = hgt * 1.25 - n * 0.55;
+      if (e < 0.75) put(q, r, e < 0.1 ? '@' : e < 0.3 ? '#' : e < 0.5 ? 'A' : '^', FIREC[e < 0.1 ? 0 : e < 0.3 ? 1 : e < 0.5 ? 2 : 3]); else if (n > 0.85) put(q, r, '.', FIREC[2]); } }
+  // lamps chase along the top
+  for (const l of lamps) { const on = Math.floor(t * 2.5) % 8 === l.k || (l.k === 5 && sec % 2 === 0), q = Math.floor(l.x / CW), r = Math.floor(l.y / CH), col = on ? LAMP[l.k === 5 ? 0 : l.k % 2 ? 1 : 2] : LAMP[3];
+    put(q - 1, r, '(', PLATE[2]); put(q, r, on ? '@' : 'o', col); put(q + 1, r, ')', PLATE[2]);
+    if (on) { ctx.fillStyle = l.k === 5 ? 'rgba(255,70,60,.35)' : l.k % 2 ? 'rgba(255,200,80,.35)' : 'rgba(90,240,150,.3)'; ctx.beginPath(); ctx.arc((q + 0.5) * CW, (r + 0.5) * CH, 11, 0, TAU); ctx.fill(); } }
+  // steam: bursts at the end of each piston stroke, plus a wheezing valve on the top pipe
+  if (Math.sin(t * 0.8) > 0.2 && Math.random() < 0.7) puff(X(900), Y(34), 14, -6, 1);
+  if (Math.random() < 0.3) puff(X(1404), Y(650), -10, -14, 1);
+  if (Math.random() < 0.3) puff(X(150), Y(104), 12, 10, 1);
+  if (Math.random() < 0.2) puff(pistonH.x1 + 4, pistonH.y - pistonH.h, 8, -16, 1);
+  for (const p of steam) { if (p.life <= 0) continue; p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.x += Math.sin(t * 3 + p.max * 20) * 12 * dt; p.vx *= 0.985; p.vy = p.vy * 0.985 - 16 * dt; const k = 1 - p.life / p.max, q = Math.floor(p.x / CW), r = Math.floor(p.y / CH), col = STEAMC[k < 0.2 ? 0 : k < 0.45 ? 1 : k < 0.75 ? 2 : 3];
+    put(q, r, k < 0.2 ? '@' : k < 0.45 ? 'O' : k < 0.75 ? 'o' : '.', col); if (k > 0.15 && k < 0.7) { put(q + 1, r, k < 0.45 ? 'o' : '.', col); put(q, r - 1, k < 0.45 ? 'o' : '\'', col); } }
+
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

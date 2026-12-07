@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Derin Hendek</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #01060e; }
+  body { background: linear-gradient(180deg, #071d33 0%, #05152a 22%, #030d1c 55%, #020812 80%, #01050b 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.85) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A deep-sea trench in ASCII. A yellow submarine cruises a slow, continuous loop around two rock spires:
+// it glides across the foreground, banks away at the end of the trench (seen foreshortened), returns small
+// and dim behind the spires, then swings round towards us again with its lamp flaring. Its searchlight
+// sweeps smoothly and brightens whatever it touches (every material has dim / mid / lit shades).
+// The scenery lives on the character grid; everything that moves - submarine, anglerfish, eels, lanternfish,
+// siphonophores, bubbles, marine snow - is drawn at fractional pixel positions so motion never steps by cells.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, pch, pco, cop, pmask, order, cnt, last = 0;
+let wl, wr, wl2, wr2, floor, chim, worms, snow, bubbles, bi = 0, eels, lant, siph;
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const rgb = (r, gg, b, a) => pal('rgba(' + (r | 0) + ',' + (gg | 0) + ',' + (b | 0) + ',' + (a === undefined ? 1 : a) + ')');
+// every material is a triple: dim, mid, lit  (index % 3 is its brightness level)
+const M = (r, gg, b) => { const i = rgb(r * .34, gg * .36, b * .42); rgb(r * .68, gg * .7, b * .74); rgb(Math.min(255, r * 1.1 + 30), Math.min(255, gg * 1.1 + 30), Math.min(255, b * 1.1 + 30)); return i; };
+const BEAM = rgb(140, 215, 255, .22); rgb(185, 232, 255, .42); rgb(228, 247, 255, .7);
+const FAR = M(52, 74, 118), ROCK = M(96, 116, 158), ROCK2 = M(128, 120, 150), SAND = M(124, 122, 136), CHIM = M(150, 112, 100), HOT = M(255, 150, 56),
+  SMOKE = M(160, 160, 188), TUBE = M(232, 226, 214), WRED = M(255, 58, 72), SNOW = M(150, 182, 214), HULL = M(255, 204, 40), HULLD = M(214, 138, 30),
+  PORT = M(255, 246, 200), LEDG = M(70, 255, 120), LEDA = M(255, 200, 50), LEDR = M(255, 70, 60), LEDOFF = M(90, 86, 70), ANG = M(160, 98, 132),
+  TEETH = M(238, 236, 220), LURE = M(130, 255, 215), EEL = M(128, 100, 190), PHOTO = M(110, 230, 255), LANT = M(150, 164, 196), SIPH = M(255, 104, 220),
+  SIPH2 = M(120, 150, 255), BUB = M(170, 226, 255), SPIRE = M(112, 138, 176), SPIRE2 = M(142, 132, 168);
+const SUB = ["                         _[]_", "                        |    |", "                   _____|____|______", "   \\|        _.-=''##################''=-._", "   \\|     .='##############################'=._",
+  "  --X=====(#####(@@)####(@@)####(@@)####(@@)####`-.", "   /|     '=.##################################.-')>", "   /|        `'-=..##########################..=-'", "                   `\"==o===o===o===o===o===o==\"'", "                     _/_/               \\_\\_"];
+const ANGLER = ["         _.._", "        /    `.         __....__", "       *       \\   _.-'########`'-._        .", "                \\.'##O#############`-.    /#|", "         .vVvVvV/######################`-./##|", "        <   ' ' ########################>###|", "         `^A^A^A\\#####################.-'\\##|", "                 `.################_.'     \\#|", "                   `'-..______..-'`          '"];
+const SUBW = 52, SUBCX = 26, SUBCY = 5;
+const CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+const PILS = [{ f: 0.385, top: 0.27, wt: 2.2, wb: 11 }, { f: 0.535, top: 0.55, wt: 1.8, wb: 8 }];
+
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const vn = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = clamp((v - a) / (b - a), 0, 1); return v * v * (3 - 2 * v); };
+const put = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+// raise the brightness level of everything within a radius (in column units) of a point light
+function glowAt(x, y, rad) {
+  const rr = rad / ASP;
+  for (let r = Math.max(0, Math.floor(y - rr)); r <= Math.min(ROWS - 1, y + rr); r++) for (let q = Math.max(0, Math.floor(x - rad)); q <= Math.min(COLS - 1, x + rad); q++) {
+    const i = r * COLS + q; if (!chb[i]) continue; const d = Math.hypot(q - x, (r - y) * ASP) / rad; if (d >= 1) continue;
+    const l = cob[i] % 3, nl = Math.min(2, l + (d < 0.45 ? 2 : 1)); cob[i] += nl - l; }
+}
+// free-layer text: a glyph at any pixel position
+let curFS = -1;
+const fs = p => { if (p !== curFS) { curFS = p; ctx.fillStyle = PAL[p]; } };
+const txt = (s, x, y, p) => { fs(p); ctx.fillText(s, x, y); };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); order = new Int32Array(N); cnt = new Int32Array(PAL.length + 1);
+  wl = new Float32Array(ROWS); wr = new Float32Array(ROWS); wl2 = new Float32Array(ROWS); wr2 = new Float32Array(ROWS); floor = new Int16Array(COLS);
+  for (let r = 0; r < ROWS; r++) { const low = Math.max(0, r - ROWS * 0.6) * 0.45, led = Math.max(0, 1 - Math.abs(r - ROWS * 0.3) / 5) * 5, led2 = Math.max(0, 1 - Math.abs(r - ROWS * 0.62) / 4) * 6;
+    wl[r] = COLS * 0.035 + vn(r * 0.13, 1.5) * 12 + vn(r * 0.5, 7) * 3.5 + low + led2;
+    wr[r] = COLS - (COLS * 0.035 + vn(r * 0.12, 4.5) * 12 + vn(r * 0.55, 9) * 3.5 + low + led);
+    wl2[r] = wl[r] + 5 + vn(r * 0.09, 21) * 16; wr2[r] = wr[r] - 5 - vn(r * 0.1, 33) * 16; }
+  chim = [{ f: 0.17, h: 14 }, { f: 0.65, h: 11 }, { f: 0.85, h: 7 }, { f: 0.26, h: 6 }].map((o, k) => ({ cx: Math.round(COLS * o.f), h: Math.round(o.h * ROWS / 82), k }));
+  for (let q = 0; q < COLS; q++) { let f = ROWS * 0.885 + Math.sin(q * 0.035 + 2) * 1.6 + vn(q * 0.2, 3) * 2.2; for (const m of chim) { const d = Math.abs(q - m.cx); if (d < 14) f -= 3.2 * Math.pow(Math.cos(d / 14 * 1.5708), 2); } floor[q] = Math.floor(f); }
+  worms = []; for (const m of chim) { m.base = floor[m.cx]; for (let k = 0; k < 13; k++) { const q = m.cx + (k % 2 ? 1 : -1) * (5 + Math.floor(Math.random() * 10)); if (q > 1 && q < COLS - 1) worms.push({ q, h: 2 + Math.floor(Math.random() * 5), ph: Math.random() * 6.3 }); } }
+  snow = Array.from({ length: 300 }, () => ({ x: Math.random() * W, y: Math.random() * H, s: 5 + Math.random() * 15, ph: Math.random() * 6.3 }));
+  bubbles = Array.from({ length: 80 }, () => ({ l: 0, x: 0, y: 0, vx: 0, vy: 0, ph: 0 }));
+  eels = [{ x: W * 0.9, y: H * 0.17, dir: -1, ph: 0, sp: 17, far: 1 }, { x: W * 0.2, y: H * 0.74, dir: 1, ph: 2, sp: 13, far: 0 }];
+  lant = Array.from({ length: 18 }, (_, i) => ({ x: Math.random() * W, y: H * (0.12 + Math.random() * 0.62), vx: (i % 2 ? 1 : -1) * (14 + Math.random() * 20), ph: Math.random() * 6.3, far: i % 3 !== 0 }));
+  siph = [{ x: W * 0.13, y: H * 0.14, ph: 0, n: 24, m: SIPH }, { x: W * 0.74, y: H * 0.1, ph: 3, n: 18, m: SIPH2 }, { x: W * 0.45, y: H * 0.72, ph: 5, n: 14, m: SIPH }];
+  // rock spires: static glyphs + a solid mask so they hide whatever passes behind them
+  pch = new Uint8Array(N); pco = new Uint8Array(N); cop = new Uint8Array(N);
+  pmask = document.createElement('canvas'); pmask.width = W; pmask.height = H; const mk = pmask.getContext('2d'); mk.fillStyle = '#050a16';
+  const Ls = new Int16Array(ROWS + 1), Rs = new Int16Array(ROWS + 1);
+  PILS.forEach((p, k) => { const cx = COLS * p.f, top = Math.round(ROWS * p.top), span = ROWS * 0.9 - top;
+    for (let r = top; r <= ROWS; r++) { const u = Math.min(1.12, (r - top) / span), hw = p.wt + (p.wb - p.wt) * Math.pow(u, 1.8) + vn(r * 0.3, k * 7 + 2) * 2.6 + Math.max(0, 1 - Math.abs(u - 0.42) * 9) * 2.5,
+        mid = cx + (vn(r * 0.1, k * 5 + 9) - 0.5) * 8; Ls[r] = Math.round(mid - hw); Rs[r] = Math.round(mid + hw); }
+    for (let r = top; r < ROWS; r++) { const L = Ls[r], R = Rs[r], strat = (r + Math.floor(vn(r * 0.3, 5 + k) * 3)) % 6 === 0;
+      mk.fillRect(L * CW, r * CH, (R - L + 1) * CW, CH);
+      for (let q = L; q <= R; q++) { if (q < 0 || q >= COLS) continue; const i = r * COLS + q, h = hash(q + k * 31, r), e = (q - L) / (R - L + 0.01); let ch, col;
+        if (r === top) { ch = q === L ? '.' : q === R ? '.' : '-'; col = SPIRE + 1; }
+        else if (q === L) { ch = Ls[r + 1] < L ? '/' : Ls[r + 1] > L ? '\\' : '|'; col = SPIRE + 1; }
+        else if (q === R) { ch = Rs[r + 1] > R ? '\\' : Rs[r + 1] < R ? '/' : '|'; col = SPIRE; }
+        else if (h > 0.988 && e > 0.15 && e < 0.85) { ch = '*'; col = PHOTO + 1; }
+        else { ch = strat ? (h < 0.8 ? '=' : '-') : e > 0.72 ? (h < 0.5 ? ':' : ';') : h < 0.25 ? '%' : h < 0.55 ? '#' : h < 0.8 ? '&' : ';'; col = (h < 0.2 ? SPIRE2 : SPIRE) + (e < 0.3 && !strat ? 1 : 0); }
+        pch[i] = ch.charCodeAt(0); pco[i] = col; } } });
+}
+function drawGrid(cb, ob) {
+  const n = PAL.length; let i; cnt.fill(0);
+  for (i = 0; i < N; i++) if (cb[i]) cnt[ob[i] + 1]++;
+  for (i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+  for (i = 0; i < N; i++) if (cb[i]) order[cnt[ob[i]]++] = i;
+  let k2 = 0;
+  for (let p = 0; p < n; p++) { const e = cnt[p]; if (e > k2) { ctx.fillStyle = PAL[p]; for (; k2 < e; k2++) { i = order[k2]; ctx.fillText(CHS[cb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } } }
+  curFS = -1;
+}
+// ---- submarine state (all floats; th is the position on its loop around the spires)
+let th = 2.2, sx = 0, sy = 0, srot = 0, ssx = 1, ssy = 1, sz = 0, sface = 1, nx0 = 0, ny0 = 0, bdx = 1, bdy = 0, bLen = 1, bOn = 0;
+const TH = 0.2;
+function beamI(x, y) { const dx = x - nx0, dy = y - ny0, al = dx * bdx + dy * bdy; if (al <= 0 || al > bLen) return 0;
+  const e = Math.abs(-dx * bdy + dy * bdx) / (al * TH + 5); return e >= 1 ? 0 : Math.pow(1 - e, 0.6) * (1 - al / bLen) * 1.25 * bOn; }
+function lightGrid(cb, ob) { for (let r = 0; r < ROWS; r++) { const y = (r + 0.5) * CH; for (let q = 0; q < COLS; q++) { const i = r * COLS + q; if (!cb[i]) continue;
+  const I = beamI((q + 0.5) * CW, y); if (I > 0.1) { const l = ob[i] % 3, nl = Math.min(2, l + (I > 0.42 ? 2 : 1)); ob[i] += nl - l; } } } }
+function drawSub(t) {
+  const dep = (sy / H - 0.3) / 0.17; let led = 0;
+  ctx.save(); ctx.translate(sx, sy); ctx.rotate(srot); ctx.scale(ssx, ssy);
+  ctx.fillStyle = sz < 0 ? '#08101c' : '#0c0a05'; ctx.beginPath();
+  for (let y = 0; y < SUB.length; y++) { const ln = SUB[y]; for (let i = 0; i < ln.length; i++) if (ln[i] !== ' ') ctx.rect((i - SUBCX) * CW - 0.5, (y - SUBCY) * CH - 0.5, CW + 1, CH + 1); }
+  ctx.fill(); curFS = -1;
+  ctx.globalAlpha = 0.62 + 0.38 * sstep(-1, 0.3, sz);
+  for (let y = 0; y < SUB.length; y++) { const ln = SUB[y]; for (let i = 0; i < ln.length; i++) { const ch = ln[i]; if (ch === ' ') continue; let col = HULL + 1, cc = ch;
+    if (ch === '#') { col = y <= 3 ? HULL + 2 : y === 4 ? HULL + 1 : y === 5 ? HULL + ((i * 3) % 7 === 0 ? 0 : 1) : HULLD + 1; cc = y >= 6 ? '=' : y <= 3 ? '%' : '#'; }
+    else if (ch === "@") { col = PORT + 2; cc = "O"; } else if (ch === "X") { cc = "|/-\\"[Math.floor(t * 14) & 3]; col = TUBE + 1; }
+    else if (ch === 'o') { const on = led <= dep * 5 + 0.5 || led === Math.floor(t * 4) % 6; col = on ? (led < 2 ? LEDG : led < 4 ? LEDA : LEDR) + 2 : LEDOFF + 1; cc = on ? 'O' : 'o'; led++; }
+    else if (ch === '[' || ch === ']') col = LEDR + (Math.sin(t * 4) > 0 ? 2 : 0); else if (ch === '>') col = PORT + 2;
+    else if (y >= 8) col = HULLD + 1; else if (i < 10) col = HULLD + 1; else col = HULL + 2;
+    txt(cc, (i - SUBCX) * CW, (y - SUBCY) * CH, col); } }
+  ctx.restore(); curFS = -1;
+}
+function drawEel(e, t) {
+  const y0 = e.y + Math.sin(t * 0.2 + e.ph) * 44, d = e.dir;
+  for (let i = 0; i < 34; i++) { const yy = y0 + Math.sin(i * 0.33 - t * 2.4 + e.ph) * (2 + i * 0.55), x = e.x - d * i * CW;
+    if (x < -10 || x > W + 10) continue;
+    if (i === 0) { txt(d > 0 ? '\\' : '/', x, yy - CH, EEL + 1); txt(d > 0 ? '/' : '\\', x, yy + CH, EEL + 1); txt(d > 0 ? '>' : '<', x, yy, EEL + 1); }
+    else if (i < 4) { txt('_', x, yy - CH, EEL + 1); txt(i === 2 ? 'o' : '#', x, yy, i === 2 ? PHOTO + 2 : EEL + 1); txt(i < 3 ? '=' : "'", x, yy + CH, EEL + 1); }
+    else txt(i < 12 ? '=' : i < 26 ? '~' : '-', x, yy, EEL + (i < 12 ? 1 : 0));
+    if (i === 33) { ctx.globalAlpha = 0.55 + 0.45 * Math.sin(t * 3 + e.ph); txt('*', x - d * CW, yy, PHOTO + 2); ctx.globalAlpha = 1; } }
+}
+function drawLant(f, t) { const y = f.y + Math.sin(t * 0.6 + f.ph) * 16, s = f.vx > 0 ? "}=:>" : "<:={", lit = beamI(f.x + 14, y + 5) > 0.2 ? 2 : 0;
+  txt(s, f.x, y, LANT + (lit || (f.far ? 0 : 1))); ctx.globalAlpha = 0.5 + 0.5 * Math.sin(t * 2.5 + f.ph); txt(':', f.x + (f.vx > 0 ? 2 : 1) * CW, y, PHOTO + 2); ctx.globalAlpha = 1; }
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now; const t = now / 1000; let i, q, r;
+  chb.fill(0);
+
+  // ---- submarine kinematics: an orbit seen side-on (x across the trench, sz = depth towards the viewer)
+  th += dt * 0.088 * (0.7 + 0.3 * Math.abs(Math.sin(th)));
+  sz = Math.sin(th); const f = -sz, dsc = 0.8 + 0.2 * sz;
+  sx = W * (0.5 + 0.275 * Math.cos(th)); sy = H * (0.385 + 0.085 * Math.sin(2 * th + 0.6)) - (1 - sz) * H * 0.012 + Math.sin(t * 0.5) * 3;
+  sface = f >= 0 ? 1 : -1; ssx = dsc * sface * Math.sqrt((f * f + 0.06) / 1.06); ssy = dsc;
+  const pitch = clamp(-0.17 * H * Math.cos(2 * th + 0.6) / (0.275 * W) * 0.8, -0.13, 0.13) * Math.abs(f); srot = -pitch * sface;
+  const cr = Math.cos(srot), sn = Math.sin(srot), lxn = (SUBW - SUBCX) * CW * ssx, lyn = 1.5 * CH * ssy;
+  nx0 = sx + cr * lxn - sn * lyn; ny0 = sy + sn * lxn + cr * lyn;
+  const phi = 0.24 + 0.34 * Math.sin(t * 0.27) + 0.05 * Math.sin(t * 0.71), bx = sface * Math.cos(phi), by = Math.sin(phi);
+  bdx = cr * bx - sn * by; bdy = sn * bx + cr * by;
+  bOn = sstep(0.12, 0.55, Math.abs(f)) * (sz < 0 ? 0.75 : 1); bLen = W * 0.5 * dsc * (0.3 + 0.7 * Math.abs(f));
+  const near = sz >= 0;
+
+  // far rock faces, then the near trench walls with strata and lit edges
+  for (r = 0; r < ROWS; r++) {
+    for (q = Math.floor(wl[r]); q <= wl2[r]; q++) { const h = hash(q, r); if (h < 0.5) put(q, r, q > wl2[r] - 1.5 ? ')' : h < 0.12 ? ':' : h < 0.3 ? '.' : (r % 6 === 2 ? '-' : ';'), FAR + (q > wl2[r] - 1.5 ? 1 : 0)); }
+    for (q = Math.ceil(wr2[r]); q <= wr[r]; q++) { const h = hash(q, r); if (h < 0.5) put(q, r, q < wr2[r] + 1.5 ? '(' : h < 0.12 ? ':' : h < 0.3 ? '.' : (r % 6 === 4 ? '-' : ';'), FAR + (q < wr2[r] + 1.5 ? 1 : 0)); }
+    const strat = (r + Math.floor(vn(r * 0.3, 2) * 3)) % 7 === 0;
+    for (q = 0; q < wl[r]; q++) { const e = wl[r] - q, h = hash(q, r); put(q, r, e < 1 ? (wl[Math.min(ROWS - 1, r + 1)] > wl[r] ? '\\' : '/') : strat ? '=' : h < 0.25 ? '%' : h < 0.55 ? '#' : h < 0.8 ? '&' : ';', (h < 0.2 ? ROCK2 : ROCK) + (e < 2.2 ? 1 : 0)); }
+    for (q = Math.ceil(wr[r]); q < COLS; q++) { const e = q - wr[r], h = hash(q, r); put(q, r, e < 1 ? (wr[Math.min(ROWS - 1, r + 1)] > wr[r] ? '\\' : '/') : strat ? '=' : h < 0.25 ? '%' : h < 0.55 ? '#' : h < 0.8 ? '&' : ';', (h < 0.2 ? ROCK2 : ROCK) + (e < 2.2 ? 1 : 0)); }
+  }
+  // black smokers: plumes of slowly rolling smoke, glowing at the mouth
+  for (const m of chim) {
+    const top = m.base - m.h, ph = Math.min(top - 4, ROWS * 0.6);
+    for (let dy = 1; dy < ph; dy++) { r = top - dy; const cxp = m.cx + Math.sin(t * 0.25 + dy * 0.07 + m.k * 2) * dy * 0.1 + dy * 0.05 * (m.k % 2 ? -1 : 1), w = 1.7 + dy * 0.25, fade = 1 - dy / ph * 0.8;
+      for (q = Math.floor(cxp - w); q <= cxp + w; q++) { const e = Math.abs(q - cxp) / w, n = vn(q * 0.33 + m.k * 9, r * 0.3 + t * 0.9), dens = n * (1.2 - e) * fade; if (dens < 0.36) continue;
+        put(q, r, dens > 0.78 ? '@' : dens > 0.64 ? '%' : dens > 0.53 ? '&' : dens > 0.45 ? ':' : '.', dy < 3 ? HOT + 2 : dy < 7 ? HOT + (n > 0.6 ? 1 : 0) : SMOKE + (dens > 0.68 ? 1 : 0)); } }
+  }
+  // sea floor
+  for (q = 0; q < COLS; q++) for (r = floor[q]; r < ROWS; r++) { const h = hash(q, r); put(q, r, r === floor[q] ? (h < 0.4 ? '_' : h < 0.7 ? '.' : '-') : h < 0.2 ? 'o' : h < 0.45 ? ':' : h < 0.7 ? '.' : ',', SAND + (r === floor[q] ? 1 : 0)); }
+  // chimneys with glowing cracks
+  for (const m of chim) for (let y = 0; y <= m.h; y++) { r = m.base - y; const hw = 1.3 + Math.pow(1 - y / m.h, 1.4) * 4.2 + hash(y, m.k) * 1.1;
+    for (q = Math.round(m.cx - hw); q <= m.cx + hw; q++) { const edge = Math.abs(q - m.cx) > hw - 1, h = hash(q, r + m.k * 5);
+      if (y === m.h) put(q, r, Math.sin(t * 2.3 + q * 1.7) > 0 ? '^' : '~', HOT + 2);
+      else if (!edge && h < 0.13 + (y > m.h - 4 ? 0.25 : 0)) put(q, r, h < 0.06 ? '*' : ':', HOT + (Math.sin(t * 1.6 + q + r) > 0 ? 2 : 1));
+      else put(q, r, edge ? (q < m.cx ? '/' : '\\') : h < 0.4 ? '%' : h < 0.7 ? '#' : '&', CHIM + (edge ? 1 : 0)); } }
+
+  // ---- lighting on the grid: point glows, then the searchlight
+  const ax = W * 0.655 + Math.sin(t * 0.11) * 34, ay = H * 0.575 + Math.sin(t * 0.17) * 22, lpulse = 0.6 + 0.4 * Math.sin(t * 2.2);
+  const lx = ax + 7.5 * CW, ly = ay + 2.5 * CH;
+  glowAt(lx / CW, ly / CH, 9 + lpulse * 4);
+  for (const m of chim) glowAt(m.cx, m.base - m.h - 1, 10);
+  lightGrid(chb, cob);
+  cop.set(pco); if (near) lightGrid(pch, cop);
+
+  ctx.clearRect(0, 0, W, H);
+  // soft light under the characters: beam cone, lure, vents, hull
+  const cone = () => { if (bOn < 0.02) return; const ex = nx0 + bdx * bLen, ey = ny0 + bdy * bLen, px = -bdy * bLen * TH, py = bdx * bLen * TH;
+    const gr = ctx.createLinearGradient(nx0, ny0, ex, ey); gr.addColorStop(0, `rgba(170,228,255,${0.3 * bOn})`); gr.addColorStop(0.5, `rgba(120,200,255,${0.1 * bOn})`); gr.addColorStop(1, 'rgba(120,200,255,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(nx0 - px * 0.02, ny0 - py * 0.02); ctx.lineTo(ex + px, ey + py); ctx.lineTo(ex - px, ey - py); ctx.lineTo(nx0 + px * 0.02, ny0 + py * 0.02); ctx.fill(); };
+  const spot = (x, y, rad, col) => { const gg = ctx.createRadialGradient(x, y, 0, x, y, rad); gg.addColorStop(0, col); gg.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = gg; ctx.fillRect(x - rad, y - rad, rad * 2, rad * 2); };
+  if (!near) cone();
+  for (const m of chim) spot(m.cx * CW, (m.base - m.h) * CH, 90, 'rgba(255,120,40,.26)');
+  drawGrid(chb, cob);
+
+  // ---- far free layer
+  ctx.globalAlpha = 0.75;
+  for (const s of siph) { s.x += 4 * dt; s.y -= 2.6 * dt; if (s.y < -220) { s.y = H * 0.85; s.x = W * (0.15 + Math.random() * 0.6); }
+    for (i = 0; i < s.n; i++) { const px = s.x + i * 6 + Math.sin(i * 0.45 + t * 0.7 + s.ph) * 9, py = s.y + i * 6.6 + Math.cos(i * 0.3 + t * 0.5 + s.ph) * 10, w = 0.5 + 0.5 * Math.sin(i * 0.7 - t * 2.6 + s.ph);
+      ctx.globalAlpha = 0.3 + 0.7 * w * w; txt(w > 0.8 ? 'O' : i % 2 ? 'o' : '.', px, py, s.m + (w > 0.6 ? 2 : 1)); if (i % 3 === 0) { txt("'", px - CW, py + CH, s.m + 1); txt(':', px - CW, py + 2 * CH, s.m); } } }
+  ctx.globalAlpha = 0.7;
+  for (const e of eels) { e.x += e.dir * e.sp * dt; if (e.x < -280) e.x = W + 270; if (e.x > W + 280) e.x = -270; if (e.far) drawEel(e, t); }
+  for (const fi of lant) { fi.x += fi.vx * dt; if (fi.x < -40) fi.x = W + 35; if (fi.x > W + 40) fi.x = -35; if (fi.far) drawLant(fi, t); }
+  ctx.globalAlpha = 1;
+  if (!near) { spot(sx, sy, 120 * ssy, 'rgba(255,210,90,.10)'); drawSub(t); }
+
+  // ---- rock spires (solid), lit by the beam only when the submarine is on our side of them
+  ctx.drawImage(pmask, 0, 0);
+  if (near) { cone(); spot(sx, sy, 170, 'rgba(255,210,90,.15)'); }
+  spot(lx, ly, 60 + lpulse * 40, 'rgba(110,255,210,.30)');
+  drawGrid(pch, cop);
+
+  // ---- near free layer: tube worms, anglerfish, eel, lanternfish, submarine, bubbles, snow
+  for (const w of worms) { const b = floor[w.q], sw = Math.sin(t * 1.1 + w.ph) * 5, x = w.q * CW, op = 0.5 + 0.5 * Math.sin(t * 0.7 + w.ph);
+    for (let y = 1; y <= w.h; y++) txt('|', x + sw * Math.pow(y / w.h, 2), (b - y) * CH, TUBE + (y === w.h ? 1 : 0));
+    txt(op < 0.08 ? '.' : '*', x + sw, (b - w.h - 1) * CH, WRED + 1); ctx.globalAlpha = Math.min(1, op * 3); txt("'", x + sw * 1.3, (b - w.h - 2) * CH, WRED + 1); ctx.globalAlpha = 1; }
+  ctx.fillStyle = '#0a0610'; ctx.beginPath();
+  for (let y = 0; y < ANGLER.length; y++) { const ln = ANGLER[y]; for (i = 0; i < ln.length; i++) if (ln[i] === "#" || ln[i] === "O") ctx.rect(ax + i * CW - 0.5, ay + y * CH - 0.5, CW + 1, CH + 1); }
+  ctx.fill(); curFS = -1;
+  for (let y = 0; y < ANGLER.length; y++) { const ln = ANGLER[y]; for (i = 0; i < ln.length; i++) { const ch = ln[i]; if (ch === ' ') continue;
+    const wag = i > 38 ? Math.sin(t * 1.7 - i * 0.4) * (i - 38) * 0.55 : 0, px = ax + i * CW, py = ay + y * CH + wag, bl = beamI(px, py) > 0.25 ? 1 : 0; let col = ANG + 1 + bl, cc = ch;
+    if (ch === '#') { const h = hash(i, y); col = ANG + (y < 5 && i < 34 ? 1 : 0) + bl; cc = h < 0.3 ? '%' : h < 0.5 ? '&' : '#'; }
+    else if (ch === 'v' || ch === 'V' || ch === 'A' || ch === '^') col = TEETH + 1 + bl; else if (ch === 'O') col = PORT + 2; else if (ch === '*') { col = LURE + 2; cc = '@'; }
+    else if (y < 3 && i < 17) col = LURE + (lpulse > 0.6 ? 1 : 0);
+    txt(cc, px, py, col); } }
+  for (i = 0; i < 22; i++) { const a = i * 2.4 + t * 0.35, d = (10 + (i % 5) * 7) * (0.7 + 0.3 * lpulse), al = 0.5 + 0.5 * Math.sin(t * 1.3 + i * 1.9); ctx.globalAlpha = al * al;
+    txt(d < 20 ? '+' : '.', lx - 3 + Math.cos(a) * d * 1.2, ly - 5 + Math.sin(a) * d, LURE + (d < 20 ? 2 : 1)); }
+  ctx.globalAlpha = 1;
+  for (const e of eels) if (!e.far) drawEel(e, t);
+  for (const fi of lant) if (!fi.far) drawLant(fi, t);
+  if (near) drawSub(t);
+  // lamp glare (strongest as the boat swings round towards us)
+  { const fl = Math.pow(Math.max(0, Math.cos(th)), 6) * (1 - Math.abs(f)) * 0.75 + 0.2 * bOn; if (fl > 0.02) { spot(nx0, ny0, 26 + 70 * fl, `rgba(215,240,255,${Math.min(0.9, fl)})`); curFS = -1; } }
+  // propeller bubbles
+  const txl = -(SUBCX - 1.5) * CW * ssx, tyl = 0.5 * CH * ssy, tx = sx + cr * txl - sn * tyl, ty = sy + sn * txl + cr * tyl;
+  if (Math.random() < 0.7) { const b = bubbles[bi = (bi + 1) % bubbles.length]; b.x = tx; b.y = ty + (Math.random() - 0.5) * 16 * ssy; b.vx = -sface * (14 + Math.random() * 30) * Math.abs(f); b.vy = -(6 + Math.random() * 14); b.l = 1; b.ph = Math.random() * 6.3; b.s = dsc; }
+  for (const b of bubbles) { if (b.l <= 0) continue; b.l -= 0.22 * dt; b.vx *= Math.exp(-1.2 * dt); b.x += (b.vx + Math.sin(t * 3 + b.ph) * 8) * dt; b.y += b.vy * dt; if (b.y < 4) b.l = 0;
+    ctx.globalAlpha = Math.min(1, b.l * 2.5) * (b.s < 0.8 ? 0.6 : 1); txt(b.l > 0.8 ? '.' : b.l > 0.45 ? 'o' : 'O', b.x, b.y, BUB + (b.l > 0.3 ? 1 : 0)); }
+  ctx.globalAlpha = 1;
+  // marine snow: drifting motes that flare up inside the searchlight
+  for (const s of snow) { s.y += s.s * dt; s.x += Math.sin(t * 0.5 + s.ph) * 4 * dt; if (s.y > H) { s.y = -8; s.x = Math.random() * W; }
+    const I = beamI(s.x, s.y); txt(s.s > 14 ? ',' : '.', s.x, s.y, I > 0.5 ? BEAM + 2 : I > 0.12 ? BEAM + 1 : SNOW + (s.s > 12 ? 1 : 0)); }
+
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

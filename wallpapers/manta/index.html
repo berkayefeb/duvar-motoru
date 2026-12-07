@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Manta Gecidi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020714; }
+  body { background: linear-gradient(180deg, #1a4a7a 0%, #0f3260 12%, #091f44 36%, #05122c 68%, #020816 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.85) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Manta rays gliding in formation at night, seen from below: pale bellies with gill slits, wings that
+// flap in travelling waves, whip tails trailing. The moon wobbles through the rippling surface and
+// throws pale beams down; glittering plankton streams past and swirls in each wingtip's wake, and far
+// below a diver kicks along, sweeping a torch beam up at the rays while his bubbles rise.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, order, cnt, mantas, plk, rays, bubbles, moonX, tiny;
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const rgb = (r, g, b, a = 1) => pal(`rgba(${r},${g},${b},${a})`);
+const CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+const SURF = [rgb(90, 150, 210, .4), rgb(140, 195, 240, .65), rgb(205, 232, 255, .9), rgb(250, 252, 255)];
+const MOON = [rgb(200, 222, 250), rgb(236, 244, 255), rgb(255, 255, 248)];
+const RAY = [rgb(120, 165, 225, .10), rgb(140, 185, 235, .18), rgb(170, 208, 245, .28), rgb(210, 232, 255, .4)];
+// manta palettes: wingtip dark, low, mid, light belly, moonlit rim, gill/markings
+const MP = [[rgb(34, 60, 100), rgb(58, 94, 140), rgb(104, 146, 188), rgb(152, 190, 220), rgb(140, 206, 236, .95), rgb(18, 30, 54)],
+            [rgb(46, 72, 112), rgb(84, 120, 166), rgb(168, 200, 228), rgb(232, 244, 252), rgb(196, 248, 255), rgb(24, 34, 60)]];
+const PLK = [rgb(60, 120, 170, .45), rgb(80, 200, 220, .8), rgb(130, 255, 225), rgb(235, 255, 245)], BEAMP = rgb(255, 244, 190);
+const BEAM = [rgb(255, 236, 170, .14), rgb(255, 238, 180, .26), rgb(255, 244, 200, .42)];
+const DIV = [rgb(58, 82, 118), rgb(96, 126, 160), rgb(150, 182, 208)], TORCH = rgb(255, 250, 220), MASK = rgb(150, 235, 255);
+const BUB = [rgb(140, 195, 235, .45), rgb(190, 228, 250, .75), rgb(232, 246, 255, .95)];
+const BED = [rgb(22, 40, 76), rgb(34, 58, 100), rgb(56, 88, 134)];
+const TINY = [rgb(110, 150, 200, .6), rgb(160, 195, 230, .8)];
+
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const mod = (a, n) => ((a % n) + n) % n;
+const put = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+// formation offsets from the leader: [cols behind, rows, half-span rows, palette tier]
+const FORM = [[0, 0, 17, 1], [-50, -19, 12, 0], [-56, 13, 13.5, 1], [-96, -22, 9.5, 0], [-104, 4, 12.5, 1]];
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Uint8Array(COLS * ROWS); cob = new Uint8Array(COLS * ROWS); order = new Int32Array(COLS * ROWS); cnt = new Int32Array(PAL.length + 1);
+  moonX = COLS * 0.77;
+  const sc = Math.min(1.25, Math.min(COLS / 206, ROWS / 82));
+  mantas = FORM.map((f, i) => ({ ox: f[0] * sc, oy: f[1] * sc, hs: f[2] * sc, P: MP[f[3]], rate: 1.05 + (i % 3) * 0.08, ph: i * 1.9, x: 0, y: 0 }));
+  plk = Array.from({ length: 720 }, () => ({ x: Math.random() * COLS, y: 9 + Math.random() * (ROWS - 9), z: 0.35 + Math.random() * 0.65, ux: 0, uy: 0, e: 0, ph: Math.random() * 6.3 }));
+  rays = Array.from({ length: 7 }, (_, i) => ({ k: -2.1 + i * 0.42 + Math.random() * 0.2, w: 1.5 + Math.random() * 3, ph: Math.random() * 6.3 }));
+  tiny = Array.from({ length: 26 }, (_, i) => ({ x: Math.random() * COLS, y: ROWS * (0.14 + Math.random() * 0.12) + (i % 2) * ROWS * 0.5, v: 0.1 + Math.random() * 0.1, ph: Math.random() * 6.3 }));
+  bubbles = [];
+}
+
+function manta(m, t) {
+  const hs = m.hs, UC = hs * ASP, th = t * m.rate + m.ph, a = Math.sin(th), P = m.P, cx = m.x, cy = m.y;
+  const k = 1 - 0.2 * a * a, kU = k * 0.86 * (1 + 0.07 * a), kD = k * (1 - 0.07 * a);
+  // whip tail
+  const tl = 1.25 * UC; for (let i = 0; i < tl; i++) { const f = i / tl; put(cx - 0.53 * UC - i, cy + Math.sin(t * 1.4 - i * 0.16 + m.ph) * f * hs * 0.13, f < 0.2 ? '=' : f < 0.7 ? '-' : '.', P[f < 0.3 ? 2 : f < 0.7 ? 1 : 0]); }
+  for (let r = Math.floor(cy - hs * kU); r <= cy + hs * kD + 1; r++) {
+    const ly = (r - cy) / hs, up = ly < 0, s = Math.abs(ly) / (up ? kU : kD); if (s > 1) continue;
+    const xs = -0.15 * s * s * (1 + 0.9 * Math.sin(th - s * 1.6));
+    let le = 0.5 - 0.6 * Math.pow(s, 1.6); if (s > 0.08 && s < 0.27) le = Math.max(le, 0.5 + 0.26 * Math.max(0, 1 - Math.pow((s - 0.175) / 0.085, 2)));
+    const te = -0.55 + 0.45 * Math.pow(s, 0.7), q0 = Math.ceil(cx + (te + xs) * UC), q1 = Math.floor(cx + (le + xs) * UC);
+    const v = Math.sin(th - s * 2.4 + (up ? 0.6 : 0));
+    for (let q = q0; q <= q1; q++) { const lx = (q - cx) / UC - xs; let ch, col;
+      if (q >= q1 - (s < 0.3 ? 0 : 1)) { ch = s < 0.09 ? ')' : up ? '\\' : '/'; col = P[4]; }
+      else if (q === q0) { ch = up ? '/' : '\\'; col = P[1]; }
+      else if (s < 0.09 && lx > 0.4) { ch = '='; col = P[5]; }
+      else if (s > 0.08 && s < 0.3 && lx > 0.08 && lx < 0.38 && mod((lx - 0.08) / 0.06, 1) < 0.42) { ch = up ? '\\' : '/'; col = P[5]; }
+      else if (s < 0.4 && lx < -0.1 && hash(Math.round(lx * UC * 0.5) + m.ph, Math.round(s * hs) + (up ? 50 : 0)) < 0.17) { ch = 'o'; col = P[0]; }
+      else { let base = v < -0.2 ? 2 : 3; if (up) base--; if (lx - te < 0.07 + 0.06 * s || s > 0.88) base = Math.min(base, 1);
+        ch = base >= 3 ? '#' : base === 2 ? ((q + r) & 1 ? '%' : '#') : '='; col = P[base]; }
+      put(q, r, ch, col); }
+  }
+}
+const DIVER = [["      .[##]._     ", ">==--'/____\\(o)=--", ">-='   `     '    "], ["      .[##]._     ", ">-=--'/____\\(o)=--", ">==`   `     '    "]];
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(0);
+
+  // moonbeams fanning down from the moon
+  const rayLen = ROWS * 0.8;
+  for (const ry of rays) { const str = 0.5 + 0.5 * Math.sin(t * 0.45 + ry.ph), sway = Math.sin(t * 0.25 + ry.ph) * 3;
+    for (let r = 9; r < rayLen; r++) { const f = r / rayLen, cx = moonX + ry.k * r + sway * f, w = ry.w * (1 + f * 2);
+      for (let q = Math.max(0, Math.floor(cx - w)); q <= cx + w && q < COLS; q++) { const I = str * (1 - Math.abs(q - cx) / (w + 0.5)) * Math.pow(1 - f, 1.2);
+        if (I > 0.06 && hash(q + Math.floor(t * 3), r) < I * 1.1) put(q, r, I > 0.5 ? (ry.k > 0.5 ? '\\' : ry.k < -0.5 ? '/' : '|') : I > 0.3 ? ':' : I > 0.15 ? "'" : '.', RAY[Math.min(3, Math.floor(I * 5))]); } } }
+  // rippling surface with a glitter path, and the moon wobbling through it
+  for (let r = 2; r <= 9; r++) for (let q = 0; q < COLS; q++) {
+    const v = Math.sin(q * 0.12 + r * 1.3 - t * 1.2 + Math.sin(q * 0.03 + t * 0.3) * 2) + 0.5 * Math.sin(q * 0.31 + r * 0.7 + t * 0.9);
+    const m = Math.exp(-Math.pow((q - moonX) / (9 + r * 3), 2)), th = 0.95 - m * 1.1 + (r - 2) * 0.06;
+    if (v > th) put(q, r, v > th + 0.4 ? '=' : '~', SURF[m > 0.6 ? 3 : m > 0.3 ? 2 : v > th + 0.4 ? 1 : 0]);
+    else if (m > 0.35 && hash(q * 3 + r, Math.floor(t * 5)) < m * 0.2) put(q, r, '*', SURF[3]); }
+  for (let r = 2; r <= 7; r++) { const n = (r - 4.5) / 3.1, hw = 7.5 * Math.sqrt(Math.max(0, 1 - n * n)) + Math.sin(r * 1.7 + t * 2.1) * 1.3, ox = Math.sin(r * 0.9 + t * 1.5) * 1.6;
+    for (let x = -Math.round(hw); x <= hw; x++) put(moonX + ox + x, r, Math.abs(x) > hw - 1.5 ? 'O' : (x + r) & 1 ? '@' : '0', MOON[Math.abs(x) > hw - 1.5 ? 0 : hash(x, r) < 0.25 ? 1 : 2]); }
+  for (const f of tiny) { f.x -= f.v; if (f.x < -3) f.x = COLS + 2; const y = f.y + Math.sin(t * 0.6 + f.ph) * 1.5; put(f.x, y, '<', TINY[1]); put(f.x + 1, y, '>', TINY[0]); put(f.x + 2, y, '<', TINY[0]); }
+
+  // dim reef far below, sliding past as the camera travels
+  for (let q = 0; q < COLS; q++) { const w = q + t * 1.6, top = Math.round(ROWS - 9 - 2.5 * Math.abs(Math.sin(w * 0.031)) - 1.5 * Math.sin(w * 0.09) - Math.sin(w * 0.23));
+    for (let r = top; r < ROWS; r++) { const h = hash(Math.floor(w), r); put(q, r, r === top ? (h < 0.4 ? '^' : h < 0.7 ? 'n' : '_') : h < 0.3 ? ':' : h < 0.55 ? '.' : h < 0.7 ? '%' : ',', BED[r === top ? 2 : r < top + 3 ? 1 : 0]); } }
+
+  // the formation: the camera travels with it, each ray bobbing on its own
+  const fx = COLS * 0.75 + Math.sin(t * 0.06) * 7, fy = ROWS * 0.5 + Math.sin(t * 0.09) * 2.5;
+  for (let i = 0; i < mantas.length; i++) { const m = mantas[i]; m.x = fx + m.ox + Math.sin(t * 0.17 + i * 2) * 3; m.y = fy + m.oy + Math.sin(t * 0.23 + i * 1.4) * 1.6 - Math.cos(t * m.rate + m.ph) * 0.6; }
+
+  // diver far below: kicking fins, torch beam sweeping up at the leader
+  const dq = Math.round(COLS * 0.1 + Math.sin(t * 0.11) * 5), dr = Math.round(ROWS * 0.8 + Math.sin(t * 0.4) * 1.2), bx = dq + 18, by = dr + 1;
+  const L = mantas[0], ang = Math.atan2((L.y + 2 - by) * ASP, L.x - 22 - bx) + Math.sin(t * 0.5) * 0.09, ux = Math.cos(ang), uy = Math.sin(ang), bl = Math.min(96, COLS * 0.46);
+  for (let d = 2; d < bl; d += 0.8) { const hw = 0.8 + d * 0.15, f = 1 - d / bl;
+    for (let o = -Math.ceil(hw); o <= hw; o++) { const I = f * (1 - Math.abs(o) / (hw + 0.6)); if (I < 0.05 || hash(Math.round(d * 2) + Math.floor(t * 4), o) > I * 0.9 + 0.08) continue;
+      put(bx + ux * d - uy * o, by + (uy * d + ux * o) / ASP, I > 0.5 ? '/' : I > 0.25 ? ':' : '.', BEAM[I > 0.5 ? 2 : I > 0.25 ? 1 : 0]); } }
+
+  // plankton: streams past, swirls behind wingtips, flares in the torch beam
+  for (const p of plk) {
+    for (let i = 0; i < mantas.length; i++) { const m = mantas[i], dx = p.x - (m.x - m.hs * 0.5), dy = (p.y - m.y) * ASP, R = m.hs * ASP * 1.25, d2 = dx * dx + dy * dy;
+      if (d2 < R * R) { const d = Math.sqrt(d2) + 0.01, s = (1 - d / R) * 0.09, sg = dy < 0 ? 1 : -1; p.ux += (-dy / d * sg + 0.5) * s; p.uy += (dx / d * sg) * s / ASP; if (p.e < 1) p.e += 0.12; } }
+    p.ux *= 0.95; p.uy *= 0.95; p.e *= 0.975;
+    p.x += -0.3 * p.z + p.ux; p.y += Math.sin(t * 0.4 + p.ph) * 0.02 + p.uy;
+    if (p.x < -1) { p.x = COLS + Math.random() * 3; p.y = 9 + Math.random() * (ROWS - 9); p.ux = p.uy = p.e = 0; } if (p.y < 9) p.y = 9; if (p.y > ROWS) p.y = ROWS - 1;
+    const px = p.x - bx, py = (p.y - by) * ASP, bd = px * ux + py * uy, bo = Math.abs(-px * uy + py * ux);
+    if (bd > 0 && bd < bl && bo < 1 + bd * 0.16) { put(p.x, p.y, bd < bl * 0.6 ? '*' : '+', BEAMP); continue; }
+    const tw = Math.sin(t * (1 + p.z * 2) + p.ph), lv = p.e > 0.55 ? 3 : p.e > 0.22 ? 2 : tw > 0.5 ? 1 : 0;
+    put(p.x, p.y, lv === 3 ? '*' : lv === 2 ? '+' : p.z > 0.7 ? "'" : '.', PLK[lv]); }
+
+  // far rays first, near rays over them
+  for (const m of mantas) if (m.P === MP[0]) manta(m, t);
+  for (const m of mantas) if (m.P === MP[1]) manta(m, t);
+
+  // diver and his bubbles
+  { const S = DIVER[Math.floor(t * 2.5) & 1]; for (let j = 0; j < 3; j++) for (let i = 0; i < S[j].length; i++) { const ch = S[j][i]; if (ch !== ' ') put(dq + i, dr + j, ch, ch === '#' ? DIV[2] : ch === 'o' ? MASK : ch === '>' || ch === '=' && i < 4 ? DIV[1] : i > 14 ? DIV[2] : DIV[0]); }
+    put(bx, by, '*', TORCH); }
+  if (Math.sin(t * 1.4) > 0.25 && Math.random() < 0.55) bubbles.push({ x: dq + 13 + Math.random() * 2, y: dr - 1, v: 0.22 + Math.random() * 0.22, ph: Math.random() * 6.3 });
+  let nb = 0;
+  for (let i = 0; i < bubbles.length; i++) { const b = bubbles[i]; b.y -= b.v; b.x += Math.sin(t * 3 + b.ph) * 0.22 - 0.05; if (b.y > 9) { bubbles[nb++] = b; const f = (dr - b.y) / dr; put(b.x, b.y, f > 0.6 ? 'O' : f > 0.25 ? 'o' : '.', BUB[f > 0.6 ? 2 : f > 0.25 ? 1 : 0]); } }
+  bubbles.length = nb;
+
+  // under-glow: moon halo, beams, torch cone; then characters bucketed by colour
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = 'rgba(6,14,34,.7)'; ctx.fillRect(0, (ROWS - 8) * CH, W, 9 * CH);
+  const mg = ctx.createRadialGradient(moonX * CW, 45, 6, moonX * CW, 45, H * 0.6);
+  mg.addColorStop(0, 'rgba(225,238,255,.5)'); mg.addColorStop(0.18, 'rgba(150,190,240,.2)'); mg.addColorStop(1, 'rgba(100,150,230,0)');
+  ctx.fillStyle = mg; ctx.fillRect(0, 0, W, H);
+  for (const ry of rays) { const str = 0.5 + 0.5 * Math.sin(t * 0.45 + ry.ph), sway = Math.sin(t * 0.25 + ry.ph) * 3, x0 = moonX * CW, x1 = (moonX + ry.k * rayLen + sway) * CW, y0 = 8 * CH, y1 = rayLen * CH;
+    const gr = ctx.createLinearGradient(0, y0, 0, y1); gr.addColorStop(0, `rgba(190,215,255,${0.1 * str})`); gr.addColorStop(1, 'rgba(160,200,255,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(x0 + (ry.k * 8 - ry.w) * CW, y0); ctx.lineTo(x0 + (ry.k * 8 + ry.w) * CW, y0); ctx.lineTo(x1 + ry.w * 3 * CW, y1); ctx.lineTo(x1 - ry.w * 3 * CW, y1); ctx.fill(); }
+  { const x0 = bx * CW, y0 = by * CH + 5, ex = x0 + ux * bl * CW, ey = y0 + uy * bl * CW, hw = (1 + bl * 0.15) * CW, tg = ctx.createLinearGradient(x0, y0, ex, ey);
+    tg.addColorStop(0, 'rgba(255,238,170,.3)'); tg.addColorStop(1, 'rgba(255,238,170,0)');
+    ctx.fillStyle = tg; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(ex - uy * hw, ey + ux * hw); ctx.lineTo(ex + uy * hw, ey - ux * hw); ctx.fill(); }
+  cnt.fill(0); const n = chb.length;
+  for (let i = 0; i < n; i++) if (chb[i]) cnt[cob[i] + 1]++;
+  for (let p = 0; p < PAL.length; p++) cnt[p + 1] += cnt[p];
+  for (let i = 0; i < n; i++) if (chb[i]) order[cnt[cob[i]]++] = i;
+  for (let p = 0, k = 0; p < PAL.length; p++) { const end = cnt[p]; if (end === k) continue; ctx.fillStyle = PAL[p];
+    for (; k < end; k++) { const i = order[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

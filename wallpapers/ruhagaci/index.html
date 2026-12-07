@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Ruh Agaci</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02060f; }
+  body { background: linear-gradient(180deg, #02050e 0%, #04101e 30%, #07202e 58%, #0a2c36 76%, #04121a 88%, #010408 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A gigantic spirit tree in a dark valley, in ASCII. Its canopy of luminous jade and violet leaf-clouds
+// breathes: a slow wave of light rolls outward from the crown. Glowing sap pulses climb the roots, the
+// huge trunk and the limbs; hundreds of light motes drift down from the leaves. Between the roots sits
+// a small stone shrine with a lit doorway and lanterns; a stag and a grazing doe stand in the mist.
+const FPS = 20, CW = 7, CH = 11, TAU = 6.2832;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bg = document.createElement('canvas'), bgx = bg.getContext('2d'), fg = document.createElement('canvas'), fgx = fg.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, SF, GR, BX, BY, TOPY, chb, cob, sch, sco, mch, mco, mask, sapd, sapI, cidx, clv, cdist, cvar, stars, lamps, flowers, NC = 0;
+
+const PAL = [], GL = [];
+for (let k = 0; k < 128; k++) GL.push(String.fromCharCode(k));
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const STAR = [P(120, 150, 200, .5), P(190, 215, 255, .8), P(255, 255, 255)];
+const FARH = [P(14, 34, 50), P(24, 56, 72)], HILL = [P(8, 22, 30), P(14, 38, 46), P(30, 84, 86)];
+const LEAF = [P(14, 74, 84), P(22, 126, 122), P(50, 196, 164), P(130, 244, 200), P(226, 255, 236)];
+const LEAV = [P(60, 40, 120), P(108, 66, 176), P(166, 110, 232), P(226, 170, 255), P(255, 236, 255)];
+const BARK = [P(44, 34, 54), P(76, 58, 80), P(64, 132, 132), P(110, 96, 110)];
+const SAP = [P(34, 120, 116), P(96, 232, 184), P(232, 255, 206)];
+const MOTE = [P(90, 200, 170, .7), P(170, 255, 214), P(255, 248, 190), P(255, 255, 255)];
+const STONE = [P(54, 60, 86), P(92, 102, 138), P(150, 190, 200)], ROOFC = [P(70, 42, 74), P(120, 70, 100), P(110, 220, 200)];
+const WARM = [P(255, 160, 70), P(255, 220, 130), P(255, 250, 220)];
+const GRND = [P(10, 30, 36), P(18, 56, 58), P(40, 110, 98), P(90, 190, 150)];
+const DEER = [P(16, 30, 40), P(40, 84, 90), P(140, 240, 210)], MIST = [P(40, 110, 110, .4), P(70, 160, 150, .55)];
+const FLW = [P(120, 230, 255), P(255, 170, 240)];
+const BK = PAL.map(() => []);
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const tri = x => Math.abs((((x % 1) + 1) % 1) - 0.5) * 2;
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); sch = new Uint8Array(N); sco = new Uint8Array(N); mch = new Uint8Array(N); mco = new Uint8Array(N); mask = new Uint8Array(N);
+  sapd = new Float32Array(N); cidx = new Int32Array(N); clv = new Uint8Array(N); cdist = new Float32Array(N); cvar = new Uint8Array(N);
+  SF = Math.min(H / 982, W / 1512 * 1.1); GR = Math.round(ROWS * 0.845);
+  const C = COLS, cq = C >> 1; BX = (cq + 0.5) * CW; BY = GR * CH; TOPY = BY - 400 * SF; seed = 31;
+  stars = [];
+  for (let k = 0; k < 150; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * ROWS * 0.5); stars.push({ i: r * C + q, ph: rnd() * 6.3, w: 0.5 + rnd() * 2.5, b: rnd() }); }
+  bg.width = fg.width = C; bg.height = fg.height = ROWS;
+  const im = bgx.createImageData(C, ROWS), im2 = fgx.createImageData(C, ROWS);
+  const solid = (img, i, r, g, b) => { img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255; };
+  // valley walls: a hazy far ridge, then two dark wooded slopes falling toward the tree
+  for (let pass = 0; pass < 2; pass++) for (let q = 0; q < C; q++) { const d = Math.abs(q - cq) / (C / 2);
+    const top = Math.round(pass ? ROWS * (0.9 - Math.pow(d, 1.5) * 0.52) - tri(q * 0.031 + 0.2) * 5 - tri(q * 0.11) * 1.5 : ROWS * (0.66 - d * 0.2) - tri(q * 0.017 + 0.6) * 9 - tri(q * 0.05) * 3);
+    for (let r = Math.max(0, top); r < ROWS; r++) { const i = r * C + q, h = hash(q + pass * 90, r), k = r - top;
+      sch[i] = (k === 0 ? (h < 0.5 ? 'A' : '^') : pass ? (h < 0.3 ? '^' : h < 0.55 ? '*' : h < 0.8 ? ':' : '|') : (h < 0.3 ? '/' : h < 0.6 ? '\\' : '.')).charCodeAt(0);
+      sco[i] = pass ? HILL[k < 2 && d < 0.75 ? 2 : h < 0.35 ? 1 : 0] : FARH[k < 2 ? 1 : 0]; solid(im, i, pass ? 3 : 6, pass ? 9 : 17, pass ? 14 : 26); } }
+  bgx.putImageData(im, 0, 0);
+
+  // --- tree (static): trunk, limbs, roots into mask; sap centre lines into sapd ------------------------
+  sapd.fill(-999); mask.fill(0);
+  const disc = (x, y, rad, sd) => { const q0 = Math.max(0, Math.floor((x - rad) / CW)), q1 = Math.min(C - 1, Math.floor((x + rad) / CW)), r0 = Math.max(0, Math.floor((y - rad) / CH)), r1 = Math.min(ROWS - 1, Math.floor((y + rad) / CH));
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const dx = (q + 0.5) * CW - x, dy = (r + 0.5) * CH - y; if (dx * dx + dy * dy < rad * rad) mask[r * C + q] = 1; }
+    const qi = Math.floor(x / CW), ri = Math.floor(y / CH); if (qi >= 0 && qi < C && ri >= 0 && ri < ROWS && sd > -900) sapd[ri * C + qi] = sd; };
+  // quadratic limb: p0 -> p2 bending through p1, tapering; sd0 = sap distance at its start
+  const limb = (x0, y0, x1, y1, x2, y2, w0, w1, sd0, dir, kids) => { const len = Math.hypot(x1 - x0, y1 - y0) + Math.hypot(x2 - x1, y2 - y1), n = Math.ceil(len / 3);
+    for (let k = 0; k <= n; k++) { const u = k / n, a = (1 - u) * (1 - u), b = 2 * u * (1 - u), cc = u * u, x = a * x0 + b * x1 + cc * x2, y = a * y0 + b * y1 + cc * y2, w = w0 + (w1 - w0) * u;
+      disc(x, y, Math.max(3.6, w), sd0 + dir * u * len / CH);
+      if (kids && (k === Math.floor(n * 0.45) || k === Math.floor(n * 0.72))) { const tx = x2 - x0, ty = y2 - y0, tl = Math.hypot(tx, ty), sgn = k === Math.floor(n * 0.45) ? 1 : -1, nx = -ty / tl * sgn, ny = tx / tl * sgn, L = len * (0.42 + rnd() * 0.16);
+        limb(x, y, x + tx / tl * L * 0.5 + nx * L * 0.25, y + ty / tl * L * 0.5 + ny * L * 0.25 - L * 0.1, x + tx / tl * L * 0.75 + nx * L * 0.6, y + ty / tl * L * 0.75 + ny * L * 0.6 - L * 0.3, w * 0.7, 3, sd0 + dir * u * len / CH, dir, kids - 1); } } };
+  const TH = 400 * SF;
+  for (let dy = -30 * SF; dy <= TH; dy += 3) { const hw = (72 + 120 * Math.exp(-Math.max(0, dy) / (70 * SF)) + Math.max(0, dy - TH * 0.8) * 0.4) * SF, x = BX + Math.sin(dy * 0.006 / SF) * 14 * SF, y = BY - dy, q0 = Math.floor((x - hw) / CW), q1 = Math.floor((x + hw) / CW), r = Math.floor(y / CH);
+    if (r >= 0 && r < ROWS) for (let q = Math.max(0, q0); q <= Math.min(C - 1, q1); q++) mask[r * C + q] = 2; }
+  const LA = [-74, -48, -22, 6, 32, 58, 80], LL = [470, 430, 360, 340, 390, 440, 430];
+  LA.forEach((deg, k) => { const a = deg * Math.PI / 180, L = LL[k] * SF, x0 = BX + Math.sin(a) * 40 * SF, y0 = TOPY + 40 * SF, ex = x0 + Math.sin(a) * L * 1.15, ey = y0 - Math.cos(a) * L * 0.72 - L * 0.12;
+    limb(x0, y0, x0 + Math.sin(a) * L * 0.5, y0 - L * 0.16 - Math.cos(a) * L * 0.1, ex, ey, (44 - Math.abs(k - 3) * 3) * SF, 5 * SF, TH / CH, 1, 2); });
+  [[-70, -90, -190, -70, -330, 14, 30], [70, -90, 200, -66, 340, 16, 30], [-50, -50, -110, -40, -150, 40, 24], [50, -50, 116, -36, 160, 42, 24]].forEach(p =>
+    limb(BX + p[0] * SF, BY + p[1] * SF, BX + p[2] * SF, BY + p[3] * SF, BX + p[4] * SF, BY + p[5] * SF, p[6] * SF, 6 * SF, 0, -1, 0));
+  const M = (q, r, ch, col, a, b, d) => { if (q < 0 || q >= C || r < 0 || r >= ROWS) return; const i = r * C + q; mch[i] = ch.charCodeAt(0); mco[i] = col; solid(im2, i, a, b, d); };
+  mch.fill(0);
+  // ground: mossy floor, brighter where the tree's light falls
+  flowers = [];
+  for (let q = 0; q < C; q++) { const top = GR - 1 + Math.round(Math.sin(q * 0.21) * 0.6 + Math.sin(q * 0.07 + 1) * 0.8);
+    for (let r = top; r < ROWS; r++) { const h = hash(q * 1.3, r * 1.9), near = Math.max(0, 1 - Math.abs(q - cq) / (C * 0.42)) * Math.max(0, 1 - (r - top) / 12), lv = near > 0.62 && h < 0.5 ? 3 : near > 0.32 ? (h < 0.55 ? 2 : 1) : h < 0.4 ? 1 : 0;
+      M(q, r, r === top ? (h < 0.4 ? '"' : h < 0.7 ? 'w' : ',') : h < 0.25 ? '"' : h < 0.5 ? ',' : h < 0.75 ? '.' : ';', GRND[lv], 5 + near * 8, 14 + near * 26, 18 + near * 22);
+      if (r > top && r < GR + 6 && hash(q, r + 40) < 0.016) flowers.push({ i: r * C + q, ph: h * 40, v: hash(q, r) < 0.5 ? 0 : 1 }); } }
+  // bark: flowing vertical grain, teal rim where the canopy light catches an edge, sap threads up the trunk
+  sapI = [];
+  for (let r = 0; r < ROWS; r++) { let st = -1;
+    for (let q = 0; q <= C; q++) { const id = q < C ? mask[r * C + q] : 0; if (id && st < 0) st = q; if (!id && st >= 0) { const wd = q - st;
+        for (let x = st; x < q; x++) { const i = r * C + x, u = (x - st + 0.5) / wd * 2 - 1, h = hash(x * 1.7, r * 1.1), up = r === 0 || !mask[i - C], tk = mask[i] === 2, k = x - st, e = Math.min(k, q - 1 - x);
+          let ch = e === 0 ? (k === 0 ? '(' : ')') : up ? '~' : tk ? (Math.sin(u * 9 + Math.sin(r * 0.3) * 1.5) > 0.5 ? '|' : h < 0.3 ? ')' : h < 0.6 ? '(' : h < 0.8 ? ':' : '|') : h < 0.35 ? '=' : h < 0.6 ? '~' : h < 0.8 ? ':' : '/';
+          let col = e === 0 || up ? BARK[2] : e < 3 && h < 0.6 ? BARK[3] : BARK[h < 0.5 ? 1 : 0];
+          M(x, r, ch, col, 20, 15, 26);
+          if (tk && wd > 8) { const dy = (BY - (r + 0.5) * CH) / CH; for (let s = 0; s < 6; s++) { const us = -0.78 + s * 0.31 + Math.sin(dy * 0.33 + s * 2.1) * 0.09; if (Math.abs(u - us) * wd < 1.05) sapd[i] = dy + s * 3.7; } }
+          if (sapd[i] > -900) sapI.push(i); }
+        st = -1; } } }
+  // shrine between the front roots: curved roof, lit doorway, steps
+  const sq = cq, sr = GR + 2, STN = (x, y, ch, col) => M(sq + x, sr + y, ch, col, 22, 24, 38);
+  for (let y = 0; y < 2; y++) for (let x = -8 - y; x <= 8 + y; x++) STN(x, y, Math.abs(x) === 8 + y ? (x < 0 ? '[' : ']') : y ? '=' : '_', Math.abs(x) === 8 + y || !y ? STONE[2] : STONE[1]);
+  for (let y = -6; y < 0; y++) for (let x = -5; x <= 5; x++) { const door = Math.abs(x) <= 1 && y >= -4;
+    if (door) M(sq + x, sr + y, y === -4 ? 'n' : '#', WARM[y === -4 ? 1 : x === 0 ? 2 : 1], 150, 84, 30); else STN(x, y, Math.abs(x) === 5 ? '|' : Math.abs(x) === 2 && y >= -4 ? (x < 0 ? '[' : ']') : y === -6 ? '=' : (x + y) % 2 ? '#' : ':', Math.abs(x) === 5 || (Math.abs(x) === 2 && y >= -4) ? STONE[2] : STONE[(x + y) % 3 ? 1 : 0]); }
+  for (let k = 0; k < 4; k++) { const hw = 2 + k * 2.4, y = -10 + k; for (let x = -Math.round(hw); x <= Math.round(hw); x++) { const e = Math.abs(x) === Math.round(hw);
+      M(sq + x, sr + y, k === 0 && x === 0 ? 'A' : e ? (x < 0 ? '/' : '\\') : k === 3 ? '=' : (x + k) % 2 ? '=' : '-', e || k === 0 ? ROOFC[2] : ROOFC[k === 3 ? 0 : 1], 34, 20, 40); } }
+  M(sq - 10, sr - 7, '\\', ROOFC[2], 34, 20, 40); M(sq - 11, sr - 8, '_', ROOFC[2], 34, 20, 40); M(sq + 10, sr - 7, '/', ROOFC[2], 34, 20, 40); M(sq + 11, sr - 8, '_', ROOFC[2], 34, 20, 40);
+  // stone lanterns flanking the approach
+  lamps = [{ x: BX, y: (sr - 2) * CH, r: 120, i: -1 }];
+  [-27, -15, 15, 27].forEach((dx, k) => { const q = sq + dx, b = sr + 1 + (Math.abs(dx) > 20 ? 1 : 0);
+    M(q - 1, b, '_', STONE[1], 22, 24, 38); M(q, b, '|', STONE[2], 22, 24, 38); M(q + 1, b, '_', STONE[1], 22, 24, 38); M(q, b - 1, '|', STONE[2], 22, 24, 38); M(q, b - 2, '|', STONE[2], 22, 24, 38);
+    M(q - 1, b - 3, '[', STONE[2], 120, 70, 26); M(q, b - 3, 'o', WARM[1], 170, 100, 36); M(q + 1, b - 3, ']', STONE[2], 120, 70, 26);
+    M(q - 2, b - 4, '/', ROOFC[2], 34, 20, 40); M(q - 1, b - 4, '=', ROOFC[1], 34, 20, 40); M(q, b - 4, '=', ROOFC[1], 34, 20, 40); M(q + 1, b - 4, '=', ROOFC[1], 34, 20, 40); M(q + 2, b - 4, '\\', ROOFC[2], 34, 20, 40); M(q, b - 5, '^', ROOFC[2], 34, 20, 40);
+    lamps.push({ x: (q + 0.5) * CW, y: (b - 2.5) * CH, r: 64, i: (b - 3) * C + q, ph: k * 1.9 }); });
+  fgx.putImageData(im2, 0, 0);
+
+  // --- canopy: overlapping leaf-clouds, each lit from above; lower ones sit in front -----------------------
+  const ccy = TOPY - 130 * SF, AX = C * 0.385 * CW, BYr = 250 * SF, cl = [];
+  seed = 12;
+  for (let k = 0; k < 120; k++) { const a = rnd() * Math.PI, rr = Math.pow(rnd(), 0.6), x = Math.cos(a) * rr * AX, y = -Math.sin(a) * rr * BYr + (rnd() - 0.25) * BYr * 0.42 + Math.pow(Math.abs(x) / AX, 2) * 70 * SF;
+    cl.push({ x: BX + x, y: ccy + y, rx: (58 + rnd() * 62) * SF * (1.1 - rr * 0.3), v: rnd() < 0.24 ? 1 : 0, s: rnd() * 100 }); }
+  cl.sort((a, b) => a.y - b.y);
+  const lvb = new Int8Array(N).fill(-1);
+  for (const o of cl) { const rx = o.rx, ry = rx * 0.6, q0 = Math.max(0, Math.floor((o.x - rx) / CW)), q1 = Math.min(C - 1, Math.floor((o.x + rx) / CW)), r0 = Math.max(0, Math.floor((o.y - ry) / CH)), r1 = Math.min(ROWS - 1, Math.floor((o.y + ry) / CH));
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const dx = ((q + 0.5) * CW - o.x) / rx, dy = ((r + 0.5) * CH - o.y) / ry, h = hash(q * 1.3 + o.s, r * 1.7), e = dx * dx + dy * dy + (h - 0.5) * 0.3 + Math.sin(Math.atan2(dy, dx) * 5 + o.s) * 0.1; if (e > 1) continue;
+      const sv = 0.5 - dy * 0.62 - e * 0.3 + (h - 0.5) * 0.36, i = r * C + q; lvb[i] = sv > 0.98 ? 4 : sv > 0.62 ? 3 : sv > 0.28 ? 2 : sv > -0.06 ? 1 : 0; cvar[i] = o.v; } }
+  NC = 0;
+  for (let i = 0; i < N; i++) if (lvb[i] >= 0) { cidx[NC] = i; clv[NC] = lvb[i]; cdist[NC] = Math.hypot((i % C + 0.5) * CW - BX, (((i / C) | 0) + 0.5) * CH - (TOPY - 40 * SF)); NC++; }
+  cvar = Uint8Array.from({ length: NC }, (_, k) => cvar[cidx[k]]);
+}
+
+// --- deer ---------------------------------------------------------------------------------------------
+let bq0, bq1, br0, br1;
+function capsule(x1, y1, x2, y2, r1, r2) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = 9; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+}
+function line(x1, y1, x2, y2, col) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '_' : sl ? '/' : '\\';
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+function deer(ox, oy, s, dir, graze, t) {
+  const C = COLS, X = x => ox + x * s * dir, Y = y => oy + y * s, cap = (a, b, cc, d, r1, r2) => capsule(X(a), Y(b), X(cc), Y(d), r1 * s, r2 * s);
+  bq0 = C; bq1 = -1; br0 = ROWS; br1 = -1;
+  const nb = graze ? Math.sin(t * 0.9) * 3 + Math.max(0, Math.sin(t * 0.13)) * -8 : Math.sin(t * 0.35) * 2;
+  cap(-34, -66, 24, -70, 21, 23); cap(-36, -66, -42, -62, 21, 20);
+  cap(20, -56, 22, -28, 6.5, 4.5); cap(22, -28, 21, 0, 4.4, 3.8); cap(9, -56, 7, -28, 6.5, 4.5); cap(7, -28, 9, 0, 4.4, 3.8);
+  cap(-40, -58, -48, -30, 9, 5); cap(-48, -30, -42, 0, 4.6, 3.8); cap(-28, -58, -35, -30, 8, 5); cap(-35, -30, -30, 0, 4.6, 3.8);
+  cap(-56, -76, -61, -66, 4.5, 3.5);
+  let hx, hy;
+  if (graze) { cap(26, -72, 50, -42 + nb, 14, 9); cap(50, -40 + nb, 66, -20 + nb, 9, 5); cap(46, -50 + nb, 38, -58 + nb, 3.6, 3); hx = 50; hy = -40 + nb; }
+  else { cap(24, -80, 44, -118 + nb, 14, 9); cap(44, -120 + nb, 66, -112 + nb, 9.5, 5.5); cap(40, -128 + nb, 30, -138 + nb, 3.8, 3); hx = 44; hy = -126 + nb; }
+  ctx.fillStyle = '#04090f'; ctx.beginPath(); for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) if (mask[r * C + q] === 9) ctx.rect(q * CW, r * CH, CW, CH); ctx.fill();
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) { const i = r * C + q; if (mask[i] !== 9) continue;
+    const up = mask[i - C] !== 9, fr = mask[i + dir] !== 9, bk = mask[i - dir] !== 9, dn = mask[i + C] !== 9, h = hash(q, r);
+    chb[i] = (fr ? (dir > 0 ? ')' : '(') : up ? (bk ? (dir > 0 ? '/' : '\\') : '~') : bk ? (dir > 0 ? '(' : ')') : dn ? '_' : h < 0.4 ? ':' : h < 0.7 ? '.' : ';').charCodeAt(0); cob[i] = fr ? DEER[2] : up ? DEER[1] : DEER[h < 0.25 ? 1 : 0]; }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+  if (!graze) { const L = (a, b, cc, d, k) => line(X(a), Y(b + nb), X(cc), Y(d + nb), DEER[k]);
+    L(42, -128, 34, -150, 2); L(34, -150, 38, -172, 2); L(36, -146, 24, -160, 1); L(36, -160, 26, -176, 1); L(38, -172, 46, -184, 2);
+    L(48, -128, 58, -150, 2); L(58, -150, 56, -172, 2); L(57, -148, 68, -160, 1); L(57, -162, 68, -174, 1); }
+}
+
+let last = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 30 + T0, C = COLS, breath = 0.5 + 0.5 * Math.sin(t * 0.55);
+  chb.set(sch); cob.set(sco);
+  for (const s of stars) { if (sch[s.i]) continue; const b = Math.sin(t * s.w + s.ph); if (b > -0.6) { chb[s.i] = b > 0.85 && s.b > 0.7 ? 42 : s.b > 0.5 ? 43 : 46; cob[s.i] = STAR[b > 0.85 ? 2 : s.b > 0.5 ? 1 : 0]; } }
+  ctx.clearRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  // the tree's light filling the valley, and a low luminous mist the deer stand in
+  const gy = TOPY - 120 * SF; let gr = ctx.createRadialGradient(BX, gy, 0, BX, gy, W * 0.52);
+  gr.addColorStop(0, `rgba(70,230,190,${(0.3 + 0.14 * breath).toFixed(3)})`); gr.addColorStop(0.45, `rgba(40,150,150,${(0.12 + 0.06 * breath).toFixed(3)})`); gr.addColorStop(1, 'rgba(20,90,110,0)'); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  gr = ctx.createLinearGradient(0, BY - 190 * SF, 0, BY + 40 * SF); gr.addColorStop(0, 'rgba(70,200,180,0)'); gr.addColorStop(0.7, `rgba(90,210,190,${(0.26 + 0.08 * breath).toFixed(3)})`); gr.addColorStop(1, 'rgba(60,170,160,.1)'); ctx.fillStyle = gr; ctx.fillRect(0, BY - 190 * SF, W, 230 * SF);
+  for (let r = GR - 13; r < GR - 1; r++) { const e = (r - GR + 13) / 12; for (let q = 0; q < C; q++) { const n = Math.sin(q * 0.07 + t * 0.06 + r * 0.9) + Math.sin(q * 0.19 - t * 0.09 + r * 2.1) * 0.6; if (n > 1.25 - e * 0.5) { const i = r * C + q; chb[i] = n > 1.4 ? 126 : 45; cob[i] = MIST[n > 1.4 ? 1 : 0]; } } }
+
+  // canopy underlay and the tree itself
+  ctx.fillStyle = '#062226'; ctx.beginPath(); for (let k = 0; k < NC; k++) { const i = cidx[k]; if (!cvar[k]) ctx.rect((i % C) * CW, ((i / C) | 0) * CH, CW, CH); } ctx.fill();
+  ctx.fillStyle = '#1a1038'; ctx.beginPath(); for (let k = 0; k < NC; k++) { const i = cidx[k]; if (cvar[k]) ctx.rect((i % C) * CW, ((i / C) | 0) * CH, CW, CH); } ctx.fill();
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(fg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = 0; i < N; i++) if (mch[i]) { chb[i] = mch[i]; cob[i] = mco[i]; }
+  // sap: pulses of light climbing from the roots to the limb tips
+  for (let k = 0; k < sapI.length; k++) { const i = sapI[k], sd = sapd[i], b = Math.sin(sd * 0.42 - t * 2.3) + 0.5 * Math.sin(sd * 0.11 - t * 0.7);
+    if (b > -0.5) { chb[i] = b > 1.05 ? 42 : b > 0.4 ? 124 : 58; cob[i] = SAP[b > 1.05 ? 2 : b > 0.4 ? 1 : 0]; } }
+  // leaves on top of limbs: level breathes with a wave travelling outward from the crown
+  const kw = 0.011 / SF;
+  for (let k = 0; k < NC; k++) { const i = cidx[k], w = Math.sin(t * 0.55 * 2 - cdist[k] * kw), h = hash(i, 3); let lv = clv[k] + (w > 0.55 ? 1 : w < -0.6 ? -1 : 0);
+    if (h < 0.035 && Math.sin(t * 1.4 + h * 900) > 0.86) lv = 4;
+    lv = lv < 0 ? 0 : lv > 4 ? 4 : lv;
+    chb[i] = lv === 4 ? (h < 0.5 ? 64 : 42) : lv === 3 ? (h < 0.6 ? 35 : 64) : lv === 2 ? (h < 0.5 ? 37 : 38) : lv === 1 ? (h < 0.5 ? 58 : 34) : (h < 0.5 ? 46 : 58); cob[i] = (cvar[k] ? LEAV : LEAF)[lv]; }
+  gr = ctx.createRadialGradient(BX, gy, 0, BX, gy, W * 0.36); gr.addColorStop(0, `rgba(120,255,214,${(0.1 + 0.16 * breath).toFixed(3)})`); gr.addColorStop(1, 'rgba(60,220,190,0)'); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, BY);
+
+  // shrine door and lanterns flicker warm
+  for (const l of lamps) { const fl = 0.82 + 0.18 * Math.sin(t * 6 + (l.ph || 0)) * Math.sin(t * 2.1 + (l.ph || 0) * 2); if (l.i >= 0) cob[l.i] = WARM[fl > 0.86 ? 2 : 1];
+    gr = ctx.createRadialGradient(l.x, l.y, 0, l.x, l.y, l.r * SF); gr.addColorStop(0, `rgba(255,190,90,${(0.5 * fl).toFixed(3)})`); gr.addColorStop(0.4, `rgba(255,140,60,${(0.16 * fl).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,120,50,0)');
+    ctx.fillStyle = gr; ctx.fillRect(l.x - l.r * SF, l.y - l.r * SF, l.r * 2 * SF, l.r * 2 * SF); }
+  for (const f of flowers) { const b = Math.sin(t * 0.8 + f.ph); if (b > -0.2) { chb[f.i] = b > 0.6 ? 42 : 43; cob[f.i] = FLW[f.v]; } }
+  deer(W * 0.2, BY + 16 * SF, 1.3 * SF, 1, false, t);
+  deer(W * 0.815, BY + 26 * SF, 1.2 * SF, -1, true, t);
+
+  // motes drifting down from the canopy
+  const span = BY - (TOPY - 300 * SF) + 60 * SF;
+  for (let k = 0; k < 760; k++) { const h1 = hash(k, 1), h2 = hash(k, 2), h3 = hash(k, 3), y0 = TOPY - (300 - h2 * 330) * SF * (1 - Math.pow(Math.abs(h1 - 0.5) * 2, 2) * 0.55), fall = ((t * (5 + h3 * 9) + h2 * 977) % span);
+    const y = y0 + fall; if (y > BY + 50 * SF) continue;
+    const x = BX + (h1 - 0.5) * 2 * W * 0.42 + Math.sin(t * (0.3 + h3 * 0.5) + k) * (10 + h2 * 16) + fall * (h3 - 0.5) * 0.25, tw = Math.sin(t * (1 + h3 * 2) + k * 1.3), big = k % 13 === 0;
+    if (tw < -0.55) continue;
+    put(Math.floor(x / CW), Math.floor(y / CH), big ? (tw > 0.5 ? '*' : 'o') : tw > 0.7 ? '+' : tw > 0 ? '.' : "'", MOTE[big ? (tw > 0.5 ? 3 : 2) : tw > 0.7 ? 2 : tw > 0 ? 1 : 0]); }
+
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch > 32) BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(GL[chb[i]], (i % C) * CW, ((i / C) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

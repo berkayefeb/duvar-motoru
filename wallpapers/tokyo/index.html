@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Tokyo Arka Sokak</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05060c; }
+  body { background: linear-gradient(180deg, #0a0714 0%, #1c0f2c 28%, #3a1644 45%, #0b0a18 60%, #05060c 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A narrow Tokyo back street on a rainy night, in ASCII. The alley runs away in one-point perspective between
+// walls of lit windows and stacked vertical neon signs (abstract glyphs only), cables and a utility pole overhead.
+// On the left a vending machine glows, on the right a ramen stall steams under its noren and a swaying paper
+// lantern. A walker with a transparent umbrella strolls across the wet street: rain bursts on the dome and drips
+// from its rim, puddles and neon streaks shimmer on the asphalt.
+const FPS = 20, CW = 7, CH = 11, TAU = 6.2832;
+const c = document.getElementById('c'), g = document.getElementById('glow'), ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bgc = document.createElement('canvas'), bx = bgc.getContext('2d');   // static layer, painted once per resize
+let W, H, DPR, COLS, ROWS, N, chb, cob, ord, cnt, off, last = 0;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const f = i / (n - 1), A = a[3] ?? 1, B = b[3] ?? 1; return P(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, +(A + (B - A) * f).toFixed(3)); });
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v, mix = (a, b, f) => a + (b - a) * f, smooth = f => f * f * (3 - 2 * f);
+const put = (q, r, ch, col) => { q = Math.floor(q); r = Math.floor(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const str = (q, r, s, col) => { for (let k = 0; k < s.length; k++) if (s[k] !== ' ') put(q + k, r, s[k], col); };
+// draw the cell buffer bucketed by colour, then clear it
+function flush(x) {
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i] > 32) cnt[cob[i]]++;
+  for (let p = 0, s = 0; p < PAL.length; p++) { off[p] = s; s += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i] > 32) ord[off[cob[i]]++] = i;
+  for (let p = 0, k = 0; p < PAL.length; p++) { const n = cnt[p]; if (!n) continue; x.fillStyle = PAL[p];
+    for (const e = k + n; k < e; k++) { const i = ord[k]; x.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  chb.fill(0);
+}
+// free-floating glyph at a sub-pixel position (smooth motion)
+let curCol = -1;
+const glyph = (x, ch, px, py, col) => { if (col !== curCol) { x.fillStyle = PAL[col]; curCol = col; } x.fillText(ch, px, py); };
+function blob(x, ax, ay, bx_, by, r1, r2) {
+  const dx = bx_ - ax, dy = by - ay, L = Math.hypot(dx, dy) || 1, nx = -dy / L, ny = dx / L;
+  x.beginPath(); x.moveTo(ax + nx * r1, ay + ny * r1); x.lineTo(bx_ + nx * r2, by + ny * r2); x.lineTo(bx_ - nx * r2, by - ny * r2); x.lineTo(ax - nx * r1, ay - ny * r1); x.fill();
+  x.beginPath(); x.arc(ax, ay, r1, 0, TAU); x.fill(); x.beginPath(); x.arc(bx_, by, r2, 0, TAU); x.fill();
+}
+// a body part: tapered capsule from a to b (px, local), col = [dark, mid, rim-left, rim-right]
+const part = (r1, r2, col, tex, fill, o) => Object.assign({ ax: 0, ay: 0, bx: 0, by: 0, r1, r2, col, tex, fill, s: Math.random() * 9, e: 4.6, rd: 0 }, o);
+const seg = (p, ax, ay, bx_, by) => { p.ax = ax; p.ay = ay; p.bx = bx_; p.by = by; return p; };
+// model built from capsules: a solid vector silhouette underneath, shaded characters on a grid that glides with it
+function figure(x, parts, ox, oy, sx) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (let n = 0; n < parts.length; n++) { const p = parts[n], R = Math.max(p.r1, p.r2);
+    x0 = Math.min(x0, p.ax - R, p.bx - R); x1 = Math.max(x1, p.ax + R, p.bx + R); y0 = Math.min(y0, p.ay - R, p.by - R); y1 = Math.max(y1, p.ay + R, p.by + R);
+    if (p.fill) { x.fillStyle = p.fill; blob(x, ox + sx * p.ax, oy + p.ay, ox + sx * p.bx, oy + p.by, p.r1, p.r2); } }
+  const i0 = Math.floor(x0 / CW), i1 = Math.ceil(x1 / CW), j0 = Math.floor(y0 / CH), j1 = Math.ceil(y1 / CH); curCol = -1;
+  for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) { const px = (i + .5) * CW, py = (j + .5) * CH; let hp = null, hd = 0, hnx = 0, hny = 0;
+    for (let n = 0; n < parts.length; n++) { const p = parts[n], dx = p.bx - p.ax, dy = p.by - p.ay, l2 = dx * dx + dy * dy; let tt = l2 ? ((px - p.ax) * dx + (py - p.ay) * dy) / l2 : 0; tt = tt < 0 ? 0 : tt > 1 ? 1 : tt;
+      const ex = px - (p.ax + dx * tt), ey = py - (p.ay + dy * tt), dd = Math.hypot(ex, ey), d = dd - (p.r1 + (p.r2 - p.r1) * tt);
+      if (d < 0) { hp = p; hd = d; hnx = dd ? ex / dd : 0; hny = dd ? ey / dd : -1; } }
+    if (!hp) continue; hnx *= sx; const C = hp.col; let ch, col;
+    if (hd > -hp.e) { const ax = Math.abs(hnx), ay = Math.abs(hny);
+      ch = ax > .86 ? (hp.rd ? (hnx > 0 ? ')' : '(') : '|') : ay > .86 ? (hny < 0 ? '-' : '_') : hnx * hny < 0 ? '/' : '\\';
+      col = hnx < -.25 ? C[2] : hnx > .25 ? C[3] : hny < 0 ? C[3] : C[1]; }
+    else { const hs = hash(i * 1.31 + hp.s, j * 2.17); ch = hp.tex[(hs * hp.tex.length) | 0]; if (ch === ' ') continue; col = hs < .5 ? C[0] : C[1]; }
+    glyph(x, ch, ox + sx * px - CW / 2, oy + py - CH / 2, col); }
+}
+function kitResize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  for (const cv of [c, bgc]) { cv.width = W * DPR; cv.height = H * DPR; const x = cv.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0); x.font = `bold ${CH}px Menlo, Monaco, monospace`; x.textBaseline = 'top'; }
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N); ord = new Int32Array(N);
+  if (!cnt) { cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); }
+  build();
+}
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(.1, (now - last) / 1000); last = now;
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(bgc, 0, 0, W, H);
+  draw(now / 1000, dt);
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+function start() { addEventListener('resize', kitResize); kitResize(); requestAnimationFrame(loop); }
+
+const NEONC = [[255, 70, 160], [70, 225, 255], [255, 214, 80], [255, 90, 80], [110, 255, 160], [190, 120, 255], [255, 150, 50]];
+const NE = NEONC.map(h => [P(h[0] * .34, h[1] * .34, h[2] * .34), P(h[0] * .64, h[1] * .64, h[2] * .64), P(h[0], h[1], h[2]), P(255 - (255 - h[0]) * .35, 255 - (255 - h[1]) * .35, 255 - (255 - h[2]) * .35)]);
+const WALL = ramp([128, 100, 160, .7], [70, 68, 112, .95], 5), WDIM = P(64, 66, 104, .9);
+const WLIT = [P(255, 208, 124), P(255, 236, 180), P(150, 222, 255), P(255, 150, 196)];
+const FLR = [P(52, 58, 92, .75), P(84, 92, 136, .85), P(140, 150, 196, .95)];
+const RAIN = [P(120, 140, 200, .4), P(160, 185, 240, .65), P(215, 230, 255, .95)];
+const STEAM = [P(255, 252, 240, 1), P(250, 244, 240, .9), P(220, 220, 240, .7), P(176, 176, 214, .45)];
+const COAT = [P(58, 72, 118), P(86, 104, 160), P(130, 232, 255), P(255, 170, 130)], TROU = [P(44, 48, 78), P(66, 72, 110), P(110, 200, 235), P(235, 150, 120)];
+const SKIN = [P(236, 190, 160), P(250, 214, 184), P(255, 236, 214), P(255, 214, 180)], HAIR = [P(52, 42, 62), P(80, 64, 88), P(130, 215, 240), P(240, 160, 130)];
+const SCARF = [P(210, 50, 70), P(245, 70, 90), P(255, 130, 140), P(255, 160, 130)], PACK = [P(196, 146, 44), P(232, 180, 64), P(255, 226, 124), P(255, 204, 114)];
+const SHOE = [P(200, 200, 220), P(235, 235, 250), P(255, 255, 255), P(255, 232, 214)];
+const UMB = [P(130, 160, 210, .55), P(190, 215, 250, .85), P(240, 248, 255, 1)];
+const POLE = P(92, 92, 130), CABLE = P(84, 80, 120, .95), SKYC = [P(70, 44, 96, .6), P(104, 60, 124, .7)], TOW = [P(190, 84, 70, .7), P(240, 130, 90, .85), P(255, 70, 60, 1), P(120, 40, 40, .8)];
+const LAN = [P(120, 30, 24), P(232, 76, 44), P(255, 146, 66), P(255, 220, 130), P(70, 12, 12)];
+const WOOD = [P(126, 80, 46), P(176, 116, 64), P(226, 166, 100)], NOREN = [P(60, 84, 180), P(96, 124, 226), P(240, 240, 255)];
+const VM = [P(70, 120, 180), P(130, 196, 244), P(214, 242, 255), P(255, 255, 255)], WHITE = P(244, 240, 232), INK = P(60, 40, 30);
+const CAN = [P(255, 90, 90), P(255, 206, 80), P(100, 235, 150), P(100, 180, 255), P(255, 140, 214), P(240, 240, 250)], CANC = ['#a8242c', '#a8801c', '#1c8a48', '#1c5cb0', '#a83a88', '#8a8a9a'];
+const GL = ['+--+|==|+--+', ' /\\ /__\\|  |', '=##= || _||_', '|-|-|_|_| | ', '_||_-++- /\\ ', '[==] || _/\\_', '+-+-| | +-+-', ' __ |__|/  \\', '-+-- |= /|\\_', '.--.|++|\'--\'', '_/\\_ == |__|', '|_|_ -+-/  \\'];
+const SG = ['##', '==', '++', '::', '[]', '%%', '<>', '/\\', '\\/', '=|', '|=', '-+'];
+const SIGNS = [[0, 7.2, .40, 90, 30, 2], [1, 6.6, .37, 100, 30, 0], [0, 5.6, .34, 110, 32, 1], [1, 5.0, .42, 70, 30, 4], [0, 4.4, .43, 80, 30, 3], [1, 4.0, .31, 110, 32, 5],
+  [0, 3.5, .30, 120, 32, 0], [1, 3.1, .39, 100, 32, 2], [0, 2.8, .41, 90, 32, 4], [1, 2.5, .27, 130, 34, 1], [0, 2.2, .24, 150, 24, 6], [1, 1.95, .37, 80, 22, 3], [0, 1.75, .34, 70, 19, 1], [1, 1.55, .21, 120, 18, 0], [0, 1.35, .15, 100, 16, 2], [1, 1.22, .11, 90, 14, 5]];
+let LF, RF, GY, HY, CX, FS, QL, QR, GYF, FY, fcol, fint, fpud, F0, buzz, lanX, lanY, strung, potX, potY, bowls, towX, towY;
+const sAt = q => q < CX ? (CX - q) / (CX - LF) : (q - CX) / (RF - CX);
+const gyAt = q => q < LF || q > RF ? GY : HY + (GY - HY) * Math.max(FS, sAt(q));
+const css = (h, m, a = 1) => `rgba(${h[0] * m | 0},${h[1] * m | 0},${h[2] * m | 0},${a})`;
+
+function glyphAt(q, r, n, col, col2) { const G = GL[n % GL.length]; for (let j = 0; j < 3; j++) for (let i = 0; i < 4; i++) { const ch = G[j * 4 + i]; if (ch !== ' ') put(q + i, r + j, ch, hash(n + i, j) < .25 ? col2 : col); } }
+function sign(q0, r0, w, h, k, seed, horiz) {
+  const C = NE[k], hc = NEONC[k]; if (r0 + h < 0) return;
+  bx.fillStyle = css(hc, .15); bx.fillRect(q0 * CW, r0 * CH, w * CW, h * CH);
+  if (w >= 3) { bx.strokeStyle = css(hc, 1, .6); bx.lineWidth = 1.5; bx.strokeRect(q0 * CW + 1.5, r0 * CH + 1.5, w * CW - 3, h * CH - 3); }
+  if (horiz) { for (let x = q0 + 2, n = 0; x + 4 <= q0 + w - 1; x += 6, n++) glyphAt(x, r0 + ((h - 3) >> 1), seed + n * 5, C[2], C[3]); }
+  else if (w >= 6) { const gx = q0 + ((w - 4) >> 1); for (let y = r0 + 1, n = 0; y + 3 <= r0 + h; y += 4, n++) glyphAt(gx, y, seed + n * 7, C[2], C[3]); }
+  else if (w >= 3) { const gx = q0 + ((w - 2) >> 1); for (let y = r0 + 1, n = 0; y < r0 + h - 1; y++, n++) { if (n % 3 === 2) continue; const G = SG[(hash(seed, n) * SG.length) | 0]; put(gx, y, G[0], C[2]); put(gx + 1, y, G[1], C[hash(seed, n + 9) < .3 ? 3 : 2]); } }
+  else for (let y = r0, n = 0; y < r0 + h; y++, n++) for (let i = 0; i < w; i++) if (n % 4 !== 3) put(q0 + i, y, '#=+:%'[(hash(seed + i, n) * 5) | 0], C[2]);
+  flush(bx);
+}
+function refl(q0, q1, r0, r1, k, a) {
+  const hc = NEONC[k], gr = bx.createLinearGradient(0, r0 * CH, 0, r1 * CH); gr.addColorStop(0, css(hc, 1, a)); gr.addColorStop(1, css(hc, 1, 0)); bx.fillStyle = gr;
+  for (let q = Math.max(0, q0); q <= q1 && q < COLS; q++) { const g0 = Math.max(r0, gyAt(q)); if (g0 >= r1) continue; bx.fillRect(q * CW, g0 * CH, CW, (r1 - g0) * CH);
+    for (let r = Math.ceil(g0); r < r1 && r < ROWS; r++) { const i = r * COLS + q; if (fcol[i]) { fcol[i] = k + 1; fint[i] = clamp(2.6 - 2.6 * (r - r0) / (r1 - r0), 0, 2) | 0; } } }
+}
+function win(q0, r0, w, h, k) {
+  bx.fillStyle = 'rgba(255,190,100,.32)'; bx.fillRect(q0 * CW, r0 * CH, w * CW, h * CH);
+  for (let r = r0; r < r0 + h; r++) for (let q = q0; q < q0 + w; q++) { const e = q === q0 || q === q0 + w - 1; put(q, r, e ? '|' : r === r0 || r === r0 + h - 1 ? '=' : (q - q0) === (w >> 1) ? '|' : r % 2 ? '=' : '-', e || r === r0 ? WALL[0] : WLIT[r % 2 ? k : 1]); }
+}
+function facade(q0, w) {
+  const gr = bx.createLinearGradient(0, 0, 0, GY * CH); gr.addColorStop(0, '#0b0a15'); gr.addColorStop(1, '#17141f'); bx.fillStyle = gr; bx.fillRect(q0 * CW, 0, w * CW, GY * CH);
+  for (let r = 0; r < GY; r++) for (let q = q0; q < q0 + w; q++) { const h = hash(q, r); if (r % 4 === 3 && (q + (r >> 2) * 3) % 6 < 4) put(q, r, '_', WALL[4]); else if (r % 4 !== 3 && (q + (r >> 2) * 5) % 10 === 0) put(q, r, '|', WALL[4]); else if (h < .02) put(q, r, '.', WALL[2]); }
+}
+function build() {
+  LF = Math.round(COLS * .17); RF = Math.round(COLS * .73); GY = Math.round(ROWS * .80); HY = Math.round(ROWS * .46); CX = Math.round(COLS * .46); FS = .13; FY = H * .89;
+  QL = Math.ceil(CX - (CX - LF) * FS); QR = Math.floor(CX + (RF - CX) * FS); GYF = HY + (GY - HY) * FS;
+  fcol = new Uint8Array(N); fint = new Uint8Array(N); fpud = new Uint8Array(N); F0 = Math.floor(GYF) * COLS;
+  bx.clearRect(0, 0, W, H);
+  // ---- sky glow, low clouds and a far lattice tower
+  { const gr = bx.createRadialGradient(CX * CW, HY * CH, 0, CX * CW, HY * CH, H * .5); gr.addColorStop(0, 'rgba(255,90,180,.42)'); gr.addColorStop(.5, 'rgba(150,60,170,.18)'); gr.addColorStop(1, 'rgba(60,30,90,0)'); bx.fillStyle = gr; bx.fillRect(0, 0, W, H); }
+  for (let r = 0; r < HY; r++) for (let q = LF; q < RF; q++) { const n = Math.sin(q * .07 + r * .55) + Math.sin(q * .023 - r * .27 + 2) + hash(q, r) * .5; if (n > 1.35) put(q, r, n > 1.7 ? '~' : '-', SKYC[n > 1.6 ? 1 : 0]); }
+  towX = CX + 2; towY = Math.round(ROWS * .07);
+  for (let r = towY; r < HY; r++) { const d = r - towY, w = d < 5 ? 0 : (d - 4) * .15; if (d < 5) { put(towX, r, '|', TOW[1]); continue; }
+    for (let x = -Math.round(w); x <= Math.round(w); x++) put(towX + x, r, x === -Math.round(w) ? '/' : x === Math.round(w) ? '\\' : d % 9 === 0 ? '=' : (x + d) % 2 ? 'X' : '#', TOW[d % 9 === 0 ? 1 : (d >> 2) % 2 ? 3 : 0]); }
+  flush(bx);
+  // ---- far end of the alley: a cross street full of light
+  { const r0 = HY - Math.round(ROWS * .13); bx.fillStyle = '#3a2250'; bx.fillRect((QL - 1) * CW, r0 * CH, (QR - QL + 3) * CW, (GYF - r0) * CH + 4);
+    for (let r = r0; r <= GYF; r++) for (let q = QL - 1; q <= QR + 1; q++) { const h = hash(q * 1.7, r * 2.3), low = r > GYF - 5;
+      if (r === r0) put(q, r, '_', WALL[0]); else if (low) put(q, r, h < .5 ? '#' : h < .8 ? '=' : ':', NE[(hash(q, 5) * 7) | 0][h < .3 ? 3 : 2]); else if (h < .34) put(q, r, '#', WLIT[(h * 40 | 0) % 4]); else if (h < .6) put(q, r, ':', WALL[0]); } }
+  flush(bx);
+  // ---- the two walls in perspective: blocks of different height, floors of windows, shop fronts at street level
+  for (let q = LF; q <= RF; q++) { const left = q < CX, s = sAt(q); if (s < FS) continue;
+    const gy = HY + (GY - HY) * s, u = 1 / s, blk = Math.floor(u * .62 + (left ? 0 : .5)), top = gy - (150 + hash(blk, left ? 1 : 2) * 190) * s, f = (s - FS) / (1 - FS), fog = Math.min(4, Math.floor(f * 5));
+    bx.fillStyle = `rgb(${mix(66, 22, Math.sqrt(f)) | 0},${mix(40, 19, Math.sqrt(f)) | 0},${mix(90, 38, Math.sqrt(f)) | 0})`; bx.fillRect(q * CW, top * CH, CW + .5, (gy - top) * CH);
+    const uu = u * 2.3 + (left ? 0 : .37), wi = Math.floor(uu), wu = uu - wi, shop = hash(wi + (left ? 0 : 9), 77), sk = (shop * 70 | 0) % 7;
+    for (let r = Math.max(0, Math.ceil(top)); r < gy; r++) { const v = (gy - r) / s, fl = Math.floor(v / 56), fv = v - fl * 56; let ch = '', col = WALL[fog];
+      if (r === Math.ceil(top)) ch = '_';
+      else if (fl >= 1 && fv > 16 && fv < 42 && wu > .2 && wu < .8) { const lit = hash(wi * 3.1 + (left ? 0 : 50), fl * 1.7 + blk);
+        if (lit < .36) { ch = fv > 36 ? '=' : wu > .46 && wu < .54 ? '|' : '#'; col = WLIT[(lit * 50 | 0) % 4]; } else if (hash(q, r) < .3) { ch = ':'; col = WDIM; } }
+      else if (fl === 0) { if (fv > 43 && fv < 54) { if (shop < .7 && u > 1.45) { ch = hash(q, r) < .5 ? '=' : '#'; col = NE[sk][2]; } else if (v % 3 < 1.5) { ch = '='; col = WALL[fog]; } }
+        else if (fv < 42 && wu > .12 && wu < .88) { if (shop < .5) { const hh = hash(q, r); ch = fv > 34 ? '=' : hh < .3 ? '#' : hh < .55 ? ':' : ''; col = WLIT[sk % 4]; } else if (v % 4 < 2) { ch = '='; col = WDIM; } }
+        else if (wu <= .12) ch = '|'; }
+      else if (fv < 3) ch = '_'; else if (wu < .07) ch = '|'; else if (hash(q * 1.3, r * .7) < .04) ch = '.';
+      if (ch) put(q, r, ch, col); }
+    put(q, gy - .999, '_', FLR[2]); }
+  flush(bx);
+  // ---- wet street
+  { const gr = bx.createLinearGradient(0, GYF * CH, 0, H); gr.addColorStop(0, '#191428'); gr.addColorStop(.35, '#0b0c18'); gr.addColorStop(1, '#04050a'); bx.fillStyle = gr;
+    for (let q = 0; q < COLS; q++) { const g0 = gyAt(q); bx.fillRect(q * CW, g0 * CH, CW + .5, H - g0 * CH); for (let r = Math.ceil(g0); r < ROWS; r++) { fcol[r * COLS + q] = 8; fint[r * COLS + q] = r > ROWS * .9 ? 2 : r > GY ? 1 : 0; } } }
+  refl(QL - 3, QR + 3, GYF, GYF + ROWS * .2, 0, .4);
+  buzz = null;
+  for (const [side, u, bf, h, wc, k] of SIGNS) { const s = 1 / u, gy = HY + (GY - HY) * s, ws = Math.max(1, Math.round(wc * s)), wx = side ? CX + (RF - CX) * s : CX - (CX - LF) * s, q0 = side ? Math.round(wx) - ws : Math.round(wx) + 1, r1 = ROWS * bf, r0 = r1 - h * s;
+    refl(q0, q0 + ws - 1, gy + (gy - r1) * .5, gy + (gy - r0) * 1.1, k, .11); }
+  for (const [pcx, pcy, pa, pb] of [[.37, .875, 20, 2.4], [.62, .85, 15, 1.8], [.5, .945, 26, 2.6], [.12, .92, 11, 1.5], [.455, .7, 9, 1.4], [.47, .59, 4.5, .9], [.85, .9, 14, 1.8]]) {
+    const cxp = COLS * pcx, cyp = ROWS * pcy; bx.fillStyle = 'rgba(120,140,220,.13)'; bx.strokeStyle = 'rgba(170,190,255,.2)'; bx.lineWidth = 1; bx.beginPath(); bx.ellipse(cxp * CW, cyp * CH, pa * CW, pb * CH, 0, 0, TAU); bx.fill(); bx.stroke();
+    for (let r = Math.floor(cyp - pb); r <= cyp + pb; r++) for (let q = Math.floor(cxp - pa); q <= cxp + pa; q++) { if (q < 0 || q >= COLS || r >= ROWS) continue; const ex = (q + .5 - cxp) / pa, ey = (r + .5 - cyp) / pb; if (ex * ex + ey * ey < 1 && fcol[r * COLS + q]) fpud[r * COLS + q] = 1; } }
+  // ---- the neon signs, far to near
+  for (let n = 0; n < SIGNS.length; n++) { const [side, u, bf, h, wc, k] = SIGNS[n], s = 1 / u, ws = Math.max(1, Math.round(wc * s)), wx = side ? CX + (RF - CX) * s : CX - (CX - LF) * s, q0 = side ? Math.round(wx) - ws : Math.round(wx) + 1, r1 = Math.round(ROWS * bf), r0 = Math.round(r1 - h * s);
+    sign(q0, r0, ws, r1 - r0, k, n * 13 + 1); if (n === 9) buzz = [q0 * CW, r0 * CH, ws * CW, (r1 - r0) * CH]; }
+  // ---- utility pole, transformer and cables
+  { const s = .55, pq = Math.round(CX - (CX - LF) * s) + 1, gy = HY + (GY - HY) * s; bx.fillStyle = '#0c0c16'; bx.fillRect(pq * CW, 0, 2 * CW, gy * CH); bx.fillRect((pq - 5) * CW, 9 * CH, 12 * CW, CH); bx.fillRect((pq - 4) * CW, 15 * CH, 4 * CW, 5 * CH);
+    for (let r = 0; r < gy; r++) { put(pq, r, '|', POLE); put(pq + 1, r, r % 5 === 2 ? '-' : '|', WDIM); }
+    for (let x = -5; x < 7; x++) put(pq + x, 9, x === -5 || x === 6 ? 'o' : '=', POLE);
+    for (let j = 0; j < 5; j++) for (let x = -4; x < 0; x++) put(pq + x, 15 + j, j === 0 || j === 4 ? '=' : x === -4 ? '[' : x === -1 ? ']' : '#', j === 0 || j === 4 ? POLE : WDIM);
+    const cable = (q0, r0, q1, r1, sag) => { bx.strokeStyle = '#0a0a14'; bx.lineWidth = 1.4; bx.beginPath(); bx.moveTo(q0 * CW, r0 * CH); bx.quadraticCurveTo((q0 + q1) / 2 * CW, ((r0 + r1) / 2 + sag * 2) * CH, q1 * CW, r1 * CH); bx.stroke();
+      let py = r0; for (let q = Math.ceil(Math.min(q0, q1)); q <= Math.max(q0, q1); q++) { const f = (q - q0) / (q1 - q0), y = r0 + (r1 - r0) * f + sag * 4 * f * (1 - f) - .5, d = y - py; py = y; put(q, y, Math.abs(d) < .34 ? '-' : d > 0 === q1 > q0 ? '\\' : '/', CABLE); } };
+    cable(pq - 5, 9, -2, 3, 3); cable(pq + 6, 9, COLS + 2, 2, 7); cable(pq + 6, 9, RF + 4, 16, 6); cable(pq, 4, COLS + 2, 12, 9); cable(pq - 5, 9, LF - 6, 20, 2); cable(pq + 1, 12, CX + (RF - CX) * .3, HY - 30, 3);
+    // string of small lanterns across the alley
+    const ls = .4, lq0 = CX - (CX - LF) * ls, lq1 = CX + (RF - CX) * ls, lr = ROWS * .335; cable(lq0, lr, lq1, lr + 1, 2.2); strung = [];
+    for (let n = 1; n < 7; n++) { const f = n / 7; strung.push((lq0 + (lq1 - lq0) * f) * CW, (lr + f + 2.2 * 4 * f * (1 - f)) * CH); } }
+  flush(bx);
+  // ---- left: a wall with a pink sign and the vending machine
+  facade(0, LF); for (let r = 0; r < GY; r++) { put(LF - 1, r, '|', WALL[2]); put(2, r, r % 9 === 4 ? '=' : '|', POLE); put(3, r, r % 9 === 4 ? '=' : '|', WDIM); }
+  win(8, 5, 15, 8, 0);
+  for (let j = 0; j < 5; j++) for (let x = 0; x < 10; x++) put(LF - 13 + x, 16 + j, j === 0 || j === 4 ? '=' : x === 0 || x === 9 ? '|' : x < 5 ? '#' : (x + j) % 2 ? '/' : '-', j === 0 || j === 4 || x === 0 || x === 9 ? POLE : WDIM);
+  flush(bx);
+  sign(4, Math.round(ROWS * .32), LF - 8, 7, 0, 41, 1);
+  { const w = 21, h = 27, q0 = 9, r0 = GY - h, x0 = q0 * CW, y0 = r0 * CH;
+    bx.fillStyle = '#18395a'; bx.fillRect(x0, y0, w * CW, h * CH); bx.fillStyle = '#b82436'; bx.fillRect(x0 + CW, y0 + CH, (w - 2) * CW, 2 * CH);
+    bx.fillStyle = 'rgba(170,232,255,.34)'; bx.fillRect(x0 + CW, y0 + 3.6 * CH, (w - 2) * CW, 12.6 * CH); bx.fillStyle = '#081320'; bx.fillRect(x0 + 3 * CW, y0 + 21 * CH, (w - 9) * CW, 3 * CH);
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const e = i === 0 || i === w - 1; if (e) put(q0 + i, r0 + j, '|', VM[2]); else if (j === 0) put(q0 + i, r0 + j, '_', VM[2]); else if (j === 3 || j === 16 || j === h - 1) put(q0 + i, r0 + j, '=', VM[1]); }
+    for (let i = 2; i < w - 3; i += 3) { const G = SG[(i * 5) % SG.length]; put(q0 + i, r0 + 1, G[0], VM[3]); put(q0 + i + 1, r0 + 1, G[1], VM[3]); put(q0 + i, r0 + 2, '-', WHITE); put(q0 + i + 1, r0 + 2, '-', WHITE); }
+    for (let sh = 0; sh < 3; sh++) for (let n = 0; n < 6; n++) { const k = (hash(n, sh * 3 + 1) * 6) | 0, x = q0 + 2 + n * 3, y = r0 + 4 + sh * 4;
+      bx.fillStyle = CANC[k]; bx.fillRect(x * CW, y * CH + 2, 2 * CW, 2 * CH - 2); put(x, y, '(', CAN[k]); put(x + 1, y, ')', CAN[k]); put(x, y + 1, '[', CAN[k]); put(x + 1, y + 1, ']', CAN[k]);
+      put(x, y + 2, '-', VM[0]); put(x + 1, y + 2, 'o', hash(n, sh) < .2 ? CAN[0] : VM[2]); put(x + 2, y + 3, ' ', 0); for (let i = 0; i < 3; i++) put(x + i - (i === 2 ? 0 : 0), y + 3, '_', VM[1]); }
+    glyphAt(q0 + 3, r0 + 17, 3, VM[2], VM[3]); glyphAt(q0 + 8, r0 + 17, 8, VM[2], VM[3]);
+    str(q0 + w - 6, r0 + 17, '[o]', CAN[1]); str(q0 + w - 6, r0 + 18, '|=|', VM[2]); str(q0 + w - 6, r0 + 19, '[_]', VM[1]); str(q0 + w - 6, r0 + 22, '(O)', VM[1]);
+    for (let i = 3; i < w - 6; i++) { put(q0 + i, r0 + 20, '_', VM[2]); put(q0 + i, r0 + 23, '_', VM[0]); } put(q0 + 3, r0 + 22, '[', VM[1]); put(q0 + w - 7, r0 + 22, ']', VM[1]);
+    for (let i = 2; i < w - 2; i += 2) put(q0 + i, r0 + 25, ':', VM[0]);
+    // crates beside it
+    for (let j = 0; j < 6; j++) { bx.fillStyle = j < 3 ? '#7a5a14' : '#1c5a40'; bx.fillRect((q0 + w + 1) * CW, (GY - 6 + j) * CH, 5 * CW, CH); str(q0 + w + 1, GY - 6 + j, j % 3 === 0 ? '.___.' : j % 3 === 1 ? '|ooo|' : '|___|', j < 3 ? CAN[1] : CAN[2]); }
+    refl(q0 - 1, q0 + w, GY, GY + ROWS * .17, 1, .3); }
+  // ---- right: the ramen stall
+  { const x0 = RF, w = COLS - RF, A0 = Math.round(ROWS * .40), I0 = A0 + 12, C0 = GY - 9; facade(x0, w); for (let r = 0; r < GY; r++) put(x0, r, '|', WALL[2]);
+    win(x0 + 9, 5, 15, 8, 3); win(x0 + 34, 9, 11, 7, 2); flush(bx); sign(x0 + 5, Math.round(ROWS * .25), w - 10, 7, 2, 23, 1);
+    let gr = bx.createLinearGradient(0, (A0 + 4) * CH, 0, C0 * CH); gr.addColorStop(0, '#ffc868'); gr.addColorStop(.55, '#e08430'); gr.addColorStop(1, '#8a4018'); bx.fillStyle = gr; bx.fillRect((x0 + 3) * CW, (A0 + 4) * CH, (w - 5) * CW, (C0 - A0 - 4) * CH);
+    // shelf of bottles and jars, hanging menu strips, the big stock pot
+    for (let q = x0 + 5; q < COLS - 4; q += 2) { const h = hash(q, 3); put(q, I0 + 1, h < .3 ? 'i' : h < .6 ? '!' : h < .8 ? '8' : 'o', h < .5 ? INK : WOOD[0]); } for (let q = x0 + 4; q < COLS - 3; q++) put(q, I0 + 2, '=', WOOD[0]);
+    for (let n = 0; n < 4; n++) { const q = x0 + 6 + n * 5; bx.fillStyle = '#f4e8cc'; bx.fillRect(q * CW, (I0 + 4) * CH, 3 * CW, 6 * CH); for (let j = 0; j < 5; j++) put(q + 1, I0 + 4 + j, '+=#|:%'[(hash(n, j) * 6) | 0], j === 0 ? NE[3][2] : INK); }
+    { const pq = x0 + 31, pr = C0 - 6; potX = (pq + 7) * CW; potY = pr * CH; bx.fillStyle = '#6a6e80'; bx.fillRect(pq * CW, pr * CH, 14 * CW, 6 * CH); bx.fillStyle = '#3a3c4c'; bx.fillRect((pq + 9) * CW, pr * CH, 5 * CW, 6 * CH);
+      for (let i = 0; i < 14; i++) { put(pq + i, pr, i === 0 ? '(' : i === 13 ? ')' : '=', WHITE); for (let j = 1; j < 6; j++) if (i === 0 || i === 13) put(pq + i, pr + j, '|', WHITE); else if (i === 3 && j < 5) put(pq + i, pr + j, '|', VM[2]); } put(pq - 1, pr + 1, '=', WHITE); put(pq + 14, pr + 1, '=', WHITE);
+      for (let j = 0; j < 7; j++) put(pq + 18, pr - 3 + j, j === 0 ? 'o' : '|', WOOD[0]); }
+    // counter with bowls, plank front, stools
+    bx.fillStyle = '#7a4822'; bx.fillRect((x0 + 1) * CW, C0 * CH, (w - 1) * CW, 1.4 * CH); bx.fillStyle = '#3c2212'; bx.fillRect((x0 + 1) * CW, (C0 + 1.4) * CH, (w - 1) * CW, (GY - C0 - 1.4) * CH);
+    for (let q = x0 + 1; q < COLS; q++) { put(q, C0, '=', WOOD[2]); for (let r = C0 + 1; r < GY; r++) if ((q - x0) % 7 === 3) put(q, r, '|', WOOD[0]); else if (r === C0 + 1) put(q, r, '-', WOOD[1]); }
+    bowls = []; for (const bq of [x0 + 8, x0 + 21, x0 + 50]) { if (bq + 6 > COLS) continue; bx.fillStyle = '#e8e2d8'; bx.beginPath(); bx.ellipse((bq + 3) * CW, (C0 - .9) * CH, 3 * CW, .9 * CH, 0, 0, Math.PI); bx.fill(); str(bq, C0 - 1, '\\____/', NE[3][2]); str(bq + 1, C0 - 2, '~~~~', WLIT[1]); bowls.push((bq + 3) * CW, (C0 - 2) * CH); }
+    for (const sq of [x0 + 9, x0 + 25, x0 + 41]) { if (sq + 8 > COLS) continue; bx.fillStyle = '#8a1c24'; bx.fillRect(sq * CW, (GY - 6) * CH + 2, 8 * CW, CH); bx.fillStyle = '#0c0c14'; bx.fillRect((sq + 3) * CW, (GY - 5) * CH, 2 * CW, 5 * CH);
+      str(sq, GY - 6, '(======)', NE[3][2]); for (let j = 0; j < 4; j++) str(sq + 3, GY - 5 + j, '||', POLE); str(sq + 1, GY - 1, '_/||\\_', POLE); }
+    // pillars, striped awning, noren
+    for (const pq of [x0, COLS - 3]) { bx.fillStyle = '#2c1a10'; bx.fillRect(pq * CW, (A0 + 3) * CH, 3 * CW, (GY - A0 - 3) * CH); for (let r = A0 + 4; r < GY; r++) { put(pq, r, '|', WOOD[1]); put(pq + 2, r, '|', WOOD[0]); } }
+    for (let q = x0 - 3; q < COLS; q++) { const st = ((q - x0 + 40) >> 2) % 2; bx.fillStyle = st ? '#8c1c28' : '#c8bca8'; bx.fillRect(q * CW, A0 * CH, CW + .5, 4 * CH); for (let j = 0; j < 4; j++) put(q, A0 + j, j === 0 ? '_' : j === 3 ? ((q - x0 + 40) % 4 < 2 ? '\\' : '/') : '/', j === 0 ? WHITE : st ? NE[3][2] : INK); }
+    const pw = Math.floor((w - 6) / 5); for (let q = x0 + 2; q < COLS - 1; q++) put(q, A0 + 4, '=', WOOD[1]);
+    for (let n = 0; n < 5; n++) { const q = x0 + 3 + n * pw; bx.fillStyle = n % 2 ? '#1c2a80' : '#222f8e'; bx.fillRect(q * CW, (A0 + 5) * CH, (pw - 1) * CW, 7 * CH - 3);
+      for (let j = 0; j < 7; j++) { put(q, A0 + 5 + j, '|', NOREN[0]); put(q + pw - 2, A0 + 5 + j, '|', NOREN[0]); } for (let i = 1; i < pw - 2; i++) put(q + i, A0 + 11, '_', NOREN[1]); glyphAt(q + ((pw - 5) >> 1), A0 + 7, n * 3 + 2, NOREN[2], NOREN[2]); }
+    flush(bx); refl(x0 + 2, COLS - 1, GY, ROWS + 4, 6, .26); lanX = (x0 - 4.5) * CW; lanY = (A0 + 3.6) * CH;
+    bx.globalCompositeOperation = 'lighter';
+    for (const [gx, gy, gr2, col] of [[19.5 * CW, (GY - 14) * CH, 280, 'rgba(110,210,255,.2)'], [(x0 + w / 2) * CW, (C0 - 4) * CH, 420, 'rgba(255,150,60,.2)'], [CX * CW, GYF * CH, 240, 'rgba(255,90,180,.3)']]) {
+      gr = bx.createRadialGradient(gx, gy, 0, gx, gy, gr2); gr.addColorStop(0, col); gr.addColorStop(1, 'rgba(0,0,0,0)'); bx.fillStyle = gr; bx.fillRect(gx - gr2, gy - gr2, gr2 * 2, gr2 * 2); }
+    bx.globalCompositeOperation = 'source-over'; }
+  walker.x = W * .40;
+}
+
+// ---- paper lantern, swinging from its top
+function lantern(x, cx, ty, a, b, sw) {
+  const cy = ty + b + (b > 20 ? 7 : 3), big = b > 20;
+  x.fillStyle = '#c0321c'; x.beginPath(); x.ellipse(cx + sw * .55, cy, a, b, 0, 0, TAU); x.fill(); x.fillStyle = '#f0782c'; x.beginPath(); x.ellipse(cx + sw * .55, cy, a * .62, b * .8, 0, 0, TAU); x.fill();
+  const i1 = Math.ceil(a / CW), j1 = Math.ceil(b / CH); curCol = -1;
+  for (let j = -j1; j < j1; j++) for (let i = -i1; i < i1; i++) { const px = (i + .5) * CW, py = (j + .5) * CH, e = (px / a) * (px / a) + (py / b) * (py / b); if (e >= 1) continue;
+    const ox = cx + sw * (py + b) / (2 * b) + px - CW / 2, oy = cy + py - CH / 2; let ch, col;
+    if (big && Math.abs(px) < a * .36 && Math.abs(py) < b * .42) { ch = '+#=|'[(i + j * 3 + 12) % 4]; col = LAN[4]; }
+    else if (e > .6) { ch = Math.abs(py) > b * .78 ? '=' : px > 0 ? ')' : '('; col = LAN[2]; } else { ch = (j & 1) ? '=' : '-'; col = LAN[3]; }
+    glyph(x, ch, ox, oy, col); }
+  if (big) { x.fillStyle = '#16090a'; x.fillRect(cx - 12, ty, 24, 8); x.fillRect(cx + sw - 12, cy + b - 2, 24, 8); for (let i = -1; i <= 1; i++) { glyph(x, '=', cx + i * CW - 3.5, ty - 2, LAN[0]); glyph(x, '=', cx + sw + i * CW - 3.5, cy + b - 4, LAN[0]); } glyph(x, '|', cx + sw * 1.15 - 3.5, cy + b + 6, LAN[3]); glyph(x, '!', cx + sw * 1.3 - 3.5, cy + b + 17, LAN[3]); }
+}
+
+// ---- the walker
+const walker = { x: 400, dir: 1, wait: 0 }, K = 1.3, pt = (r1, r2, ...a) => part(r1 * K, r2 * K, ...a), sg = (p, a, b, c, d) => seg(p, a * K, b * K, c * K, d * K);
+const pBA = pt(6.5, 5.5, COAT, '::. ', '#16203c'), pBT = pt(8.5, 7, TROU, ': . ', '#10121e'), pBS = pt(7, 5.5, TROU, ': . ', '#10121e'), pBF = pt(5.5, 5, SHOE, '=', '#8a8aa0'),
+  pFT = pt(9, 7.5, TROU, ':. ', '#161a2a'), pFS = pt(7.5, 6, TROU, ':. ', '#161a2a'), pFF = pt(5.5, 5, SHOE, '=', '#b0b0c4'),
+  pPack = pt(11, 12, PACK, '#=+', '#7a5814', { rd: 1 }), pTorso = pt(16, 19, COAT, '|:.; ', '#1c2a4e'), pSkirt = pt(19, 22, COAT, '|:.;  ', '#1c2a4e'),
+  pTail = pt(4.5, 3.5, SCARF, '~', '#9a1e30'), pHair = pt(13.5, 13, HAIR, '/|;:', '#1c1626', { rd: 1 }), pFace = pt(9, 8, SKIN, '. ', '#c89878', { rd: 1, e: 3.4 }), pScarf = pt(7, 6.5, SCARF, '=~', '#b02438'),
+  pUA = pt(7, 6, COAT, ':. ', '#22325c'), pFA = pt(6, 5, COAT, ':. ', '#22325c'), pHand = pt(4.6, 4.6, SKIN, 'o', '#d8a888', { e: 9 });
+const BODY = [pBA, pBT, pBS, pBF, pFT, pFS, pFF, pPack, pTorso, pSkirt, pTail, pHair, pFace, pScarf, pUA, pFA, pHand];
+const UA = 84 * K, UB = 52 * K; let UCX = -999, UCY = 0;
+function legSet(th, sh, ft, ph, hy) { const a = .40 * Math.sin(ph), f = .75 * Math.max(0, Math.cos(ph)), kx = 50 * Math.sin(a), ky = hy + 50 * Math.cos(a), ax = kx + 52 * Math.sin(a - f), ay = ky + 52 * Math.cos(a - f);
+  sg(th, 0, hy, kx, ky); sg(sh, kx, ky, ax, ay); sg(ft, ax, ay, ax + 12, ay + 1.5); return ay; }
+function person(t, dt) {
+  const wk = walker;
+  if (wk.wait > 0) { wk.wait -= dt; UCX = -999; if (wk.wait <= 0) { wk.dir = -wk.dir; } return; }
+  wk.x += wk.dir * 40 * dt; if (wk.x > W + 150 || wk.x < -150) { wk.wait = 5; return; }
+  const ph = wk.x * wk.dir / (29 * K), a1 = legSet(pFT, pFS, pFF, ph, 0), a2 = legSet(pBT, pBS, pBF, ph + Math.PI, 0), B = -Math.max(a1, a2) - 6.5;
+  legSet(pFT, pFS, pFF, ph, B); legSet(pBT, pBS, pBF, ph + Math.PI, B);
+  sg(pTorso, 3, B - 76, 0, B - 10); sg(pSkirt, 0, B - 8, -1, B + 32); sg(pPack, -18, B - 70, -19, B - 42); sg(pHair, 3, B - 108, 0, B - 97); sg(pFace, 8, B - 104, 9, B - 99);
+  sg(pScarf, -3, B - 86, 9, B - 86); sg(pTail, -8, B - 84, -16 - 2.5 * Math.sin(t * 2.1), B - 60); sg(pBA, 1, B - 74, 1 - 9 * Math.sin(ph), B - 34);
+  sg(pUA, 5, B - 74, 13, B - 50); sg(pFA, 13, B - 50, 22, B - 66); sg(pHand, 22, B - 69, 22, B - 67);
+  const ox = wk.x, oy = FY, sx = wk.dir, ux = sx * 22 * K, cy = (B - 127) * K;
+  ctx.fillStyle = 'rgba(0,0,0,.42)'; ctx.beginPath(); ctx.ellipse(ox, oy + 3, 60, 7, 0, 0, TAU); ctx.fill();
+  figure(ctx, BODY, ox, oy, sx);
+  // transparent dome umbrella
+  UCX = ox + ux; UCY = oy + cy;
+  ctx.fillStyle = 'rgba(180,220,255,.085)'; ctx.strokeStyle = 'rgba(235,245,255,.26)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.ellipse(UCX, UCY, UA, UB, 0, Math.PI, TAU); ctx.closePath(); ctx.fill(); ctx.stroke();
+  const i0 = Math.floor((ux - UA - 8) / CW), i1 = Math.ceil((ux + UA + 8) / CW), j0 = Math.floor((cy - UB - 14) / CH), j1 = Math.ceil((B - 70) * K / CH); curCol = -1;
+  for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) { const x = (i + .5) * CW - ux, y = (j + .5) * CH - cy; let ch = '', col = UMB[0];
+    if (y < 0) { const e = Math.hypot(x / UA, y / UB); if (e < 1.2) { const gx = x / (UA * UA), gy = y / (UB * UB), gl = Math.hypot(gx, gy) || 1, nx = gx / gl, ny = gy / gl, d = Math.abs(e - 1) / (gl / (e || 1));
+        if (d < (3.5 * Math.abs(nx) + 5.5 * Math.abs(ny)) * .86) { ch = Math.abs(nx) > .9 ? (nx > 0 ? ')' : '(') : Math.abs(ny) > .93 ? '-' : nx > 0 ? '\\' : '/'; col = UMB[2]; }
+        else if (e < 1) { const m = Math.sqrt(1 - (y / UB) * (y / UB)); for (let k = -1; k <= 1; k++) { const xr = UA * k * .56 * m; if (Math.abs(x - xr) < 3.5) { ch = k === 0 || y > -UB * .5 ? '|' : k < 0 ? '/' : '\\'; } }
+          if (!ch && y > -CH) { ch = '_'; col = UMB[1]; } else if (!ch) { const h = hash(i, j); if (h < .07) ch = '.'; else if (h > .95) { ch = "'"; col = UMB[1]; } } } } }
+    else if (Math.abs(x) < 3.5) { ch = '|'; col = UMB[1]; }
+    if (ch) glyph(ctx, ch, ox + (i + .5) * CW - CW / 2, oy + (j + .5) * CH - CH / 2, col); }
+  glyph(ctx, '|', UCX - 3.5, UCY - UB - 13, UMB[2]);
+  if (Math.random() < 9 * dt) { const k = (Math.random() * 5 | 0) - 2; splash(UCX + UA * k / 2 * (Math.abs(k) === 2 ? .99 : 1.03) * (Math.abs(k) === 1 ? .88 : 1), UCY + 2, 0, 20, 1); }
+}
+
+// ---- rain, splashes, steam
+const NR = 420, rx = new Float32Array(NR), ry = new Float32Array(NR), rz = new Float32Array(NR), rt = new Float32Array(NR);
+const NS = 110, qx = new Float32Array(NS), qy = new Float32Array(NS), qvx = new Float32Array(NS), qvy = new Float32Array(NS), ql = new Float32Array(NS), qk = new Uint8Array(NS); let qn = 0;
+function splash(x, y, vx, vy, k) { const i = qn++ % NS; qx[i] = x; qy[i] = y; qvx[i] = vx; qvy[i] = vy; ql[i] = k ? 1.3 : .28; qk[i] = k; }
+function drop(i, top) { rz[i] = Math.random(); rx[i] = Math.random() * (W + 160); ry[i] = top ? -20 - Math.random() * 60 : Math.random() * H; rt[i] = rz[i] > .55 ? GY * CH + Math.random() * (H - GY * CH) : H + 20; }
+const NT = 150, tx = new Float32Array(NT), ty = new Float32Array(NT), ta = new Float32Array(NT), tm = new Float32Array(NT), ts = new Float32Array(NT); let tn = 0, rinit = 0;
+function steam(x, y, m) { const i = tn++ % NT; tx[i] = x + (Math.random() - .5) * 26; ty[i] = y; ta[i] = 0; tm[i] = m * (.7 + Math.random() * .6); ts[i] = Math.random() * 9; }
+
+function draw(t, dt) {
+  if (!rinit) { rinit = 1; for (let i = 0; i < NR; i++) drop(i, 0); for (let i = 0; i < NT; i++) tm[i] = 0; }
+  if (buzz && Math.sin(t * .9) > .55 && hash(Math.floor(t * 14), 3) < .45) { ctx.fillStyle = 'rgba(8,6,16,.72)'; ctx.fillRect(buzz[0], buzz[1], buzz[2], buzz[3]); }
+  // wet asphalt: shimmering neon streaks and puddles
+  for (let i = F0; i < N; i++) { const f = fcol[i]; if (!f) continue; const q = i % COLS, r = (i / COLS) | 0, v = Math.sin(q * .8 + r * 2.3 - t * 1.6) + Math.sin(q * .23 - r * .7 + t * .9 + (r * 7 % 5));
+    if (fpud[i]) { chb[i] = v > .5 ? 61 : 126; cob[i] = f > 7 ? FLR[v > .9 ? 2 : 1] : NE[f - 1][v > .9 ? 3 : 2]; }
+    else if (f <= 7) { if (v < -.75) continue; const I = fint[i] + (v > 1.1 ? 1 : 0); chb[i] = v > 1 ? 61 : v > .1 ? 126 : 45; cob[i] = NE[f - 1][I]; }
+    else if (v > .8) { chb[i] = v > 1.4 ? 126 : 45; cob[i] = FLR[fint[i]]; } }
+  flush(ctx);
+  { const bl = .5 + .5 * Math.sin(t * 2.2); curCol = -1; glyph(ctx, bl > .5 ? '*' : '+', towX * CW, (towY - 1) * CH, bl > .3 ? TOW[2] : TOW[3]); }
+  for (let n = 0; n < strung.length; n += 2) lantern(ctx, strung[n], strung[n + 1], 10.5, 9, Math.sin(t * 1.3 + n) * 2.2);
+  lantern(ctx, lanX, lanY, 30, 42, Math.sin(t * .9) * 5 + Math.sin(t * 2.3) * 1.5);
+  // steam from the pot and the bowls
+  if (Math.random() < 26 * dt) steam(potX, potY, 6); if (Math.random() < 7 * dt) { const b = (Math.random() * (bowls.length / 2) | 0) * 2; steam(bowls[b], bowls[b + 1], 2.6); }
+  curCol = -1;
+  for (let i = 0; i < NT; i++) { if (ta[i] >= tm[i]) continue; ta[i] += dt; const f = ta[i] / tm[i]; tx[i] += (-7 + 11 * Math.sin(ta[i] * 1.6 + ts[i])) * dt; ty[i] -= (30 - 14 * f) * dt;
+    if (f < .8) { ctx.fillStyle = 'rgba(255,244,230,.05)'; ctx.beginPath(); ctx.arc(tx[i] + 3, ty[i] + 5, 7 + f * 12, 0, TAU); ctx.fill(); curCol = -1; }
+    glyph(ctx, f > .75 ? '.' : f > .5 ? ':' : '()~{}'[(ts[i] * 5 / 9) | 0], tx[i], ty[i], STEAM[Math.min(3, (f * 4) | 0)]); }
+  person(t, dt);
+  // rain
+  curCol = -1;
+  for (let i = 0; i < NR; i++) { const z = rz[i], vy = (430 + z * 520) * dt; ry[i] += vy; rx[i] -= vy * .13;
+    if (UCX > -900) { const ux = (rx[i] - UCX) / UA, uy = (ry[i] - UCY) / UB; if (uy < 0 && ux * ux + uy * uy < 1) { if (z > .3) { splash(rx[i], ry[i], (ux * 50), -30, 0); } drop(i, 1); continue; } }
+    if (ry[i] > rt[i]) { if (z > .55) { splash(rx[i], rt[i], -18, -50, 0); splash(rx[i], rt[i], 18, -44, 0); } drop(i, 1); continue; }
+    glyph(ctx, z > .25 ? '|' : ':', rx[i], ry[i], RAIN[z > .7 ? 2 : z > .35 ? 1 : 0]); if (z > .8) glyph(ctx, '|', rx[i] + 1.4, ry[i] - 10, RAIN[1]); }
+  for (let i = 0; i < NS; i++) { if (ql[i] <= 0) continue; ql[i] -= dt; qvy[i] += (qk[i] ? 520 : 380) * dt; qx[i] += qvx[i] * dt; qy[i] += qvy[i] * dt; if (qk[i] && qy[i] > FY) { ql[i] = 0; continue; }
+    glyph(ctx, qk[i] ? (qvy[i] > 120 ? '|' : "'") : ql[i] > .14 ? "'" : '.', qx[i], qy[i], RAIN[qk[i] ? 2 : 1]); }
+}
+start();
+</script>
+</body>
+</html>

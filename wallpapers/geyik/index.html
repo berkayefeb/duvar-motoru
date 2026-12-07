@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Işıklı Geyik</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #040716; }
+  body { background: linear-gradient(180deg, #020510 0%, #051226 30%, #0a2140 55%, #123058 68%, #0a1a3c 100%); }
+  #glow { filter: blur(7px) brightness(1.6) saturate(1.4); mix-blend-mode: screen; opacity: .8; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A majestic stag stands in a moonlit forest clearing, in ASCII, with a string of fairy lights and four
+// baubles tangled in his antlers. He slowly raises and turns his head, flicks his ears, blinks, and breathes
+// out clouds of steam. Aurora curtains ripple over tall snowy pines, a big moon hangs to the left, his
+// hoofprints lead back into the trees, and soft snow drifts down. Shapes are vectors turned into characters.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW, UK = .45;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const under = document.createElement('canvas'), uctx = under.getContext('2d');                       // solid dark masses under the characters
+const mask = document.createElement('canvas'), mctx = mask.getContext('2d', { willReadFrequently: true }); // one pixel per cell: vector art -> characters
+let W, H, DPR, COLS, ROWS, N, S, U, chb, cob, sch, sco, dch, dco, buckets, A, K = 1, TN = 1, nf = 0;
+const MAXF = 3000, FX = new Float32Array(MAXF), FY = new Float32Array(MAXF), FCH = new Uint8Array(MAXF), FCO = new Uint16Array(MAXF);
+const PAL = [], PMAP = new Map(), CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => { PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`); if (buckets) buckets.push([]); return PAL.length - 1; };
+const PQ = (r, g, b) => { const k = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4); let i = PMAP.get(k); if (i === undefined) { i = P((r >> 4) * 17, (g >> 4) * 17, (b >> 4) * 17); PMAP.set(k, i); } return i; };
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1), a0 = a[3] === undefined ? 1 : a[3], b0 = b[3] === undefined ? 1 : b[3];
+  return P(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, +(a0 + (b0 - a0) * k).toFixed(2)); });
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const putE = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (chb[i]) return; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const fput = (x, y, ch, col) => { if (nf >= MAXF) return; FX[nf] = x * CW; FY[nf] = y * CH; FCH[nf] = ch.charCodeAt(0); FCO[nf++] = col; };   // free-floating glyph at a fractional cell position
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v, sm = x => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); }, mix = (a, b, k) => a + (b - a) * k;
+const R = Math.round, rnd = Math.random, TAU = 6.2832;
+// --- tiny vector kit: everything is drawn twice, dimmed on the underlay and full-bright into the cell mask ---
+const C = (r, g, b, a = 1) => `rgba(${r * K * TN | 0},${g * K * TN | 0},${b * K * TN | 0},${a})`;
+const stops = (gr, st) => { for (let i = 0; i < st.length; i += 2) gr.addColorStop(st[i], st[i + 1]); return gr; };
+const LG = (x0, y0, x1, y1, ...st) => stops(A.createLinearGradient(x0, y0, x1, y1), st);
+const RG = (x, y, r0, r1, ...st) => stops(A.createRadialGradient(x, y, r0, x, y, r1), st);
+const el = (x, y, rx, ry, f, rot = 0) => { A.fillStyle = f; A.beginPath(); A.ellipse(x, y, rx, ry, rot, 0, TAU); A.fill(); };
+const pg = (f, ...p) => { A.fillStyle = f; A.beginPath(); A.moveTo(p[0], p[1]); for (let i = 2; i < p.length; i += 2) A.lineTo(p[i], p[i + 1]); A.closePath(); A.fill(); };
+const ln = (f, w, ...p) => { A.strokeStyle = f; A.lineWidth = w; A.lineCap = 'round'; A.lineJoin = 'round'; A.beginPath(); A.moveTo(p[0], p[1]); for (let i = 2; i < p.length; i += 2) A.lineTo(p[i], p[i + 1]); A.stroke(); };
+const qv = (f, w, ...p) => { A.strokeStyle = f; A.lineWidth = w; A.lineCap = 'round'; A.lineJoin = 'round'; A.beginPath(); A.moveTo(p[0], p[1]); for (let i = 2; i < p.length; i += 4) A.quadraticCurveTo(p[i], p[i + 1], p[i + 2], p[i + 3]); A.stroke(); };
+const blob = (f, ...p) => { A.fillStyle = f; A.beginPath(); const n = p.length; A.moveTo((p[n - 2] + p[0]) / 2, (p[n - 1] + p[1]) / 2);   // smooth closed shape through midpoints
+  for (let i = 0; i < n; i += 2) { const j = (i + 2) % n; A.quadraticCurveTo(p[i], p[i + 1], (p[i] + p[j]) / 2, (p[i + 1] + p[j + 1]) / 2); } A.fill(); };
+const shape = (f, p) => { A.fillStyle = f; A.beginPath(); A.moveTo(p[0], p[1]); for (let i = 2; i < p.length;) { if (p[i] === 0) { A.lineTo(p[i + 1], p[i + 2]); i += 3; } else { A.quadraticCurveTo(p[i + 1], p[i + 2], p[i + 3], p[i + 4]); i += 5; } } A.closePath(); A.fill(); };   // 0 = line to, 1 = curve to
+const seg = (f, x0, y0, w0, x1, y1, w1) => { const dx = x1 - x0, dy = y1 - y0, l = Math.hypot(dx, dy) || 1, nx = -dy / l / 2, ny = dx / l / 2;   // tapered limb
+  pg(f, x0 + nx * w0, y0 + ny * w0, x1 + nx * w1, y1 + ny * w1, x1 - nx * w1, y1 - ny * w1, x0 - nx * w0, y0 - ny * w0); el(x0, y0, w0 / 2, w0 / 2, f); el(x1, y1, w1 / 2, w1 / 2, f); };
+const at = (x, y, sc, rot, fn, sx = 1) => { A.save(); A.translate(x, y); if (rot) A.rotate(rot); A.scale(sc * sx, sc); fn(); A.restore(); };
+const RA = '.:-=+*o%#@', RB = ',;~=x*O&#@';
+function stamp(q0, r0, w, h) {
+  q0 = Math.max(0, q0 | 0); r0 = Math.max(0, r0 | 0); w = Math.min(w | 0, COLS - q0); h = Math.min(h | 0, ROWS - r0); if (w <= 0 || h <= 0) return;
+  const d = mctx.getImageData(q0, r0, w, h).data;
+  for (let j = 0, o = 0; j < h; j++) for (let i = 0; i < w; i++, o += 4) { if (d[o + 3] < 100) continue;
+    const r = d[o], gg = d[o + 1], b = d[o + 2], idx = (r0 + j) * COLS + q0 + i, mx = Math.max(r, gg, b); if (mx < 30) { chb[idx] = 32; continue; }
+    const f = Math.min(3, (84 + .67 * mx) / mx), lv = clamp((.55 * mx + .45 * (r * .3 + gg * .59 + b * .11)) / 25.5 + (hash(q0 + i, r0 + j) - .5) * 1.3 | 0, 0, 9);
+    chb[idx] = (hash(q0 + i + 7.3, r0 + j) < .5 ? RA : RB).charCodeAt(lv); cob[idx] = PQ(Math.min(255, r * f), Math.min(255, gg * f), Math.min(255, b * f)); }
+}
+function art(fn) {                       // static: paint once into the underlay + the static character layer
+  K = UK; A = uctx; fn(); K = 1; A = mctx; mctx.save(); mctx.setTransform(1, 0, 0, 1, 0, 0); mctx.clearRect(0, 0, COLS, ROWS); mctx.restore(); fn(); stamp(0, 0, COLS, ROWS);
+}
+function dyn(fn, x0, y0, x1, y1) {       // animated: repaint every frame inside a pixel bounding box
+  const q0 = Math.max(0, Math.floor(x0 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), q1 = Math.min(COLS, Math.ceil(x1 / CW)), r1 = Math.min(ROWS, Math.ceil(y1 / CH)); if (q1 <= q0 || r1 <= r0) return;
+  K = UK; A = ctx; fn(); K = 1; A = mctx; mctx.save(); mctx.setTransform(1, 0, 0, 1, 0, 0); mctx.clearRect(q0, r0, q1 - q0, r1 - r0); mctx.restore(); fn(); stamp(q0, r0, q1 - q0, r1 - r0);
+}
+function uglow(x, y, r, rgb, a) { const gr = uctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); uctx.fillStyle = gr; uctx.fillRect(x - r, y - r, r * 2, r * 2); }
+function lamp(x, y, r, rgb, a) { const gr = ctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); ctx.fillStyle = gr; ctx.fillRect(x - r, y - r, r * 2, r * 2); }
+const STAR = ramp([120, 140, 205, .45], [255, 250, 232, 1], 3), FL = [P(140, 160, 215, .55), P(196, 210, 242, .8), P(250, 252, 255, 1)];
+const MOON = ramp([128, 124, 122, .95], [255, 250, 226, 1], 6), HALO = ramp([150, 165, 220, .2], [235, 235, 220, .6], 3);
+let stars, fl, mq, mrw, MR;
+function moon(x, y, rad) {               // big textured full moon: limb darkening, maria, rimmed craters
+  mq = x / CW; mrw = y / CH; MR = rad / CH;
+  uglow(x, y, rad * 2.4, '200,215,255', .34); uglow(x, y, rad * 1.25, '255,245,215', .16);
+  uctx.fillStyle = 'rgba(60,58,70,.3)'; uctx.beginPath(); uctx.arc(x, y, rad - 2, 0, TAU); uctx.fill();
+  const craters = [[-.42, -.3, .2], [.3, -.5, .13], [.45, .25, .22], [-.15, .45, .16], [-.6, .28, .1], [.05, -.1, .09], [.62, -.18, .08]];
+  for (let r = Math.floor(mrw - MR); r <= mrw + MR; r++) for (let q = Math.floor(mq - MR * ASP); q <= mq + MR * ASP; q++) {
+    const dx = (q - mq) / ASP / MR, dy = (r - mrw) / MR, d2 = dx * dx + dy * dy; if (d2 >= 1) continue;
+    let v = 1.02 - d2 * .34 + (hash(q, r) - .5) * .16 + (-dx - dy) * .06;
+    const m = Math.sin(dx * 5.2 + 1.3) * Math.sin(dy * 4.1 + .5) + Math.sin(dx * 2.3 - dy * 3.1 + 2) * .7 + Math.sin(dx * 9 + dy * 7) * .2;
+    if (m > .55) v -= .2 + Math.min(.2, (m - .55) * .5);
+    for (const k of craters) { const cd = Math.hypot(dx - k[0], dy - k[1]) / k[2]; if (cd < .75) v -= .2 * (1 - cd * .5); else if (cd < 1.05) v += (dx - k[0] + dy - k[1]) / k[2] * .13 + .05; }
+    const lv = clamp(Math.floor(v * 6), 0, 5); put(q, r, ':+o%#@'[lv], MOON[lv]); }
+}
+function halo(t) { for (let r = Math.floor(mrw - MR * 1.3); r <= mrw + MR * 1.3; r++) { if (r < 0 || r >= ROWS) continue; for (let q = Math.floor(mq - MR * 1.3 * ASP); q <= mq + MR * 1.3 * ASP; q++) {
+  const d = Math.hypot((q - mq) / ASP, r - mrw) / MR; if (d >= 1 && d < 1.3 && hash(q + (t * 1.5 | 0) * 5, r) < (1.3 - d) * 1.1) putE(q, r, d < 1.1 ? ':' : '.', HALO[d < 1.08 ? 2 : d < 1.18 ? 1 : 0]); } } }
+function skyInit(ns, maxRow, nfl) {
+  stars = Array.from({ length: ns }, () => ({ q: rnd() * COLS | 0, r: rnd() * maxRow | 0, ph: rnd() * 6.3, b: rnd() }));
+  fl = Array.from({ length: nfl }, (_, i) => ({ x: rnd() * COLS, y: rnd() * ROWS, z: i < nfl * .5 ? 0 : i < nfl * .82 ? 1 : 2, ph: rnd() * 6.3, v: .7 + rnd() * .6 }));
+}
+function starsDraw(t) { for (const s of stars) { const tw = Math.sin(t * (.7 + s.b * 1.6) + s.ph); if (tw > -.4) putE(s.q, s.r, s.b > .8 && tw > .5 ? '+' : s.b > .5 ? '*' : '.', STAR[s.b > .8 ? 2 : tw > .3 ? 1 : 0]); } }
+function snow(t, wind) {                 // three depths; flakes glide at fractional positions
+  for (const f of fl) { f.y += (f.z === 0 ? .07 : f.z === 1 ? .13 : .22) * f.v; f.x += wind * (1 + f.z) + Math.sin(t * .9 + f.ph) * .035 * (1 + f.z);
+    if (f.y >= ROWS) { f.y = -1; f.x = rnd() * COLS; } if (f.x >= COLS) f.x -= COLS; if (f.x < 0) f.x += COLS;
+    if (f.z === 0) { if (f.y >= 0 && !chb[(f.y | 0) * COLS + (f.x | 0)]) fput(f.x, f.y, '.', FL[0]); } else fput(f.x, f.y, f.z === 1 ? '*' : f.ph > 3 ? 'o' : '*', FL[f.z]); }
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  under.width = Math.ceil(W / 2); under.height = Math.ceil(H / 2); uctx.setTransform(.5, 0, 0, .5, 0, 0);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS; S = ROWS / 90; U = H / 90;
+  mask.width = COLS; mask.height = ROWS; mctx.setTransform(1 / CW, 0, 0, 1 / CH, 0, 0);
+  dch = new Uint8Array(N); dco = new Uint16Array(N); sch = new Uint8Array(N); sco = new Uint16Array(N);
+  buckets = PAL.map(() => []);
+  chb = sch; cob = sco; build(); chb = dch; cob = dco;      // static layer is built once, copied every frame
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.set(sch); cob.set(sco); nf = 0;
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(under, 0, 0, W, H);
+  draw(t);
+  for (let p = 0; p < buckets.length; p++) buckets[p].length = 0;
+  for (let i = 0; i < N; i++) if (chb[i] > 32) buckets[cob[i]].push(i);
+  for (let p = 0; p < buckets.length; p++) { const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  for (let k = 0, lc = -1; k < nf; k++) { if (FCO[k] !== lc) { lc = FCO[k]; ctx.fillStyle = PAL[lc]; } ctx.fillText(CHS[FCH[k]], FX[k], FY[k]); }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+function pineArt(x, base, h, hw, lit = 1) {   // snow-laden pine: stacked jagged tiers, snow on the moonlit side
+  pg(C(64, 46, 42), x - h * .03, base, x + h * .03, base, x + h * .025, base - h * .16, x - h * .025, base - h * .16);
+  const n = Math.max(3, R(h / (5.2 * U))), step = h * .9 / (n + .7), th = step * 1.7;
+  for (let j = n - 1; j >= 0; j--) { const ya = base - h + j * step, yb = ya + th, w = hw * (j + 1.2) / (n + .2), p = [x, ya, x + w, yb];
+    for (let k = 1; k < 8; k++) p.push(x + w - k * w / 4, yb - (k & 1 ? th * .17 : 0)); p.push(x - w, yb);
+    pg(LG(x - w * lit, 0, x + w * lit, 0, 0, C(8, 34, 38), .6, C(18, 62, 54), 1, C(34, 92, 70)), ...p);
+    blob(LG(x - w * lit, 0, x + w * lit, 0, 0, C(112, 134, 198), .55, C(186, 204, 244), 1, C(244, 248, 255)),
+      x, ya - th * .12, x + w * .34 * lit, ya + th * .2, x + w * .74 * lit, ya + th * .66, x + w * .3 * lit, ya + th * .46, x - w * .05 * lit, ya + th * .62, x - w * .5 * lit, ya + th * .56, x - w * .22 * lit, ya + th * .22); }
+}
+const AUR = [[90, 255, 150], [60, 232, 196], [84, 150, 255], [172, 104, 240]].map(c => [.3, .5, .75, 1].map(a => P(c[0], c[1], c[2], a)));
+const STEAM = ramp([236, 242, 255, .8], [170, 190, 235, .15], 5), SPK = [P(255, 255, 255), P(190, 214, 255)];
+const BULB = [[255, 74, 74], [255, 204, 70], [90, 230, 130], [90, 160, 255], [255, 124, 214]], AS = 1.42, ap = (x, y) => [-15.6 + (x + 15.6) * AS, -44.6 + (y + 44.6) * AS], TIPS = [[-21.5, -51.2], [-18.6, -57], [-15.2, -62.6], [-14.2, -67.2], [-5.4, -65.4]].map(p => ap(p[0], p[1]));
+let DX, DY, DS, HZ, AG, steam = [], spark, st = { a1: 0, a2: 0, tau: 0, e1: 0, e2: 0, blink: 0, t: 0 };
+function antler(c1, c2) {                    // main beam sweeping back and up, four tines
+  A.save(); A.translate(-15.6, -44.6); A.scale(AS, AS); A.translate(15.6, 44.6);
+  qv(c1, 1.5, -15.6, -44.6, -13.5, -50.5, -11, -55.5); qv(c1, 1.2, -11, -55.5, -8.6, -60.5, -11.4, -64.8); ln(c1, .95, -11.4, -64.8, -14.2, -67.2);
+  qv(c1, 1.05, -15.2, -46.6, -18.5, -47.2, -21.5, -51.2); qv(c1, 1.05, -13.2, -51.2, -16.5, -52.5, -18.6, -57); qv(c1, 1, -10.6, -56.6, -13.6, -58.4, -15.2, -62.6); qv(c1, .95, -9.3, -59.6, -6.5, -61.2, -5.4, -65.4);
+  if (c2) { qv(c2, .4, -15.9, -45.4, -13.9, -50.6, -11.4, -55.4); qv(c2, .35, -15.4, -47, -18.5, -47.7, -21.3, -51); qv(c2, .35, -13.5, -51.6, -16.5, -53, -18.5, -56.6); qv(c2, .35, -11, -57, -13.6, -58.9, -15, -62.2); }
+  A.restore();
+}
+function ear(x, y, a, dark) { at(x, y, 1, a, () => { blob(dark ? C(96, 66, 48) : C(160, 112, 72), -.6, .5, 1.6, -2.2, 6, -2.6, 3.4, .9); if (!dark) blob(C(226, 186, 156), .6, 0, 2, -1.4, 4.6, -1.8, 3, .3); }); }
+function deerBody() {                        // origin = ground between the hooves, facing left; 1 unit ~ a text row
+  const leg = (dx, far) => { const g = far ? LG(0, -20, 0, 0, 0, C(84, 58, 44), 1, C(46, 34, 32)) : LG(0, -20, 0, 0, 0, C(160, 112, 72), .6, C(108, 74, 52), 1, C(72, 50, 40)), hf = C(30, 24, 26);
+    seg(g, -9 + dx, -17, 5, -9.6 + dx, -9, 2.3); seg(g, -9.6 + dx, -9, 2.2, -9.2 + dx, -2.2, 1.6); seg(hf, -9.2 + dx, -2, 1.9, -10 + dx, -.4, 2.2);
+    const hx = far ? dx * 1.1 : 0; seg(g, 11.5 + hx, -20, 8.5, 12.6 + hx, -12.5, 3.4); seg(g, 12.6 + hx, -12.5, 3.2, 15.4 + hx, -9, 2.3); seg(g, 15.4 + hx, -9, 2.1, 13.8 + hx, -2.2, 1.6); seg(hf, 13.8 + hx, -2, 1.9, 13 + hx, -.4, 2.2); };
+  leg(-3.8, 1);
+  shape(LG(-10, -32, 8, -10, 0, C(240, 200, 146), .4, C(164, 114, 72), .8, C(84, 58, 44), 1, C(58, 40, 36)), [-9, -29.5, 1, 0, -28.2, 9, -29.6, 1, 15.5, -30.6, 17.6, -26, 1, 19, -20.5, 15.5, -16.5, 1, 10, -15.6, 6, -14, 1, -2, -11.6, -9.5, -12, 1, -16.5, -13.5, -16.5, -21, 1, -16, -27, -9, -29.5]);
+  el(-8, -21.5, 4.6, 6.6, RG(-8.5, -23, 0, 6.6, 0, C(236, 196, 142, .5), 1, C(236, 196, 142, 0))); el(11.5, -22.5, 5.8, 6.4, RG(10.5, -24, 0, 6.4, 0, C(232, 190, 136, .5), 1, C(232, 190, 136, 0))); el(1.5, -17.5, 6.5, 3.6, RG(1.5, -17.5, 0, 6.5, 0, C(60, 40, 34, .4), 1, C(60, 40, 34, 0)));
+  el(1, -14.4, 9.5, 1.5, C(58, 40, 36, .6)); el(16.6, -23.6, 1.3, 2.8, C(236, 222, 196)); seg(C(120, 84, 58), 16.6, -26.6, 1.6, 17.6, -23.2, 1.1);
+  qv(C(240, 226, 204, .75), .5, -7, -29.4, 2, -27.6, 11.5, -28.9);
+  leg(0, 0);
+}
+function deerHead() {
+  const { a1, a2, tau, e1, e2, blink, t } = st, ox = 4.6 - 6 * tau, BONE = C(224, 206, 170), BONE2 = C(255, 246, 222);
+  A.save(); A.translate(-11, -23); A.rotate(a1); A.translate(11, 23);
+  shape(LG(-21, -40, -5, -22, 0, C(232, 190, 138), .45, C(160, 112, 72), 1, C(90, 62, 46)), [1, -28.6, 1, -8, -32, -11, -45.5, 0, -17, -38.5, 1, -19.8, -32, -18.5, -25, 1, -17, -19, -12.5, -14.5, 0, -3, -20]);
+  for (let i = 0; i < 5; i++) qv(C(96, 68, 52, .55), .45, -17.6 + i * .5, -36 + i * 2.6, -19 + i * .4, -33.5 + i * 2.6, -18.2 + i * .7, -31 + i * 2.6);
+  A.translate(-14, -41.5); A.rotate(a2); A.scale(1 - .16 * tau, 1); A.translate(14, 41.5);
+  A.save(); A.translate(ox, .5); antler(C(150, 132, 106), 0); A.restore();
+  ear(-12.2 + ox * .5, -44.4, -.25 + e2, 1);
+  shape(LG(-27, -47, -13, -36, 0, C(240, 200, 146), .5, C(172, 122, 78), 1, C(104, 72, 50)), [-12.5, -45.5, 1, -16, -47.2, -19, -45.6, 0, -25.5, -41.6, 1, -28.6, -40.6, -28.6, -38.8, 1, -28.6, -37, -26.6, -36.6, 0, -22.5, -36.2, 1, -19, -35.4, -16.5, -36.6, 1, -12.6, -38, -11.6, -41.5]);
+  el(-26.4, -38.5, 2.1, 1.55, C(236, 214, 180)); el(-28, -39.3, 1, .9, C(26, 20, 22)); ln(C(70, 48, 40), .3, -27.6, -37.6, -24.8, -37.3);
+  el(-19.2, -42.7, 1.3, 1.15, C(240, 220, 188)); el(-19.2, -42.6, .95, blink ? .18 : .85, C(14, 10, 10)); if (!blink) el(-19.5, -42.9, .28, .28, C(255, 255, 255));
+  antler(BONE, BONE2);
+  ear(-13.2, -44.2, -.2 + e1, 0);
+  // fairy lights: a wire zig-zagging between the tips of both antlers, sagging between them
+  const pts = [], f = i => [TIPS[i][0] + ox, TIPS[i][1] + .5], seq = [TIPS[0], TIPS[1], f(0), TIPS[2], f(1), TIPS[3], f(2), TIPS[4], f(3), f(4)];
+  A.strokeStyle = C(40, 90, 60); A.lineWidth = .32; A.beginPath(); A.moveTo(seq[0][0], seq[0][1]);
+  for (let i = 1; i < seq.length; i++) { const p = seq[i - 1], q = seq[i], l = Math.hypot(q[0] - p[0], q[1] - p[1]), cx = (p[0] + q[0]) / 2, cy = (p[1] + q[1]) / 2 + 1.2 + l * .22; A.quadraticCurveTo(cx, cy, q[0], q[1]);
+    for (const s of l > 9 ? [.33, .67] : [.5]) pts.push((1 - s) * (1 - s) * p[0] + 2 * s * (1 - s) * cx + s * s * q[0], (1 - s) * (1 - s) * p[1] + 2 * s * (1 - s) * cy + s * s * q[1]); pts.push(q[0], q[1]); }
+  A.stroke();
+  for (let i = 0; i < pts.length; i += 2) { const c = BULB[(i >> 1) % 5], tw = .62 + .38 * Math.sin(t * (1.3 + (i % 3) * .45) + i * 2.1);
+    if (A === ctx) el(pts[i], pts[i + 1], 1.7, 1.7, `rgba(${c[0]},${c[1]},${c[2]},${(.2 * tw).toFixed(2)})`); el(pts[i], pts[i + 1], .8, .8, A === ctx ? `rgb(${c[0]},${c[1]},${c[2]})` : C(c[0] * tw + 255 * (1 - tw) * .25, c[1] * tw, c[2] * tw)); }
+  [[TIPS[1], 0], [TIPS[4], 3], [f(2), 1], [ap(-10.9, -55.6), 4], [f(0), 2]].forEach(([p, ci], i) => { const c = [[230, 46, 56], [250, 198, 70], [70, 140, 246], [240, 240, 250], [236, 110, 180]][ci];
+    A.save(); A.translate(p[0], p[1]); A.rotate(-(a1 + a2) + .13 * Math.sin(t * 1.15 + i * 1.9) + .05 * Math.sin(t * 2.3 + i)); ln(C(210, 210, 224), .28, 0, 0, 0, 2.6); pg(C(250, 210, 100), -.5, 2.3, .5, 2.3, .5, 3, -.5, 3);
+    el(0, 4.7, 2, 1.95, RG(-.7, 4, 0, 2.7, 0, C(255, 255, 255), .25, C(c[0], c[1], c[2]), 1, C(c[0] * .35, c[1] * .35, c[2] * .35))); A.restore(); });
+  A.restore();
+}
+const nosePx = () => { const sx = 1 - .16 * st.tau; let x = (-28.8 + 14) * sx, y = -38.6 + 41.5, c = Math.cos(st.a2), s = Math.sin(st.a2), X = x * c - y * s - 14 + 11, Y = x * s + y * c - 41.5 + 23; c = Math.cos(st.a1); s = Math.sin(st.a1);
+  return [DX + (X * c - Y * s - 11) * DS, DY + (X * s + Y * c - 23) * DS]; };
+function build() {
+  HZ = H * .665; DX = W * .575; DY = H * .82; DS = U * .86; steam.length = 0;
+  moon(W * .225, H * .265, 17 * U);
+  uglow(W * .72, H * .24, 44 * U, '50,220,160', .13); uglow(W * .9, H * .12, 34 * U, '130,90,240', .12);
+  art(() => {                                  // far tree line, then a nearer rank of pines either side
+    TN = .5; for (let x = -2 * U; x < W + 4 * U; x += (3 + hash(x, 1) * 3) * U) { const h = (9 + hash(x, 2) * 9) * U; pineArt(x, HZ + U * (1.5 + hash(x, 3) * 1.5), h, h * .27); }
+    TN = .75; for (const [u, h] of [[.33, 22], [.405, 17], [.7, 20], [.77, 27], [.215, 30]]) pineArt(W * u, HZ + 3.5 * U, h * U, h * U * .26); TN = 1;
+  });
+  art(() => {                                  // the clearing: moonlit snow, hoofprints, shadow, framing pines, the stag's body
+    A.fillStyle = LG(0, HZ, 0, H, 0, C(172, 190, 238), .2, C(200, 214, 250), .6, C(134, 154, 216), 1, C(70, 88, 152)); A.beginPath(); A.moveTo(0, H); for (let x = 0; x <= W + 8; x += 8) A.lineTo(x, HZ + U * (2 + Math.sin(x / U * .05) * .9 + Math.sin(x / U * .13 + 1) * .4)); A.lineTo(W, H); A.fill();
+    for (let i = 0; i < 9; i++) { const x = W * (.04 + i * .115), y = HZ + U * (6 + hash(i, 9) * 14); qv(C(232, 240, 255, .55), U * .7, x, y, x + 8 * U, y - U * 1.4, x + 17 * U, y + U * .4); qv(C(96, 116, 180, .4), U * .6, x + U, y + U * 1.2, x + 9 * U, y, x + 18 * U, y + U * 1.5); }
+    for (let i = 0; i < 12; i++) { const k = i / 11, x = DX + (19 + k * 46) * DS + (i & 1) * U * 1.2, y = DY - U * (.2 + k * 9.5) - (i & 1) * U * .5, s = 1 - k * .6; el(x, y, U * 1.7 * s, U * .8 * s, C(84, 104, 172)); }
+    el(DX + 9 * DS, DY + .8 * DS, 25 * DS, 2.6 * DS, RG(DX + 9 * DS, DY + .8 * DS, 0, 25 * DS, 0, C(40, 54, 116, .8), .6, C(40, 54, 116, .5), 1, C(40, 54, 116, 0)));
+    pineArt(W * .035, H * .9, 76 * U, 19 * U, -1); pineArt(W * .125, H * .84, 40 * U, 10.5 * U, -1); pineArt(W * .975, H * .92, 80 * U, 20 * U, -1); pineArt(W * .885, H * .85, 44 * U, 11 * U, -1);
+    pineArt(W * .29, H * .87, 10 * U, 3.4 * U, -1); pineArt(W * .775, H * .885, 13 * U, 4.2 * U, -1);
+    at(DX, DY, DS, 0, deerBody);
+  });
+  spark = []; for (let i = 0; i < 70; i++) spark.push({ q: rnd() * COLS | 0, r: (HZ + U * 3 + rnd() * (H - HZ - U * 3)) / CH | 0, ph: rnd() * 6.3, s: .8 + rnd() });
+  skyInit(170, HZ / CH - 6, 280);
+}
+function aurora(t) {                           // two rippling curtains with fine vertical rays; green at the hem, violet on top
+  if (!AG) { AG = ctx.createLinearGradient(0, 0, 0, 1); [[0, '150,90,235,0'], [.3, '110,110,245,.5'], [.62, '50,220,190,.8'], [.9, '90,255,150,1'], [1, '90,255,150,0']].forEach(s => AG.addColorStop(s[0], `rgba(${s[1]})`)); }
+  ctx.globalCompositeOperation = 'destination-over'; ctx.fillStyle = AG;
+  for (let L = 0; L < 2; L++) for (let q = R(COLS * .27); q < COLS; q++) {
+    const x = q * CW / U + L * 71, fade = sm((q / COLS - .27) / .2) * (L ? .7 : 1), band = Math.pow(.5 + .5 * Math.sin(x * .052 + Math.sin(x * .017 + t * .09) * 2.2 - t * .12), 1.5);
+    const I = fade * band * (.72 + .28 * Math.sin(x * 1.3 + Math.sin(x * .21 + t * .45) * 2.5)); if (I < .1) continue;
+    const base = ROWS * ((L ? .25 : .39) + .06 * Math.sin(x * .035 + t * .1) + .035 * Math.sin(x * .083 - t * .16 + 1)), top = base - (15 + 13 * band) * S;
+    if (q % 2 === 0) { ctx.globalAlpha = I * .3; ctx.setTransform(DPR * CW * 2, 0, 0, DPR * (base - top) * CH, DPR * q * CW, DPR * top * CH); ctx.fillRect(0, 0, 1, 1); }
+    for (let r = Math.max(1, top | 0); r <= base; r++) { const i = r * COLS + q; if (sch[i]) continue; const k = (base - r) / (base - top), v = I * (k < .12 ? k / .12 : Math.pow(1 - k, 1.2)); if (v < .12) continue;
+      const lv = Math.min(3, v * 5.5 | 0); chb[i] = '.:!|'.charCodeAt(lv); cob[i] = AUR[Math.min(3, k * 4.2 | 0)][lv]; } }
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+}
+function draw(t) {
+  aurora(t); starsDraw(t); halo(t);
+  // slow, eased head movement; ears flick now and then; blink
+  st.t = t; st.tau = sm(.5 + .62 * Math.sin(t * .19 + Math.sin(t * .11) * 1.6)); st.a1 = .045 * Math.sin(t * .23) + .025 * Math.sin(t * .57 + 1) - .03 * st.tau; st.a2 = .09 * Math.sin(t * .29 + 2) + .04 * Math.sin(t * .71);
+  const fl1 = Math.pow(Math.max(0, Math.sin(t * .83 + Math.sin(t * .31) * 2)), 24), fl2 = Math.pow(Math.max(0, Math.sin(t * .67 + 2 + Math.sin(t * .23) * 2)), 24);
+  st.e1 = fl1 * .55 * Math.sin(t * 19); st.e2 = fl2 * .5 * Math.sin(t * 17 + 1); st.blink = (t % 5.3) < .16 || ((t + 2.2) % 13.7) < .14;
+  dyn(() => at(DX, DY, DS, 0, deerHead), DX - 40 * DS, DY - 84 * DS, DX + 12 * DS, DY - 13 * DS);
+  // breath: a puff of steam from the nostrils every few seconds
+  const bp = t % 4.8, np = nosePx();
+  if (bp < 1.3 && rnd() < .8) steam.push({ x: np[0] / CW, y: np[1] / CH, vx: -(.22 + rnd() * .16) * (1 - bp * .4), vy: .02 + (rnd() - .5) * .07, life: 0, max: 46 + rnd() * 34 });
+  let n = 0; for (const s of steam) { s.life++; s.x += s.vx; s.y += s.vy; s.vx *= .955; s.vy = s.vy * .96 - .0035; if (s.life >= s.max) continue; steam[n++] = s; const k = s.life / s.max;
+    lamp(s.x * CW, s.y * CH, (5 + k * 15) * S, '214,228,255', .13 * (1 - k)); fput(s.x - .5, s.y - .5, k < .25 ? 'o' : k < .55 ? 'O' : k < .8 ? 'o' : '.', STEAM[Math.min(4, k * 5 | 0)]); } steam.length = n;
+  for (const s of spark) { const v = Math.sin(t * s.s + s.ph); if (v > .9 && sch[s.r * COLS + s.q] > 32) put(s.q, s.r, v > .97 ? '*' : '+', SPK[v > .97 ? 0 : 1]); }
+  snow(t, .025 + .02 * Math.sin(t * .2));
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

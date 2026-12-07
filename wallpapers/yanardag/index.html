@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Yanardağ</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #050308; }
+  body { background: linear-gradient(180deg, #04040b 0%, #0a0916 34%, #170c16 60%, #1c0d12 74%, #05060d 77%, #03040a 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.85) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// An erupting stratovolcano at night, in ASCII. One big shaded cone: gullied basalt flanks lit cool by the
+// night sky and warm by the eruption, a crater bowl full of lava, a pulsing lava fountain throwing glowing
+// bombs on smooth ballistic arcs, and lava rivers that flow down the slopes (bright moving cores, drifting
+// dark crust, light spilling onto the rock beside them). A billowing ash column - domain-warped noise that
+// rolls upward and leans with the wind - is lit orange from below and now and then by violet lightning.
+// A still lake mirrors the glow behind dark pines; steam rises where the main river meets the water.
+// Every cell carries a float RGB colour: glyphs have their own colour and all the fire is additive light,
+// so glow lands on rock, ash and water alike. Colours are quantised to a 10x10x10 cube and drawn bucketed.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const mask = document.createElement('canvas'), mctx = mask.getContext('2d'), fgm = document.createElement('canvas'), fctx = fgm.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, gR, gG, gB, lR, lG, lB, cnt, off, order;
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length, ASHR = Array.from(" .:-=+*#%@", s => s.charCodeAt(0));
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+function glyph(q, r, ch, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; gR[i] = R; gG[i] = G; gB[i] = B; }
+function light(q, r, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; lR[i] += R; lG[i] += G; lB[i] += B; }
+// a point of light at any pixel position, shared between the four nearest cells (so it moves without stepping)
+function splat(x, y, R, G, B) { const gx = x / CW - .5, gy = y / CH - .5, q = Math.floor(gx), r = Math.floor(gy), ax = gx - q, ay = gy - r; if (q < 0 || r < 0 || q >= COLS - 1 || r >= ROWS - 1) return;
+  const i = r * COLS + q, a = (1 - ax) * (1 - ay), b = ax * (1 - ay), cc = (1 - ax) * ay, d = ax * ay;
+  lR[i] += R * a; lG[i] += G * a; lB[i] += B * a; lR[i + 1] += R * b; lG[i + 1] += G * b; lB[i + 1] += B * b; lR[i + COLS] += R * cc; lG[i + COLS] += G * cc; lB[i + COLS] += B * cc; lR[i + COLS + 1] += R * d; lG[i + COLS + 1] += G * d; lB[i + COLS + 1] += B * d; }
+let seed = 7654321; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  mask.width = fgm.width = W; mask.height = fgm.height = H;
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N); gR = new Float32Array(N); gG = new Float32Array(N); gB = new Float32Array(N); lR = new Float32Array(N); lG = new Float32Array(N); lB = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+// ---- static world ------------------------------------------------------------------------------------
+let shore, cxv, crR, crF, cwid, span, gh, ghf, mty, mch, malb, mcool, mglw, mrv, lavS, lavW, lavC, stars, pines, bigs, mouthQ = 0;
+function river(x0, r0, len, seed2, w0, w1, dir, a1, a2, coolK) {
+  for (let s = 0, r = r0; s <= len && r <= shore; r++, s++) { const f = s / span, w = w0 + (w1 - w0) * f + (vnoise(s * .21, seed2) - .5) * 1.2,
+      x = x0 + dir * (a1 * f + a2 * f * f) * COLS + Math.sin(s * .21 + seed2 * 3) * (.5 + 2.4 * f) + (vnoise(s * .15, seed2 + 5) - .5) * 4 * f;
+    for (let q = Math.floor(x - w); q <= Math.ceil(x + w); q++) { if (q < 0 || q >= COLS || r < gh[q]) continue; const lw2 = Math.abs(q - x) / (w + .6); if (lw2 > 1) continue; const i = r * COLS + q;
+      if (mty[i] === 3 && lavW[i] < lw2) continue; mty[i] = 3; lavS[i] = s + 2 + Math.abs(q - x) * .3; lavW[i] = lw2; lavC[i] = Math.min(1, f * coolK); }
+    if (r === shore) mouthQ = Math.round(x); }
+}
+function init() {
+  shore = Math.floor(ROWS * .76); cxv = Math.floor(COLS * .5); crR = Math.floor(ROWS * .35); span = shore - crR; cwid = Math.max(5, Math.round(COLS * .042));
+  gh = new Int16Array(COLS); ghf = new Float32Array(COLS); mty = new Uint8Array(N); mch = new Uint8Array(N); malb = new Float32Array(N); mcool = new Float32Array(N); mglw = new Float32Array(N); mrv = new Float32Array(N);
+  lavS = new Float32Array(N); lavW = new Float32Array(N); lavC = new Float32Array(N);
+  // profile: concave stratovolcano, gentler left flank with a shoulder, a crater bowl between two lips
+  for (let q = 0; q < COLS; q++) { const dq = q - cxv, xc = Math.abs(dq) / cwid, x = Math.max(0, Math.abs(dq) - cwid * .9) / (COLS * .25 * (dq < 0 ? 1.14 : .9));
+    let h = span * (.6 * Math.exp(-x * 2.7) + .4 * Math.exp(-x * .8)); h += span * .06 * Math.exp(-Math.pow((q - (cxv - COLS * .26)) / (COLS * .04), 2));
+    h += (fbm(q * .09 + 2, 3.3, 3) - .5) * 3.6 * Math.min(1, x * 5);
+    if (xc < 1) h -= 2.7 * (1 - xc * xc); h += Math.exp(-Math.pow((xc - 1) / .22, 2)) * (dq < 0 ? 1.7 : .9);
+    ghf[q] = shore - Math.max(0, h); gh[q] = Math.round(ghf[q]); }
+  crF = gh[cxv];
+  const fr1 = q => shore - 5 - fbm(q * .028 + 7, 1.2, 3) * 13, fr2 = q => shore - 2 - fbm(q * .05 + 21, 4.2, 3) * 8;
+  for (let q = 0; q < COLS; q++) { const a = Math.round(fr1(q)), b = Math.round(fr2(q));
+    for (let r = Math.min(a, b); r < Math.min(gh[q], shore + 1); r++) { const i = r * COLS + q, h = hash(q, r), near = r >= b; mty[i] = near ? 2 : 1; malb[i] = 0;
+      mch[i] = (r === a && !near) || r === b ? (h < .5 ? 94 : 95) : h < .25 ? 58 : h < .5 ? 46 : h < .62 ? 59 : 32; mcool[i] = near ? .8 : .5; if (near) mty[i] = 1, mcool[i] = 1.1; } }
+  const rowL = new Int16Array(ROWS).fill(COLS), rowR = new Int16Array(ROWS).fill(0);
+  for (let q = 0; q < COLS; q++) for (let r = gh[q]; r <= shore; r++) { if (q < rowL[r]) rowL[r] = q; if (q > rowR[r]) rowR[r] = q; }
+  const gul = (q, r) => { const a = (q - cxv) / (r - crR + 18) + (fbm(q * .035, r * .07, 2) - .5) * .34; return 1 - Math.abs(2 * vnoise(a * 5.2 + 11, .37 + r * .012) - 1) * (.7 + .3 * vnoise(a * 21 + 3, r * .08)); };
+  for (let q = 0; q < COLS; q++) for (let r = gh[q]; r <= shore; r++) { const i = r * COLS + q, dq = q - cxv, hlf = Math.max(4, (rowR[r] - rowL[r]) / 2), u = clamp((q - (rowL[r] + rowR[r]) / 2) / hlf, -1, 1), gv = gul(q, r), nxr = (gul(q + 1, r) - gul(q - 1, r)) * .5, h = hash(q, r), sgn = dq < 0 ? -1 : 1;
+    mty[i] = 2; malb[i] = .17 + .08 * vnoise(q * .3, r * .25) + .07 * gv + .025 * Math.sin(r * 1.3 + vnoise(q * .05, 1) * 4) + (r === gh[q] ? .07 : 0);
+    const cl = clamp(.4 - u * .5 - nxr * 4.2 + (vnoise(q * .13, r * .2) - .5) * .3, 0, 1.2) * (.6 + .4 * gv); mcool[i] = cl;
+    const dist = Math.hypot(dq, (r - crR) * ASP); mglw[i] = 1 / (1 + Math.pow(dist / (COLS * .1), 2)) * clamp(.62 - nxr * 4.5 * sgn, .1, 1.5) * (r - gh[q] < 2 ? 1.5 : 1) * (Math.abs(dq) < cwid ? 1.8 : 1);
+    const sl = gh[Math.min(COLS - 1, q + 1)] - gh[Math.max(0, q - 1)];
+    mch[i] = (r === gh[q] ? (sl < 0 ? '/' : sl > 0 ? '\\' : '_') : gv > .86 ? (dq < 0 ? '/' : '\\') : cl > .55 ? (h < .3 ? '#' : h < .5 ? '%' : h < .75 ? (dq < 0 ? '/' : '\\') : '=') : cl > .25 ? (h < .2 ? '%' : h < .45 ? (dq < 0 ? '/' : '\\') : h < .65 ? ';' : h < .85 ? ':' : '=') : (h < .22 ? ':' : h < .42 ? '.' : h < .55 ? ';' : h < .65 ? (dq < 0 ? '/' : '\\') : ' ')).charCodeAt(0); }
+  // lava: the crater pool and three rivers
+  for (let q = cxv - cwid + 1; q < cxv + cwid; q++) for (let r = gh[q]; r <= crF + 2; r++) { const i = r * COLS + q; mty[i] = 3; lavS[i] = 1 + (r - gh[q]) * .5; lavW[i] = Math.abs(q - cxv) / cwid * .8; lavC[i] = 0; }
+  river(cxv - 1, crF + 1, span + 4, 1.3, 1, 4.6, -1, .02, .12, .6);
+  { const x0 = cxv + Math.round(cwid * .7); river(x0, gh[x0], span * .84, 2.1, .9, 3.2, 1, .05, .17, 1.1); }
+  { const x0 = cxv - Math.round(cwid * .8); river(x0, gh[x0], span * .56, 3.7, .8, 2.3, -1, .1, .22, 1.75); }
+  river(cxv + 2, crF + 1, span * .46, 5.9, .8, 1.9, 1, .0, .07, 2.1);
+  for (let r = crR - 2; r <= shore; r++) for (let q = 0; q < COLS; q++) { const i = r * COLS + q; if (mty[i] !== 2) continue; let best = 9;
+    for (let dr = -3; dr <= 3; dr++) { const rr = r + dr; if (rr < 0 || rr > shore) continue; for (let dc = -6; dc <= 6; dc++) { const qq = q + dc; if (qq < 0 || qq >= COLS || mty[rr * COLS + qq] !== 3) continue; const d = Math.hypot(dc, dr * ASP); if (d < best) best = d; } }
+    mrv[i] = best < 9 ? Math.exp(-best / 2.3) * 1.25 : 0; }
+  stars = []; for (let k = 0; k < 150; k++) stars.push(Math.floor(Math.random() * COLS), Math.floor(Math.random() * shore * .85), Math.random() * 6.28, Math.pow(Math.random(), 2));
+  pines = []; for (let q = 2; q < COLS - 2;) { const dC = Math.abs(q - cxv) / COLS; if (dC > .13 && hash(q, 9) < (dC < .22 ? .35 : .8)) { pines.push(q, 3 + Math.floor(hash(q, 5) * 3 + dC * 9)); q += 3 + Math.floor(hash(q, 2) * 5); } else q += 3; }
+  bigs = [[6, ROWS - 4, 30], [19, ROWS - 2, 20], [COLS - 8, ROWS - 3, 27], [COLS - 21, ROWS - 1, 17]];
+  // solid masses under the glyphs
+  mctx.clearRect(0, 0, W, H);
+  for (const [fn, col] of [[fr1, '#0b0a1a'], [fr2, '#0a0913']]) { mctx.fillStyle = col; mctx.beginPath(); mctx.moveTo(0, (shore + 1) * CH); for (let q = 0; q <= COLS; q++) mctx.lineTo(q * CW, fn(q) * CH); mctx.lineTo(W, (shore + 1) * CH); mctx.fill(); }
+  const mg = mctx.createLinearGradient(0, crR * CH, 0, shore * CH); mg.addColorStop(0, '#1a0d0c'); mg.addColorStop(.35, '#120b10'); mg.addColorStop(1, '#0a0810'); mctx.fillStyle = mg;
+  mctx.beginPath(); mctx.moveTo(0, (shore + 1) * CH); for (let q = 0; q < COLS; q++) mctx.lineTo((q + .5) * CW, ghf[q] * CH + 2); mctx.lineTo(W, (shore + 1) * CH); mctx.fill();
+  mctx.fillStyle = 'rgba(3,4,10,.72)'; mctx.fillRect(0, (shore + 1) * CH, W, H);
+  fctx.clearRect(0, 0, W, H); fctx.fillStyle = '#03080a';
+  for (const [q, b, h] of bigs) for (let y = 0; y < h; y++) { const half = Math.floor(((y % 3) + 1) * .5 + y * .28); fctx.fillRect((q - half) * CW, (b - h + y) * CH, (half * 2 + 1) * CW, CH + 1); }
+  for (let k = 0; k < NB; k++) bS[k] = 0; for (let k = 0; k < NE; k++) { eX[k] = (cxv - 30 + Math.random() * 110) * CW; eY[k] = Math.random() * shore * CH; eP[k] = Math.random() * 6.28; } for (let k = 0; k < NSt; k++) sL[k] = 0;
+}
+// ---- moving things -----------------------------------------------------------------------------------
+const NB = 460, bX = new Float32Array(NB), bY = new Float32Array(NB), bVX = new Float32Array(NB), bVY = new Float32Array(NB), bA = new Float32Array(NB), bL = new Float32Array(NB), bS = new Uint8Array(NB), bZ = new Float32Array(NB);
+const NE = 150, eX = new Float32Array(NE), eY = new Float32Array(NE), eP = new Float32Array(NE);
+const NSt = 44, sX = new Float32Array(NSt), sY = new Float32Array(NSt), sV = new Float32Array(NSt), sL = new Float32Array(NSt);
+let bI = 0, bAcc = 0, sI = 0, sg = .5, flashI = 0, nextBolt = 5, boltX = 0, boltY = 0; const bolt = [];
+function grow(x, y, y1, depth) { const drift = (Math.random() - .5) * 1.8;
+  while (y < y1) { const nx = x + drift + (Math.random() - .5) * 3, a = Math.round(x), b = Math.round(nx); bolt.push(a, y, b === a ? 124 : b > a ? 92 : 47); if (depth === 0) bolt.push(a + 1, y, b === a ? 124 : b > a ? 92 : 47);
+    for (let k = Math.min(a, b) + 1; k < Math.max(a, b); k++) bolt.push(k, y, 95); x = nx; y++; if (depth < 2 && Math.random() < .12) grow(x, y, y + (y1 - y) * (.25 + Math.random() * .5), depth + 1); } }
+const surf = x => { const q = clamp(x / CW - .5, 0, COLS - 1.001), q0 = Math.floor(q); return (ghf[q0] + (ghf[q0 + 1] - ghf[q0]) * (q - q0)) * CH; };
+function pine(q, base, h, warm, deep) { const rim = q < cxv ? 1 : -1;
+  for (let y = 0; y < h; y++) { const half = Math.floor(((y % 3) + 1) * .5 + y * .28), r = base - h + y;
+    for (let x = -half; x <= half; x++) { const e = x * rim === half && half > 0, k = (x + y) & 1, lit = x * rim > half - 3 ? 1 : 0, d = deep ? .6 : 1;
+      glyph(q + x, r, half === 0 ? '^' : x === -half ? '/' : x === half ? '\\' : x === 0 ? '|' : k ? '^' : 'v', e ? .1 + warm * .75 : (.03 + .03 * k + lit * warm * .12) * d, e ? .1 + warm * .26 : (.1 + .07 * k + lit * .03) * d, e ? .08 : (.1 + .05 * k) * d); } }
+  glyph(q, base, '|', .12, .08, .06); }
+
+function scene(t, dt) {
+  sg = clamp(.5 + .5 * Math.sin(t * .4) + .3 * Math.sin(t * 1.1 + 1), 0, 1.25);                    // eruption surge
+  const flick = .86 + .16 * vnoise(t * 5, 2.2), glowK = (.4 + .52 * sg) * flick;
+  // stars
+  for (let k = 0; k < stars.length; k += 4) { const v = .55 + .45 * Math.sin(t * (.7 + stars[k + 3] * 1.5) + stars[k + 2]), m = (.3 + .6 * stars[k + 3]) * v; glyph(stars[k], stars[k + 1], stars[k + 3] > .5 ? (v > .8 ? '*' : '+') : '.', m * .85, m * .88, m * 1.1); }
+  // ---- ridges, the cone and its lava
+  const iEnd = (shore + 1) * COLS;
+  for (let i = Math.max(0, (crR - 4) * COLS); i < iEnd; i++) { const ty = mty[i]; if (!ty) continue; const q = i % COLS;
+    if (ty === 1) { const m = mcool[i]; chb[i] = mch[i]; gR[i] = .07 * m + .07 * sg * m; gG[i] = .07 * m; gB[i] = .14 * m; }
+    else if (ty === 2) { const b = malb[i], cl = mcool[i], w = mglw[i] * glowK + mrv[i] * (.85 + .15 * Math.sin(t * 2.1 + q * .3)), k = b * 3.2;
+      chb[i] = mch[i]; gR[i] = b * (.3 + cl * 1.05) + w * (k + .1); gG[i] = b * (.31 + cl * 1.15) + w * .4 * (k + .08); gB[i] = b * (.46 + cl * 1.9) + w * .1 * (k + .04); }
+    else { const s = lavS[i], wv = lavW[i], cool = lavC[i], flow = vnoise(wv * 1.5 + q * .37, (s - t * 3.2) * .33), crust = vnoise(q * .45 + 9, (s - t * 1.3) * .5), ps = Math.max(0, Math.sin(s * .16 - t * 1.5));
+      let heat = (1 - wv * wv * .7) * (1.12 - .66 * cool) * (.76 + .44 * flow) + .22 * ps * ps * ps * (1 - cool) + sg * .08;
+      if (crust < (cool - .22) * .6 + wv * wv * .3) heat *= .4;
+      heat = heat < .08 ? .08 : heat > 1.15 ? 1.15 : heat;
+      chb[i] = heat > .88 ? 64 : heat > .72 ? 35 : heat > .56 ? 37 : heat > .43 ? 42 : heat > .3 ? 61 : heat > .19 ? 126 : 58;
+      gR[i] = Math.min(1.1, heat * 2.4 + .08); gG[i] = Math.min(1.05, Math.pow(heat, 1.7) * 1.25); gB[i] = Math.min(1, Math.pow(heat, 3.6) * .9); } }
+  // ---- ash column: warped noise rolling upward, leaning with the wind; lit from below and by lightning
+  if (flashI > .01) flashI *= Math.exp(-dt * 4.5); if (t > nextBolt) { nextBolt = t + 4.5 + Math.random() * 7; flashI = 1; bolt.length = 0; const hb = crR * (.3 + Math.random() * .3), hn = hb / crR;
+    boltX = cxv + COLS * (.03 * hn + .1 * hn * hn) + (Math.random() - .5) * 16; boltY = Math.round(crF - hb - 6); grow(boltX, boltY, boltY + 9 + Math.random() * 8, 0); }
+  const fl2 = flashI * (.6 + .4 * Math.sin(t * 40));
+  for (let r = 0; r <= crF; r++) { const hp = crF - r, hn = hp / crF, cen = cxv + COLS * (.03 * hn + .1 * hn * hn) + Math.sin(r * .13 + t * .25) * 2.5 * hn, hw = 4.5 + 2.9 * Math.sqrt(hp) + COLS * (.04 * hn + .13 * hn * hn * hn);
+    const q0 = Math.max(0, Math.floor(cen - hw * 1.3)), q1 = Math.min(COLS - 1, Math.ceil(cen + hw * 1.3)), ny = (r * ASP + t * 5.5) * .05, warmR = Math.exp(-hp / (5 + 5 * sg)) * (.7 + .5 * sg) * flick;
+    for (let q = q0; q <= q1; q++) { if (r >= gh[q]) continue; const e = (q - cen) / hw, nx = (q - cen * .8) * .05, wp = fbm(nx * .6 + 3, ny * .6 - 7, 2), n = fbm(nx + wp * 1.7, ny + wp * .9, 4);
+      let dens = (1 - e * e) * 1.7 + (n - .5) * 2.5 - .3; if (dens <= .07) continue; if (dens > 1) dens = 1;
+      const i = r * COLS + q, shade = sstep(.3, .68, n * .82 + vnoise(nx * 5.5, ny * 5.5) * .18), under = warmR * (.4 + .6 * shade), base = (.13 + .4 * shade * shade) * (.7 + .3 * dens), mr = e < -.35 ? shade * (-e - .35) * .3 : 0;
+      let R = base + under * 1.05 + mr * .5, G = base * .9 + under * .42 + mr * .7, B = base * 1.14 + under * .1 + mr * 1.3;
+      if (fl2 > .02) { const dx = q - boltX, dy = (r - boltY - 6) * ASP, f = fl2 * Math.exp(-(dx * dx + dy * dy) / 700) * (.4 + .6 * shade); R += f * .7; G += f * .65; B += f; }
+      chb[i] = ASHR[clamp(Math.floor((.28 + .72 * shade) * dens * 9.99), 1, 9)]; gR[i] = R; gG[i] = G; gB[i] = B; } }
+  if (flashI > .12) { const m = Math.min(1, flashI * 1.4); for (let k = 0; k < bolt.length; k += 3) glyph(bolt[k], bolt[k + 1], bolt[k + 2], .8 * m + .1, .76 * m + .1, 1 * m + .15); }
+  // ---- fountain: a noisy jet of light, a glow over the crater
+  const fh = 6 + 7 * sg, fx0 = cxv + .5;
+  for (let h = -1; h < fh + 3; h++) { const r = crF - h, wj = .8 + Math.max(0, h) * .2 * (.8 + .4 * sg), sway = Math.sin(t * 2.3 + h * .3) * h * .06, hw = Math.ceil(wj * 2.2);
+    for (let x = -hw; x <= hw; x++) { const xx = x - sway, n = vnoise(x * .55 + 5, h * .45 - t * 7), v = Math.exp(-(xx * xx) / (wj * wj)) * Math.pow(Math.max(0, 1 - h / (fh + 3)), .8) * (.5 + .9 * n) * (.85 + .25 * sg);
+      if (v > .03) light(cxv + x, r, v * 1.6, v * v * 1.1 + v * .3, v * v * v * .7); } }
+  for (let dr = -8; dr <= 5; dr++) for (let dc = -14; dc <= 14; dc++) { const d2 = dc * dc + dr * dr * ASP * ASP, v = Math.exp(-d2 / 42) * (.22 + .28 * sg) * flick; if (v > .03) light(cxv + dc, crF + dr, v * .95, v * .4, v * .08); }
+  // lava bombs on ballistic arcs; some land and tumble down the flank
+  bAcc += dt * (26 + 64 * sg);
+  while (bAcc >= 1) { bAcc--; const k = bI = (bI + 1) % NB; bS[k] = 1; bX[k] = (fx0 + (Math.random() - .5) * 3) * CW; bY[k] = crF * CH; bVX[k] = (Math.random() - .5) * 2 * (40 + 170 * Math.random() * Math.random()); bVY[k] = -(140 + Math.random() * 270 * (.55 + .5 * sg)); bA[k] = 0; bL[k] = 3.4; bZ[k] = .5 + Math.random() * .8; }
+  for (let k = 0; k < NB; k++) { const st = bS[k]; if (!st) continue; bA[k] += dt; if (bA[k] > bL[k]) { bS[k] = 0; continue; }
+    if (st === 1) { bVY[k] += 300 * dt; bX[k] += bVX[k] * dt; bY[k] += bVY[k] * dt; if (bX[k] < 0 || bX[k] > W) { bS[k] = 0; continue; }
+      if (bVY[k] > 0 && bY[k] >= surf(bX[k]) && (Math.abs(bX[k] / CW - cxv) > cwid || bY[k] > (crF + 1) * CH)) { if (Math.random() < .3) { bS[k] = 2; bVX[k] = (bX[k] / CW < cxv ? -1 : 1) * (25 + Math.random() * 45); bL[k] = bA[k] + 1 + Math.random() * 1.2; } else { bS[k] = 3; bL[k] = bA[k] + .4; } } }
+    else if (st === 2) { bVX[k] *= Math.exp(-.8 * dt); bX[k] += bVX[k] * dt; bY[k] = surf(bX[k]) - 3; }
+    const kc = Math.max(0, 1 - bA[k] / 3.2), I = (st === 1 ? .55 + .6 * kc : Math.max(0, (bL[k] - bA[k])) * (st === 2 ? .7 : 2)) * bZ[k], R = 1.5 * I, G = I * (.3 + .95 * kc * kc), B = I * kc * kc * kc * kc * .8;
+    splat(bX[k], bY[k], R, G, B); if (st === 1) { splat(bX[k] - bVX[k] * .04, bY[k] - bVY[k] * .04, R * .55, G * .42, B * .3); splat(bX[k] - bVX[k] * .08, bY[k] - bVY[k] * .08, R * .32, G * .2, 0); splat(bX[k] - bVX[k] * .12, bY[k] - bVY[k] * .12, R * .16, G * .08, 0); } }
+  // embers on the wind
+  for (let k = 0; k < NE; k++) { eX[k] += (16 + Math.sin(t * .7 + eP[k]) * 14) * dt; eY[k] -= (9 + (k % 5) * 3.5) * dt;
+    if (eY[k] < 0 || eX[k] >= W) { eX[k] = (cxv - 22 + Math.random() * 50) * CW; eY[k] = (crR - 4 + Math.random() * span * .6) * CH; }
+    const v = .5 + .5 * Math.sin(t * 2.6 + eP[k] * 3), m = v * v * .7; if (eY[k] < surf(eX[k]) - 4) splat(eX[k], eY[k], m, m * .45, m * .08); }
+  // steam where the main river meets the lake
+  if (Math.random() < .45) { const k = sI = (sI + 1) % NSt; sX[k] = (mouthQ + (Math.random() - .5) * 7) * CW; sY[k] = shore * CH; sV[k] = 9 + Math.random() * 14; sL[k] = 1; }
+  for (let k = 0; k < NSt; k++) { if (sL[k] <= 0) continue; sL[k] -= dt * .36; sY[k] -= sV[k] * dt; sX[k] += Math.sin(t * 1.2 + k) * 5 * dt + 3 * dt; const m = sL[k] * (1 - sL[k]) * 1.5; splat(sX[k], sY[k], m * .62, m * .5, m * .48); splat(sX[k] + 5, sY[k] - 7, m * .3, m * .26, m * .26); }
+  // shoreline pines
+  for (let k = 0; k < pines.length; k += 2) pine(pines[k], shore, pines[k + 1], (.25 + .3 * sg) * Math.max(0, 1 - Math.abs(pines[k] - cxv) / (COLS * .5)), 0);
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now; const t = now / 1000;
+  chb.fill(0); lR.fill(0); lG.fill(0); lB.fill(0);
+  scene(t, dt);
+  // resolve: light adds onto glyph colours (glow on rock and ash); in empty cells it becomes a ramp glyph of its own
+  const iEnd = (shore + 1) * COLS;
+  for (let i = 0; i < iEnd; i++) { let R = lR[i], G = lG[i], B = lB[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (chb[i]) { if (L > .02) { R += gR[i]; G += gG[i]; B += gB[i]; if (L > .8) chb[i] = RAMP[((L > 1 ? 1 : L) * (RL - .01)) | 0]; } else { continue; } }
+    else { if (L < .045) { gR[i] = gG[i] = gB[i] = 0; continue; } const v = L > 1 ? 1 : L, k = (.3 + .7 * v) / L; R *= k; G *= k; B *= k; if (L > 1) { const w = L > 2.4 ? .7 : (L - 1) * .5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; } chb[i] = RAMP[(v * (RL - .01)) | 0]; }
+    const m = R > G ? (R > B ? R : B) : (G > B ? G : B); if (m > 1) { const w = m > 2.6 ? .8 : (m - 1) * .5; R = R > 1 ? 1 : R; G = G > 1 ? 1 : G; B = B > 1 ? 1 : B; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    gR[i] = R; gG[i] = G; gB[i] = B; }
+  // the lake: a squeezed, rippling mirror of everything above the shore (colours interpolated, so it shimmers smoothly)
+  for (let r = shore + 1; r < ROWS; r++) { const d = r - shore, sr = shore - Math.floor(d * 2.3), row = r * COLS, fade = 1 - d / (ROWS - shore) * .4;
+    for (let q = 0; q < COLS; q++) { const i = row + q, sx = q + Math.sin(r * .9 + t * 1.4) * 1.1 + Math.sin(r * .37 - t * .8 + q * .05) * .9, q0 = Math.floor(sx), f = sx - q0;
+      const rip = Math.sin(q * .09 + r * 2.3 + t * 1.6 + Math.sin(r * 1.7 + q * .05 - t * .9) * 2.2) * Math.sin(q * .041 - r * .9 + t * .6 + 1);
+      let R = 0, G = 0, B = 0;
+      if (sr >= 0 && q0 >= 0 && q0 < COLS - 1) { const j = sr * COLS + q0, a = chb[j] ? 1 - f : 0, b = chb[j + 1] ? f : 0, k = (.66 + .3 * rip) * fade; R = (gR[j] * a + gR[j + 1] * b) * k; G = (gG[j] * a + gG[j + 1] * b) * k; B = (gB[j] * a + gB[j + 1] * b) * k; }
+      R += .015; G += .026; B += .065; if (rip > .55) { const hl = (rip - .55) * .22; R += hl * .5; G += hl * .6; B += hl; }
+      const L = R > G ? (R > B ? R : B) : (G > B ? G : B); if (L < .075 && rip < .62) { chb[i] = 0; continue; }
+      chb[i] = rip > .5 ? 126 : rip < -.45 ? 45 : L > .55 ? 61 : L > .25 ? 126 : 58; gR[i] = R; gG[i] = G; gB[i] = B; } }
+  for (const [q, b, h] of bigs) pine(q, b, h, .35 + .3 * sg, 1);
+  for (let i = 0; i < N; i++) if (chb[i]) cob[i] = ci(gR[i], gG[i], gB[i]);
+  // underlay: glow in the air, the solid mountain, its reflection glow in the lake, foreground pine masses
+  ctx.clearRect(0, 0, W, H);
+  const gx = (cxv + .5) * CW, gy = crF * CH, RR = H * .5, a = .2 + .17 * sg;
+  let gr = ctx.createRadialGradient(gx, gy, 0, gx, gy, RR); gr.addColorStop(0, `rgba(255,110,36,${a})`); gr.addColorStop(.35, `rgba(214,56,22,${a * .5})`); gr.addColorStop(1, 'rgba(150,26,10,0)'); ctx.fillStyle = gr; ctx.fillRect(gx - RR, gy - RR, RR * 2, RR * 2);
+  if (flashI > .05) { ctx.fillStyle = `rgba(170,150,240,${flashI * .07})`; ctx.fillRect(0, 0, W, (shore + 1) * CH); }
+  ctx.drawImage(mask, 0, 0);
+  ctx.save(); ctx.translate(gx, (shore + 5) * CH); ctx.scale(1, .32); gr = ctx.createRadialGradient(0, 0, 0, 0, 0, RR); gr.addColorStop(0, `rgba(255,96,30,${a * .8})`); gr.addColorStop(1, 'rgba(150,26,10,0)'); ctx.fillStyle = gr; ctx.fillRect(-RR, -RR, RR * 2, RR * 2); ctx.restore();
+  ctx.drawImage(fgm, 0, 0);
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i] > 32) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i] > 32) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) { const n = cnt[p]; if (!n) continue; ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

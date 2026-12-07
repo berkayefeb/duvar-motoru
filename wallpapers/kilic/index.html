@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Fırtına Kılıcı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03030a; }
+  body { background: linear-gradient(180deg, #04060d 0%, #0a1020 38%, #131c32 66%, #0c111e 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// The storm sword in ASCII: a giant ancient blade stands embedded in a rocky peak while a storm circles it.
+// Every few seconds lightning strikes the pommel and the charge runs down the glowing runes cut into the
+// blade, bursting out through cracks in the rock; between strikes the runes hum with a slow pulse of light.
+// Spiral storm clouds turn around the peak, chains from the crossguard sway in the wind and rain streaks by.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, mask, prevD, BK = null;
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const ease = x => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const putp = (x, y, ch, col) => put(Math.floor(x / CW), Math.floor(y / CH), ch, col);
+function coreResize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); mask = new Uint8Array(N); prevD = new Float32Array(COLS);
+  if (!BK) BK = PAL.map(() => []);
+}
+const baseCopy = () => { for (let i = 0; i < N; i++) chb[i] = sch[i]; cob.set(sco); };
+// --- cell-mask rasterisers: shapes are stamped into `mask`, then painted (solid underlay) and textured with characters
+let bq0, bq1, br0, br1;
+const boxReset = () => { bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1; };
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+}
+const px_ = new Float32Array(24), py_ = new Float32Array(24);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+}
+function paintMask(id, style) { if (bq1 < 0) return; ctx.fillStyle = style; ctx.beginPath();
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) if (mask[r * COLS + q] === id) ctx.rect(q * CW, r * CH, CW, CH);
+  ctx.fill(); }
+const clearMask = () => { for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * COLS + q] = 0; };
+function line(x1, y1, x2, y2, col, fix) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = fix || (a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '-' : sl ? '/' : '\\');
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+// drifting cloud band (rows r0..r1): layered sine noise, lit upper rims; `ramp` is 5 palette indices dark -> bright
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp) {
+  prevD.fill(0);
+  const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15);
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = ramp[Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0))];
+    } }
+}
+function flush() {
+  const C = COLS;
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) { const b = BK[p]; if (!b.length) continue; ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0, SPD = +(location.search.match(/spd=([\d.]+)/) || [])[1] || 1;   // optional preview controls: ?t=seconds offset, &spd=time scale
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; const t = now / 1000 * SPD + T0, dt = Math.min(0.1, Math.max(0.001, t - tPrev)); tPrev = t;
+  frame(t, dt); flush();
+}
+addEventListener('resize', () => resize());
+const PERIOD = 8.5, STRIKES = [0, 4.9], TH = 0.07;
+const STEEL = [P(40, 52, 78), P(84, 104, 138), P(138, 162, 196), P(196, 216, 240), P(242, 249, 255)];
+const RUNE = [P(26, 92, 122), P(48, 176, 214), P(130, 236, 255), P(255, 255, 255)];
+const GOLD = [P(74, 54, 24), P(146, 108, 46), P(218, 174, 86), P(255, 234, 164)];
+const GRIP = [P(64, 32, 36), P(124, 58, 58), P(188, 102, 88)];
+const GEM = [P(60, 220, 255), P(226, 255, 255)];
+const ROCK = [P(26, 32, 48), P(42, 52, 76), P(82, 98, 132), P(148, 168, 206)];
+const ST = [P(24, 30, 50, .75), P(38, 48, 76, .85), P(60, 74, 110, .92), P(94, 112, 154), P(148, 168, 208)];
+const LIT = [P(70, 90, 150), P(110, 140, 210), P(160, 190, 245), P(210, 230, 255), P(255, 255, 255)];
+const RAIN = [P(70, 90, 130, .6), P(110, 136, 180, .8), P(170, 196, 236)];
+const CHN = [P(56, 62, 80), P(104, 114, 138), P(170, 184, 210)];
+const BOLT = [P(255, 255, 255), P(190, 220, 255), P(120, 160, 255, .8)];
+const CRK = [P(20, 62, 82), P(40, 150, 190), P(120, 230, 255), P(240, 255, 255)];
+const FARM = [P(20, 26, 44), P(34, 44, 70)];
+const GLY = ['/|\\ |  | ', '\\ / X / \\', '|\\ |/ |  ', '<+> | <+>', '/-\\\\-/ | ', ' ^ <o> v ', '|_|| |/ \\', '\\|/-O-/|\\', ' /|/_| /|', '|-|  |/-\\'];
+let K, GX, GY, SN, CS, BL, pkTop, rk, rkx, mch, mco, cth, crh, CR1, drops, crI, crD, crC, crN, bolt = new Float32Array(120), boltN = 0, boltId = -1, entX, entY;
+const chainP = new Float32Array(80);
+
+function resize() {
+  coreResize(); const C = COLS; seed = 5;
+  K = H / 982; GX = W * 0.525; GY = H * 0.335; SN = Math.sin(TH); CS = Math.cos(TH); BL = H * 0.375;
+  entX = GX - SN * BL; entY = GY + CS * BL;
+  mch = new Array(N); mco = new Uint8Array(N);
+  rk = rk || document.createElement('canvas'); rk.width = C; rk.height = ROWS; rkx = rk.getContext('2d'); const im = rkx.createImageData(C, ROWS);
+  const solid = (i, r, g, b) => { im.data[i * 4] = r; im.data[i * 4 + 1] = g; im.data[i * 4 + 2] = b; im.data[i * 4 + 3] = 255; };
+  // distant peaks
+  for (let q = 0; q < C; q++) { const ft = Math.round(ROWS * 0.72 - Math.abs(Math.sin(q * 0.035 + 2)) * 9 - Math.abs(Math.sin(q * 0.09 + 1)) * 4 - Math.sin(q * 0.4) * 0.7);
+    for (let r = ft; r < ROWS; r++) { const i = r * C + q, h = hash(q, r); sch[i] = r === ft ? '^' : h < 0.2 ? '/' : h < 0.4 ? '\\' : h < 0.6 ? ':' : '.'; sco[i] = FARM[r < ft + 2 || h < 0.12 ? 1 : 0]; } }
+  // the peak: a jagged crown of rock around the blade, steep shoulders falling away to both sides
+  const aq = Math.round(entX / CW), ar = Math.round(entY / CH) - 2; pkTop = new Int16Array(C);
+  for (let q = 0; q < C; q++) { const d = Math.abs(q - aq), dd = Math.max(0, d - 5), sd = q < aq ? 1 : 1.25;
+    pkTop[q] = Math.round(ar + Math.pow(dd, 0.93) * 0.27 * sd - Math.max(0, 6 - Math.abs(dd - 34) * 0.4) - Math.max(0, 5 - Math.abs(dd - 70) * 0.3) + (dd > 0 ? Math.sin(q * 0.6) * 1 + Math.sin(q * 0.21 + 1) * 1.8 + hash(q, 1) * 1.2 : hash(q, 2) < 0.4 ? -1 : 0) - (d > 4 && d < 9 ? 2 : 0)); }
+  for (let q = 0; q < C; q++) for (let r = Math.max(0, pkTop[q]); r < ROWS; r++) { const i = r * C + q, d = r - pkTop[q], h = hash(q * 1.3, r * 1.7), x = q - aq, y = r - ar;
+    const facet = Math.sin(Math.abs(x) * 0.36 - y * 0.34 + Math.sin(y * 0.23 + x * 0.09) * 1.7) + Math.sin(x * 0.15 + y * 0.52) * 0.7 + (h - 0.5) * 0.5, lit = facet > (x < 0 ? 0 : 0.55) || (d < 2 && pkTop[Math.max(0, q - 1)] > pkTop[q]);
+    const sl = pkTop[Math.min(C - 1, q + 1)] - pkTop[Math.max(0, q - 1)];
+    mch[i] = d === 0 ? (sl < 0 ? '/' : sl > 0 ? '\\' : '^') : facet > 0.9 ? '/' : facet < -0.9 ? '\\' : h < 0.25 ? ':' : h < 0.5 ? '%' : h < 0.75 ? '#' : ';';
+    mco[i] = ROCK[lit ? (h < 0.3 || d === 0 ? 3 : 2) : h < 0.4 ? 1 : 0]; solid(i, lit ? 24 : 9, lit ? 30 : 12, lit ? 46 : 20); }
+  rkx.putImageData(im, 0, 0);
+  // cracks radiating from where the blade enters the rock
+  crI = new Int32Array(400); crD = new Float32Array(400); crC = new Array(400); crN = 0;
+  for (let k = 0; k < 9; k++) { let x = aq + (k - 4) * 1.6, y = ar + 1, dir = (k - 4) * 0.42 + (rnd() - 0.5) * 0.3; const len = 14 + rnd() * 22;
+    for (let s = 0; s < len && crN < 400; s++) { dir += (rnd() - 0.5) * 0.7; const sx = Math.sin(dir) * 1.3, px0 = Math.round(x); x += sx; y += 0.62; const q = Math.round(x), r = Math.round(y); if (q < 0 || q >= C || r >= ROWS || r < pkTop[q] + 1) continue;
+      crI[crN] = r * C + q; crD[crN] = s / 36; crC[crN] = q > px0 ? '\\' : q < px0 ? '/' : '|'; crN++; } }
+  // storm vortex lookup: polar coordinates around a point above the sword, flattened so the spiral lies overhead
+  CR1 = Math.round(ROWS * 0.5); cth = new Float32Array(C * CR1); crh = new Float32Array(C * CR1);
+  for (let r = 0; r < CR1; r++) for (let q = 0; q < C; q++) { const X = (q + 0.5) * CW - (GX + SN * 190 * K), Y = ((r + 0.5) * CH + H * 0.1) * 2.6; cth[r * C + q] = Math.atan2(Y, X); crh[r * C + q] = Math.hypot(X, Y) / (W * 0.5); }
+  drops = Array.from({ length: 190 }, () => ({ x: rnd() * W * 1.3, y: rnd() * H, v: 560 + rnd() * 320, z: rnd() }));
+}
+const lx = (u, v) => GX - u * SN + v * CS, ly = (u, v) => GY + u * CS + v * SN;
+
+// lightning path for strike `id`: seeded midpoint jitter from the cloud base down to the pommel, with two side branches
+function makeBolt(id) {
+  boltId = id; const ex = lx(-214 * K, 0), ey = ly(-214 * K, 0), sx = ex + (hash(id, 1) < 0.5 ? -1 : 1) * W * (0.1 + 0.16 * hash(id, 3)), n = 16; let off = 0;
+  for (let j = 0; j < n; j++) { const u = j / (n - 1); off = j === 0 || j === n - 1 ? 0 : off * 0.5 + (hash(id * 7 + j, 2) - 0.5) * 80 * K; bolt[j * 2] = sx + (ex - sx) * u + off; bolt[j * 2 + 1] = -10 + (ey + 10) * u; }
+  for (let b = 0; b < 2; b++) { const j0 = 4 + b * 4 + Math.floor(hash(id, 5 + b) * 3), dir = hash(id, 8 + b) < 0.5 ? -1 : 1; let x = bolt[j0 * 2], y = bolt[j0 * 2 + 1];
+    for (let j = 0; j < 6; j++) { bolt[(n + b * 6 + j) * 2] = x; bolt[(n + b * 6 + j) * 2 + 1] = y; x += dir * (26 + hash(id + j, 11 + b) * 44) * K; y += (14 + hash(id + j, 13 + b) * 34) * K; } }
+  boltN = n;
+}
+function chain(n, col0, t) { ctx.strokeStyle = '#070910'; ctx.lineWidth = 6; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.beginPath(); ctx.moveTo(chainP[0], chainP[1]); for (let j = 1; j < n; j++) ctx.lineTo(chainP[j * 2], chainP[j * 2 + 1]); ctx.stroke();
+  let acc = 0, k = 0;
+  for (let j = 1; j < n; j++) { const x0 = chainP[j * 2 - 2], y0 = chainP[j * 2 - 1], x1 = chainP[j * 2], y1 = chainP[j * 2 + 1], L = Math.hypot(x1 - x0, y1 - y0), a = Math.abs(Math.atan2(y1 - y0, x1 - x0)), sh = Math.min(a, 3.1416 - a), g = sh < 0.45 ? '=' : sh > 1.15 ? '|' : (x1 - x0) * (y1 - y0) < 0 ? '/' : '\\';
+    while (acc < L) { const u = acc / L; putp(x0 + (x1 - x0) * u, y0 + (y1 - y0) * u, k % 2 ? g : 'O', CHN[k % 2 ? 1 : col0]); acc += 8.5; k++; } acc -= L; }
+}
+
+function frame(t, dt) {
+  const C = COLS, cyc = Math.floor(t / PERIOD), ph = t - cyc * PERIOD, si = ph >= STRIKES[1] ? 1 : 0, ts = ph - STRIKES[si], id = cyc * 2 + si;
+  if (id !== boltId) makeBolt(id);
+  // strike envelope: double flicker, then the charge travels down the blade (0.15 .. 1.25 s) and out through the rock
+  const fl = ts < 0.09 ? 1 : ts < 0.15 ? 0.15 : ts < 0.27 ? 0.8 : ts < 0.5 ? (0.5 - ts) * 2.6 : 0, uP = (ts - 0.12) / 1.1 * BL, hum = 0.5 + 0.5 * Math.sin(t * 2.3), out = ts > 1.15 ? Math.exp(-(ts - 1.15) * 0.75) * Math.min(1, (ts - 1.15) * 8) : 0;
+  const sheet = Math.max(0, Math.sin(t * 0.83 + 1) * Math.sin(t * 2.9) - 0.72) * 3, shX = (0.2 + 0.6 * hash(Math.floor((t * 0.83 + 1) / 3.1416), 3)) * C;
+  baseCopy();
+  ctx.clearRect(0, 0, W, H);
+  if (fl > 0) { ctx.fillStyle = `rgba(170,200,255,${(fl * 0.1).toFixed(3)})`; ctx.fillRect(0, 0, W, H); }
+  let gr = ctx.createRadialGradient(GX, H * 0.05, 0, GX, H * 0.05, W * 0.42); gr.addColorStop(0, `rgba(150,190,255,${(0.16 + fl * 0.5).toFixed(3)})`); gr.addColorStop(1, 'rgba(90,120,220,0)'); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H * 0.7);
+
+  // spiral storm: arms turn slowly around the eye above the sword
+  for (let r = 0; r < CR1; r++) { const env = r < CR1 * 0.55 ? 1 : 1 - (r - CR1 * 0.55) / (CR1 * 0.45);
+    for (let q = 0; q < C; q++) { const j = r * C + q, th = cth[j], rh = crh[j];
+      const n = Math.sin(th * 3 + rh * 6.5 - t * 0.22) * 0.5 + Math.sin(th * 7 - rh * 12 + t * 0.34 + Math.sin(rh * 9 + th * 2) * 1.3) * 0.3 + Math.sin(th * 16 + rh * 25 - t * 0.6) * 0.2;
+      const d = (n * 0.5 + 0.5) * (0.35 + 0.65 * env) - 0.41 + Math.min(0.2, rh * 0.25) - Math.max(0, 0.22 - rh) * 1.6 - (1 - env) * 0.25; if (d <= 0) continue;
+      const k = Math.min(1, d * 2.8), I = fl * Math.exp(-rh * rh * 5) + sheet * Math.exp(-Math.pow((q - shX) / (C * 0.14), 2)), edge = d < 0.05;
+      chb[j] = k > 0.72 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.12 ? '~' : '-';
+      cob[j] = I > 0.3 ? LIT[Math.min(4, Math.floor(k * 2.4 + I * 2.2))] : ST[Math.min(4, Math.floor(k * 3.2) + (edge ? 1 : 0) + (rh < 0.34 ? 1 : 0))]; } }
+
+  // bolt
+  if (fl > 0.1) { ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    for (let pass = 0; pass < 2; pass++) { ctx.strokeStyle = pass ? `rgba(255,255,255,${fl.toFixed(3)})` : `rgba(120,170,255,${(fl * 0.5).toFixed(3)})`; ctx.lineWidth = pass ? 4 : 13; ctx.beginPath(); ctx.moveTo(bolt[0], bolt[1]); for (let j = 1; j < boltN; j++) ctx.lineTo(bolt[j * 2], bolt[j * 2 + 1]); ctx.stroke(); }
+    for (let j = 1; j < boltN; j++) { line(bolt[j * 2 - 2] + CW, bolt[j * 2 - 1], bolt[j * 2] + CW, bolt[j * 2 + 1], BOLT[1]); line(bolt[j * 2 - 2], bolt[j * 2 - 1], bolt[j * 2], bolt[j * 2 + 1], BOLT[0]); }
+    if (fl > 0.5) for (let b = 0; b < 2; b++) for (let j = 1; j < 6; j++) { const o = (boltN + b * 6 + j) * 2; line(bolt[o - 2], bolt[o - 1], bolt[o], bolt[o + 1], BOLT[1]); } }
+
+  // the sword: every cell is mapped into blade space (u along the blade from the guard, v across it)
+  const hw = 52 * K, x0 = GX - 205 * K, x1 = GX + 205 * K, q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(C - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor((GY - 228 * K) / CH)), r1 = Math.min(ROWS - 1, Math.floor((entY + 30) / CH));
+  // soft glow hugging the blade: hum between strikes, flare as the charge passes
+  ctx.save(); ctx.translate(GX, GY); ctx.rotate(TH); gr = ctx.createLinearGradient(-hw * 3.2, 0, hw * 3.2, 0); const ga = 0.1 + 0.1 * hum + fl * 0.4 + (ts > 0.1 && ts < 1.4 ? 0.25 : 0);
+  gr.addColorStop(0, 'rgba(60,200,255,0)'); gr.addColorStop(0.5, `rgba(90,210,255,${ga.toFixed(3)})`); gr.addColorStop(1, 'rgba(60,200,255,0)'); ctx.fillStyle = gr; ctx.fillRect(-hw * 3.2, -10, hw * 6.4, BL); ctx.restore();
+  for (let part = 1; part <= 3; part++) { ctx.fillStyle = part === 1 ? '#1a2538' : part === 2 ? '#1d1608' : '#150c10'; ctx.beginPath();
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - GX, py = (r + 0.5) * CH - GY, u = -px * SN + py * CS, v = px * CS + py * SN, av = Math.abs(v), i = r * C + q;
+      if (part === 1) { if (u < 0 || u > BL + 20 || av > hw) continue; ctx.rect(q * CW, r * CH, CW, CH);
+        const pulse = ts > 0.1 ? Math.exp(-Math.pow((u - uP) / (70 * K), 2)) : 0, trail = ts > 0.1 && u < uP ? Math.exp(-(uP - u) / (BL * 0.9)) * Math.max(0, 1 - ts / 3.4) : 0;
+        if (av > hw - 8) { chb[i] = v < 0 ? '[' : ']'; cob[i] = pulse > 0.4 || fl > 0.5 ? STEEL[4] : STEEL[v < 0 ? 3 : 2]; }
+        else if (av < 10.5) { const uu = u - 26 * K, k = Math.floor(uu / 55), ru = uu - k * 55; let ch = null;
+            if (uu > 0 && ru < 33) { const g = GLY[Math.floor(hash(k, 9) * GLY.length)], gc = Math.floor((v + 10.5) / CW), grow = Math.floor(ru / CH); ch = g[Math.min(2, grow) * 3 + Math.min(2, Math.max(0, gc))]; }
+            if (ch && ch !== ' ') { const b = 0.3 + 0.3 * Math.sin(t * 2.3 - k * 0.8) + pulse * 1.2 + trail * 0.9 + fl * 0.4; chb[i] = ch; cob[i] = RUNE[b > 1 ? 3 : b > 0.55 ? 2 : b > 0.25 ? 1 : 0]; }
+            else { chb[i] = pulse > 0.5 ? ':' : '.'; cob[i] = pulse > 0.5 ? RUNE[1] : STEEL[0]; } }
+        else { const sheen = Math.sin(u * 0.016 - t * 1.3 + v * 0.03) + (v < 0 ? 0.5 : -0.2) + pulse * 2 + fl, h = hash(q, r); chb[i] = Math.sin((u * 0.9 + v * 2.2) * 0.09) > 0.86 ? '/' : h < 0.3 ? ':' : '|'; cob[i] = STEEL[sheen > 1.3 ? 4 : sheen > 0.45 ? 3 : sheen > -0.5 ? 2 : 1]; } }
+      else if (part === 2) { // crossguard with drooping flared tips, centre boss, pommel
+        const droop = Math.max(0, av - 88 * K) * 0.42, gu = u - droop, tip = av > 146 * K, inG = av < 180 * K && gu > -36 * K - (tip ? 8 * K : 0) && gu < (tip ? 14 * K : 2 * K) && u < 52 * K;
+        const boss = av / (40 * K) + Math.abs(u + 17 * K) / (44 * K) < 1, pd = Math.hypot(v, u + 182 * K), pom = pd < 33 * K;
+        if (!inG && !boss && !pom) continue; ctx.rect(q * CW, r * CH, CW, CH); const h = hash(q, r), lit = fl > 0.5 ? 1 : 0;
+        if (boss && av < 12 * K && Math.abs(u + 17 * K) < 13 * K) { chb[i] = '@'; cob[i] = GEM[hum > 0.6 || fl > 0.2 || (ts > 0.1 && ts < 1.3) ? 1 : 0]; }
+        else if (pom) { chb[i] = pd < 11 * K ? 'O' : pd > 25 * K ? (v < 0 ? '(' : ')') : pd > 17 * K ? '#' : '='; cob[i] = GOLD[Math.min(3, (pd > 25 * K ? 2 : pd < 11 * K ? 3 : pd > 17 * K ? 1 : 0) + lit)]; }
+        else if (boss) { chb[i] = av / (40 * K) + Math.abs(u + 17 * K) / (44 * K) > 0.74 ? (v * (u + 17 * K) > 0 ? '\\' : '/') : '#'; cob[i] = GOLD[Math.min(3, 2 + lit)]; }
+        else { const top = gu < -24 * K, bot = gu > (tip ? 3 * K : -10 * K); chb[i] = top ? '=' : bot ? '_' : tip ? (v < 0 ? '<' : '>') : h < 0.3 ? '%' : '#'; cob[i] = GOLD[Math.min(3, (top ? 2 : bot ? 0 : 1) + lit + (tip && top ? 1 : 0))]; } }
+      else { if (u > -36 * K || u < -152 * K || av > 17 * K + Math.sin((u + 36 * K) / (116 * K) * 3.14) * 3 * K) continue; ctx.rect(q * CW, r * CH, CW, CH);
+        const w = Math.floor((u + v * 1.1) / 9) % 2 === 0; chb[i] = av > 12 * K ? (v < 0 ? '(' : ')') : w ? '\\' : 'X'; cob[i] = GRIP[av > 12 * K ? 1 : w ? 2 : 0]; } }
+    ctx.fill(); }
+  // sparks of charge crawling along the blade edges where the pulse is
+  if (ts > 0.1 && ts < 1.3) for (let k = 0; k < 26; k++) { const u = uP + (hash(k, Math.floor(t * 14)) - 0.5) * 170 * K, sd = k % 2 ? 1 : -1, v = sd * (hw + 4 + hash(k + 3, Math.floor(t * 14)) * 26 * K); if (u < 0 || u > BL) continue; putp(lx(u, v), ly(u, v), '<>*+^v'[k % 6], k % 3 ? RUNE[2] : RUNE[3]); }
+
+  // chains: two taut ones anchored in the rock, two broken ones swinging from the guard
+  const gust = Math.sin(t * 0.7) * 0.5 + Math.sin(t * 1.9 + 1) * 0.3;
+  for (let s = 0; s < 2; s++) { const sd = s ? 1 : -1, ax = lx(10 * K, sd * 166 * K), ay = ly(10 * K, sd * 166 * K), bq = Math.round(C * (s ? 0.865 : 0.15)), bxp = bq * CW, byp = (pkTop[bq] + 1) * CH, n = 14;
+    for (let j = 0; j < n; j++) { const u = j / (n - 1), sag = 4 * u * (1 - u); chainP[j * 2] = ax + (bxp - ax) * u + Math.sin(t * 1.1 + u * 3 + s) * 7 * sag + gust * 10 * sag; chainP[j * 2 + 1] = ay + (byp - ay) * u + sag * H * 0.1 + Math.sin(t * 1.7 + u * 5 + s * 2) * 3 * sag; }
+    chain(n, 2 - s, t); }
+  for (let s = 0; s < 2; s++) { const v0 = s ? 128 * K : -100 * K, len = (s ? 150 : 230) * K, n = 9; let x = lx(-2 * K + Math.max(0, Math.abs(v0) - 88 * K) * 0.42, v0), y = ly(-2 * K + Math.max(0, Math.abs(v0) - 88 * K) * 0.42, v0);
+    for (let j = 0; j < n; j++) { chainP[j * 2] = x; chainP[j * 2 + 1] = y; const a = (Math.sin(t * 1.3 + s * 2 - j * 0.35) * 0.2 + gust * 0.22 - 0.1) * (0.4 + j * 0.12); x += Math.sin(a) * len / (n - 1); y += Math.cos(a) * len / (n - 1); }
+    chain(n, 2, t); }
+
+  // the rock, its cracks glowing as the charge escapes
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(rk, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = 0; i < N; i++) if (mch[i] !== undefined) { chb[i] = mch[i]; cob[i] = mco[i]; }
+  if (fl > 0) { gr = ctx.createRadialGradient(entX, entY - 40, 0, entX, entY - 40, W * 0.5); gr.addColorStop(0, `rgba(170,200,255,${(fl * 0.3).toFixed(3)})`); gr.addColorStop(1, 'rgba(120,160,255,0)'); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H); }
+  gr = ctx.createRadialGradient(entX, entY, 0, entX, entY, 260 * K); gr.addColorStop(0, `rgba(80,220,255,${(0.12 + 0.08 * hum + out * 0.5).toFixed(3)})`); gr.addColorStop(1, 'rgba(40,160,255,0)'); ctx.fillStyle = gr; ctx.fillRect(entX - 260 * K, entY - 260 * K, 520 * K, 520 * K);
+  for (let k = 0; k < crN; k++) { const b = 0.22 + 0.16 * hum - crD[k] * 0.3 + out * (1.5 - crD[k] * 0.9) * (ts - 1.15 > crD[k] * 0.5 ? 1 : 0); chb[crI[k]] = crC[k]; cob[crI[k]] = CRK[b > 0.95 ? 3 : b > 0.5 ? 2 : b > 0.18 ? 1 : 0]; }
+  if (ts > 1.15 && ts < 3) { const s = ts - 1.15; for (let k = 0; k < 40; k++) { const life = 0.6 + hash(k, id) * 1.2; if (s > life) continue; const a = -1.57 + (hash(k, id + 1) - 0.5) * 2.6, sp = (120 + hash(k, id + 2) * 260) * K;
+      putp(entX + Math.cos(a) * sp * s, entY - 12 + Math.sin(a) * sp * s + 260 * K * s * s, s / life < 0.4 ? '*' : s / life < 0.75 ? '+' : '.', s / life < 0.4 ? CRK[3] : CRK[2]); } }
+
+  // rain
+  for (const d of drops) { d.y += d.v * dt; d.x -= d.v * 0.3 * dt; if (d.y > H) { d.y = -20; d.x = Math.random() * W * 1.3; }
+    const q = Math.floor(d.x / CW), r = Math.floor(d.y / CH), col = RAIN[d.z > 0.7 ? 2 : d.z > 0.3 ? 1 : 0]; put(q, r, '/', col); if (d.z > 0.3) put(q + 1, r - 1, '/', col); if (d.z > 0.7) put(q + 2, r - 2, "'", col); }
+}
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

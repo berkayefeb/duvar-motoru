@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duvar Motoru — canlı ASCII duvar kağıtları</title>
+<meta name="description" content="83 canlı ASCII duvar kağıdı. Tarayıcıda dene, Mac'ine kur. / 83 live ASCII wallpapers for macOS.">
+<style>
+  :root { --bg: #0b0d12; --panel: #141821; --line: #232a37; --text: #e8ecf4; --muted: #8b95a8; --accent: #7cc4ff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { padding: 28px 28px 14px; max-width: 1400px; margin: 0 auto; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  h1 span { color: var(--accent); }
+  p.sub { margin: 0; color: var(--muted); }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 16px; }
+  .chip, a.btn, input { font: inherit; color: var(--text); background: #1d2330; border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px; cursor: pointer; text-decoration: none; }
+  .chip.on { background: var(--accent); color: #06121f; border-color: transparent; font-weight: 600; }
+  a.btn { background: var(--accent); color: #06121f; border-color: transparent; font-weight: 600; }
+  input { cursor: text; border-radius: 8px; width: 220px; outline: none; }
+  input:focus { border-color: var(--accent); }
+  .spacer { flex: 1; }
+  main { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 18px; padding: 14px 28px 60px; max-width: 1400px; margin: 0 auto; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; cursor: pointer; }
+  .card:hover { border-color: var(--accent); }
+  .shot { position: relative; aspect-ratio: 16 / 10; background: #000; overflow: hidden; }
+  .shot iframe { position: absolute; left: 0; top: 0; width: 1440px; height: 900px; border: 0; transform-origin: 0 0; pointer-events: none; }
+  .info { padding: 10px 14px 12px; }
+  .info b { display: block; }
+  .info small { color: var(--muted); }
+  #full { position: fixed; inset: 0; background: #000; display: none; z-index: 10; }
+  #full iframe { width: 100%; height: 100%; border: 0; }
+  #full button { position: absolute; right: 16px; top: 16px; font: inherit; color: #fff; background: rgba(20,24,33,.8); border: 1px solid #444; border-radius: 8px; padding: 6px 14px; cursor: pointer; }
+  footer { color: var(--muted); text-align: center; padding: 0 20px 40px; }
+  footer a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Duvar <span>Motoru</span></h1>
+  <p class="sub">Masaüstünün arkasında çalışan canlı ASCII duvar kağıtları. Bir karta tıkla, tam ekran izle. · Live ASCII wallpapers for macOS. Click a card to watch it full screen.</p>
+  <div class="bar">
+    <div id="chips" style="display:flex;flex-wrap:wrap;gap:8px"></div>
+    <span class="spacer"></span>
+    <input id="q" type="search" placeholder="Ara / search…">
+    <a class="btn" href="https://github.com/orbixai27/duvar-motoru/releases/latest">Mac için indir</a>
+  </div>
+</header>
+<main id="grid"></main>
+<footer>Açık kaynak · <a href="https://github.com/orbixai27/duvar-motoru">github.com/orbixai27/duvar-motoru</a></footer>
+<div id="full"><iframe></iframe><button>Kapat ✕</button></div>
+<script src="library.js"></script>
+<script>
+(function () {
+  var lib = window.LIBRARY || [], cat = 'Hepsi', q = '';
+  var grid = document.getElementById('grid'), chips = document.getElementById('chips');
+  var full = document.getElementById('full'), fullFrame = full.querySelector('iframe');
+  var fold = function (s) { return (s || '').toLowerCase().replace(/ı/g, 'i').replace(/ş/g, 's').replace(/ç/g, 'c').replace(/ğ/g, 'g').replace(/ö/g, 'o').replace(/ü/g, 'u'); };
+  var cats = ['Hepsi'].concat(lib.map(function (w) { return w.cat; }).filter(function (c, i, a) { return c && a.indexOf(c) === i; }));
+  cats.forEach(function (c) {
+    var b = document.createElement('button'); b.className = 'chip' + (c === cat ? ' on' : ''); b.textContent = c;
+    b.onclick = function () { cat = c; [].forEach.call(chips.children, function (x) { x.classList.toggle('on', x === b); }); render(); };
+    chips.appendChild(b);
+  });
+  document.getElementById('q').oninput = function (e) { q = fold(e.target.value); render(); };
+  // only the cards on screen run their animation
+  var io = new IntersectionObserver(function (es) {
+    es.forEach(function (e) {
+      var shot = e.target, f = shot.querySelector('iframe');
+      if (e.isIntersecting && !f) {
+        f = document.createElement('iframe'); f.loading = 'lazy'; f.src = 'wallpapers/' + shot.dataset.id + '/index.html';
+        f.style.transform = 'scale(' + (shot.clientWidth / 1440) + ')'; shot.appendChild(f);
+      } else if (!e.isIntersecting && f) { f.remove(); }
+    });
+  }, { rootMargin: '100px' });
+  function render() {
+    io.disconnect(); grid.textContent = '';
+    lib.filter(function (w) {
+      if (cat !== 'Hepsi' && w.cat !== cat) return false;
+      if (!q) return true;
+      return fold([w.name, w.desc, w.cat].concat(w.keywords || [], w.tags || []).join(' ')).indexOf(q) >= 0;
+    }).forEach(function (w) {
+      var c = document.createElement('div'); c.className = 'card';
+      var shot = document.createElement('div'); shot.className = 'shot'; shot.dataset.id = w.id;
+      var info = document.createElement('div'); info.className = 'info';
+      var b = document.createElement('b'); b.textContent = w.name;
+      var s = document.createElement('small'); s.textContent = w.cat;
+      info.appendChild(b); info.appendChild(s); c.appendChild(shot); c.appendChild(info);
+      c.onclick = function () { fullFrame.src = 'wallpapers/' + w.id + '/index.html'; full.style.display = 'block'; };
+      grid.appendChild(c); io.observe(shot);
+    });
+  }
+  function close() { full.style.display = 'none'; fullFrame.src = 'about:blank'; }
+  full.querySelector('button').onclick = close;
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });
+  render();
+})();
+</script>
+</body>
+</html>

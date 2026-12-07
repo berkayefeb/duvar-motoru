@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Galaksi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020208; }
+  body { background: radial-gradient(ellipse at 52% 50%, #140e2a 0%, #090818 40%, #030309 75%, #010104 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A grand tilted spiral galaxy in ASCII. ~36k star particles on logarithmic arms (blue young stars,
+// pink/red nebula knots, bright blue clusters), a golden bar + bulge with an analytic glowing core and
+// soft halo, brown dust lanes that absorb and redden light, a smooth arm haze, two satellite dwarf
+// galaxies, far background galaxies, a deep starfield and foreground stars with diffraction spikes.
+// The camera drifts, breathes in zoom and slowly changes inclination while the disc rotates.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, cnt, off, order;
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length;
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+// explicit glyph in a cell (wins over the light buffer)
+function glyph(q, r, ch, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; cob[i] = ci(R, G, B); }
+// additive light into a cell; resolved to a ramp character + colour at the end of the frame
+function light(q, r, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; }
+// seeded random + value noise
+let seed = 1234567; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const gauss = () => { let u = 0; for (let k = 0; k < 4; k++) u += rnd(); return (u - 2) / 0.577; };
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+const NP = 36000, PX = new Float32Array(NP), PY = new Float32Array(NP), PZ = new Float32Array(NP),
+  PR = new Float32Array(NP), PG = new Float32Array(NP), PB = new Float32Array(NP), PH = new Float32Array(NP);
+const ND = 7000, DX = new Float32Array(ND), DY = new Float32Array(ND);
+const SATS = [{ x: -0.72, y: -0.36, n: 900, s: 0.085, col: [0.62, 0.72, 1], rot: 0.6 }, { x: 0.66, y: 0.4, n: 600, s: 0.06, col: [1, 0.78, 0.62], rot: -0.9 }];
+const BARM = 0.37, R0 = 0.075;
+let nArm = 0, du, bgs, fgs, far;
+(function build() {
+  const arms = [[0, 1], [Math.PI, 1], [Math.PI * 0.5, 0.3], [Math.PI * 1.5, 0.3]];
+  let n = 0;
+  const add = (x, y, z, w, r, gg, b) => { if (n >= NP) return; PX[n] = x; PY[n] = y; PZ[n] = z; PR[n] = r * w; PG[n] = gg * w; PB[n] = b * w; PH[n] = rnd() * 6.3; n++; };
+  const armPoint = (o, r, sig) => { const th = Math.log(r / R0) / BARM + o; const j = gauss() * sig, ja = gauss() * sig * 0.5;
+    return [Math.cos(th + ja) * (r + j), Math.sin(th + ja) * (r + j)]; };
+  for (let k = 0; k < 17000; k++) {                    // arm stars: blue-white, hotter towards the arm spine
+    const a = arms[k % 4]; if (rnd() > a[1]) continue;
+    const r = R0 + Math.pow(rnd(), 1.05) * 1.0, hot = rnd();
+    const [x, y] = armPoint(a[0], r, 0.014 + 0.04 * r);
+    add(x, y, gauss() * 0.016, (0.55 + rnd() * 0.5) * (0.6 + a[1] * 0.4), 0.3 + hot * 0.4, 0.52 + hot * 0.3, 1);
+  }
+  nArm = n;
+  for (let k = 0; k < 150; k++) {                      // OB associations: tight brilliant blue clumps
+    const a = arms[k % 2], r = 0.18 + rnd() * 0.78, [cx, cy] = armPoint(a[0], r, 0.012);
+    for (let m = 0; m < 9; m++) add(cx + gauss() * 0.01, cy + gauss() * 0.01, gauss() * 0.008, 1.5, 0.4, 0.7, 1);
+  }
+  for (let k = 0; k < 110; k++) {                      // HII regions: pink / red knots on the arms' leading edge
+    const a = arms[k % 4 < 3 ? k % 2 : 2 + (k % 2)], r = 0.2 + rnd() * 0.72, [cx, cy] = armPoint(a[0] + 0.07, r, 0.014), red = rnd() < 0.35;
+    const m2 = 8 + (rnd() * 10 | 0), sp = 0.008 + rnd() * 0.012;
+    for (let m = 0; m < m2; m++) add(cx + gauss() * sp, cy + gauss() * sp, gauss() * 0.008, 1.7, 1, red ? 0.22 : 0.3, red ? 0.25 : 0.62);
+  }
+  for (let k = 0; k < 5200; k++) {                     // bulge + short bar: old golden stars
+    const bar = k % 3 === 0, r = Math.abs(gauss()) * (bar ? 0.11 : 0.075), th = bar ? gauss() * 0.3 + (k % 2 ? Math.PI : 0) + 0.6 : rnd() * 6.283, ph = Math.acos(2 * rnd() - 1);
+    add(r * Math.sin(ph) * Math.cos(th), r * Math.sin(ph) * Math.sin(th), r * Math.cos(ph) * 0.6, 0.45, 1, 0.76 + rnd() * 0.1, 0.38);
+  }
+  for (let k = 0; k < 40; k++) {                       // globular clusters in the halo
+    const r = 0.15 + rnd() * 0.5, th = rnd() * 6.283, z = gauss() * 0.16;
+    for (let m = 0; m < 4; m++) add(Math.cos(th) * r + gauss() * 0.004, Math.sin(th) * r + gauss() * 0.004, z, 1.2, 1, 0.9, 0.7);
+  }
+  while (n < NP) {                                     // diffuse disc: gold inside -> lavender outside
+    const r = -Math.log(1 - rnd() * 0.975) * 0.27, th = rnd() * 6.283, m = Math.min(1, r * 1.6);
+    add(Math.cos(th) * r, Math.sin(th) * r, gauss() * 0.026, 0.3, 1 - 0.38 * m, 0.8 - 0.18 * m, 0.5 + 0.5 * m);
+  }
+  for (let k = 0; k < ND; k++) {                       // dust lanes hugging the inner edge of the main arms (+ a few spurs)
+    const spur = k % 7 === 0, a = arms[k % 2], r = 0.11 + Math.pow(rnd(), 0.9) * 0.8;
+    const [x, y] = armPoint(a[0] - (spur ? 0.75 : 0.3), r, spur ? 0.02 : 0.008 + 0.012 * r);
+    DX[k] = x; DY[k] = y;
+  }
+  for (const s of SATS) {                              // satellite dwarfs: lumpy irregular blobs
+    s.px = new Float32Array(s.n); s.py = new Float32Array(s.n); s.pw = new Float32Array(s.n);
+    for (let k = 0; k < s.n; k++) { const lump = k % 4 === 0, e = gauss() * (lump ? 0.35 : 1), f = gauss() * (lump ? 0.3 : 0.55);
+      s.px[k] = (e + (lump ? 0.7 : 0)) * s.s; s.py[k] = (f + (lump ? -0.3 : 0)) * s.s; s.pw[k] = lump ? 1.5 : 0.8; }
+  }
+})();
+
+function init() {
+  du = new Float32Array(N);
+  bgs = Array.from({ length: 1100 }, () => { const b = Math.pow(Math.random(), 2.2), h = Math.random();
+    return { x: Math.random() * 1.2 - 0.1, y: Math.random() * 1.2 - 0.1, ph: Math.random() * 6.3, b,
+      r: h < 0.2 ? 1 : h < 0.5 ? 0.7 : 0.9, g: h < 0.2 ? 0.75 : 0.8, bl: h < 0.2 ? 0.55 : 1 }; });
+  fgs = [[0.07, 0.14, 7, 0.75, 0.88, 1], [0.9, 0.11, 5, 1, 0.86, 0.6], [0.16, 0.8, 5, 1, 0.62, 0.5], [0.83, 0.84, 6, 0.8, 0.9, 1], [0.33, 0.1, 3, 1, 0.95, 0.85],
+    [0.95, 0.47, 4, 0.7, 0.8, 1], [0.04, 0.5, 4, 1, 0.8, 0.7], [0.66, 0.07, 3, 0.85, 0.9, 1], [0.55, 0.9, 3, 1, 0.9, 0.75], [0.27, 0.31, 2, 0.8, 0.86, 1], [0.76, 0.3, 2, 1, 0.9, 0.8]]
+    .map(([x, y, s, r, gg, b], k) => ({ x, y, s, r, g: gg, b, ph: k * 1.7 }));
+  far = [[0.1, 0.33, 0.5, 6, 0.8, 0.7, 1], [0.72, 0.9, -0.5, 5, 1, 0.8, 0.7], [0.93, 0.26, 0.2, 4, 0.75, 0.8, 1], [0.42, 0.05, -0.2, 4, 1, 0.75, 0.85], [0.05, 0.93, 0.9, 3, 0.8, 0.85, 1]]
+    .map(([x, y, a, s, r, gg, b]) => ({ x, y, a, s, r, g: gg, b }));
+}
+
+function scene(t) {
+  du.fill(0);
+  // camera: drift, zoom breathing, inclination and position-angle sway
+  const driftX = Math.sin(t * 0.031) * W * 0.03 + Math.sin(t * 0.011) * W * 0.015, driftY = Math.cos(t * 0.023) * H * 0.028;
+  const ox = W * 0.5 + driftX, oy = H * 0.5 + driftY;
+  const S = Math.min(W * 0.52, H * 0.86) * (1 + 0.05 * Math.sin(t * 0.017));
+  const spin = -t * 0.04, cs = Math.cos(spin), sn = Math.sin(spin);
+  const inc = 1.0 + Math.sin(t * 0.04) * 0.07, cI = Math.cos(inc), sI = Math.sin(inc);
+  const pa = -0.33 + Math.sin(t * 0.021) * 0.05, cp = Math.cos(pa), sp = Math.sin(pa);
+  const iCW = 1 / CW, iCH = 1 / CH;
+
+  // star particles -> additive colour
+  for (let k = 0; k < NP; k++) {
+    const x1 = PX[k] * cs - PY[k] * sn, y1 = PX[k] * sn + PY[k] * cs;
+    const y2 = y1 * cI - PZ[k] * sI, z2 = y1 * sI + PZ[k] * cI;
+    const q = ((ox + (x1 * cp - y2 * sp) * S) * iCW) | 0, r = ((oy + (x1 * sp + y2 * cp) * S) * iCH) | 0;
+    if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue;
+    const i = r * COLS + q, w = 1 - z2 * 0.3;
+    fr[i] += PR[k] * w; fg[i] += PG[k] * w; fb[i] += PB[k] * w;
+  }
+  for (let k = 0; k < ND; k++) {
+    const x1 = DX[k] * cs - DY[k] * sn, y2 = (DX[k] * sn + DY[k] * cs) * cI;
+    const q = ((ox + (x1 * cp - y2 * sp) * S) * iCW) | 0, r = ((oy + (x1 * sp + y2 * cp) * S) * iCH) | 0;
+    if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue;
+    du[r * COLS + q] += 1;
+  }
+  // satellites (they follow the camera but keep their own slow tumble)
+  for (const s of SATS) {
+    const a = s.rot + t * 0.015 * (s.rot > 0 ? 1 : -1), ca = Math.cos(a), sa = Math.sin(a);
+    const bx = ox + s.x * S, by = oy + s.y * S;
+    for (let k = 0; k < s.n; k++) {
+      const q = ((bx + (s.px[k] * ca - s.py[k] * sa) * S) * iCW) | 0, r = ((by + (s.px[k] * sa + s.py[k] * ca) * 0.7 * S) * iCH) | 0;
+      if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue;
+      const i = r * COLS + q, w = s.pw[k]; fr[i] += s.col[0] * w; fg[i] += s.col[1] * w; fb[i] += s.col[2] * w;
+    }
+  }
+  // per cell: smooth arm haze + disc glow + core and halo (deprojected), then dust and tone mapping
+  const pulse = 0.94 + 0.06 * Math.sin(t * 1.1), iS = 1 / S, iB = 1 / BARM;
+  for (let r = 0; r < ROWS; r++) {
+    const dy = (r + 0.5) * CH - oy;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, dx = (q + 0.5) * CW - ox;
+      const x1 = (dx * cp + dy * sp) * iS, y2 = (-dx * sp + dy * cp) * iS, y1 = y2 / cI;
+      const rr = Math.sqrt(x1 * x1 + y1 * y1);
+      let R = fr[i], G = fg[i], B = fb[i];
+      if (rr < 1.25 && rr > 0.02) {
+        const ph = Math.atan2(y1, x1) - spin - Math.log(rr / R0) * iB, a = 0.5 + 0.5 * Math.cos(2 * ph);
+        const arm = a * a * a, fall = Math.exp(-rr * 2.7) * (rr > 1.05 ? (1.25 - rr) * 5 : 1);
+        const hz = fall * (0.22 + 1.5 * arm) * (rr < 0.12 ? rr / 0.12 : 1);
+        R += hz * 0.28; G += hz * 0.5; B += hz * 1.0;
+      }
+      // bulge / core / halo: less flattened than the disc
+      const yb = y2 / (0.55 + 0.45 * cI), d2 = (x1 * x1 + yb * yb) * 100;
+      if (d2 < 60) {
+        const core = 9 * Math.exp(-d2 * 5) * pulse + 1.1 * Math.exp(-d2 * 0.6), halo = 0.55 / (1 + d2 * 0.45) * (d2 > 45 ? (60 - d2) / 15 : 1);
+        R += core + halo; G += core * 0.8 + halo * 0.72; B += core * 0.45 + halo * 0.4;
+      }
+      const d = du[i];
+      if (d > 0) { R *= Math.exp(-d * 0.42); G *= Math.exp(-d * 0.6); B *= Math.exp(-d * 0.75); }
+      const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+      if (L < 0.05) { fr[i] = fg[i] = fb[i] = 0; continue; }
+      const v = (1 - Math.exp(-L * 0.4)) * (L > 6 ? 1 + Math.min(1.4, (L - 6) * 0.2) : 1) / L;
+      fr[i] = R * v; fg[i] = G * v; fb[i] = B * v;
+    }
+  }
+
+  // background starfield (slight parallax against the drift) and far galaxies, only where the sky is empty
+  for (const s of bgs) {
+    const tw = Math.sin(t * (0.5 + s.b * 2.4) + s.ph); if (tw < -0.6) continue;
+    const q = ((s.x * W - driftX * 0.35) * iCW) | 0, r = ((s.y * H - driftY * 0.35) * iCH) | 0;
+    if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue;
+    const i = r * COLS + q; if (fr[i] + fg[i] + fb[i] > 0.5) continue;
+    const m = (0.3 + s.b * 0.7) * (0.75 + 0.25 * tw);
+    glyph(q, r, s.b > 0.8 && tw > 0.6 ? '*' : s.b > 0.45 ? '+' : s.b > 0.15 ? '.' : ',', s.r * m, s.g * m, s.bl * m);
+  }
+  for (const f of far) for (let k = -f.s; k <= f.s; k++) {
+    const u = Math.abs(k / f.s), x = (f.x * W - driftX * 0.2) * iCW + k * 1.2 * Math.cos(f.a), y = (f.y * H - driftY * 0.2) * iCH + k * 0.55 * Math.sin(f.a), m = 0.75 - u * 0.5;
+    glyph(x, y, u < 0.2 ? '@' : u < 0.5 ? '=' : '-', f.r * m, f.g * m, f.b * m);
+  }
+  // sparkling arm stars
+  for (let k = 0; k < nArm; k += 41) if (Math.sin(t * 1.7 + PH[k] * 9) > 0.9) {
+    const x1 = PX[k] * cs - PY[k] * sn, y1 = PX[k] * sn + PY[k] * cs, y2 = y1 * cI - PZ[k] * sI;
+    glyph((ox + (x1 * cp - y2 * sp) * S) * iCW, (oy + (x1 * sp + y2 * cp) * S) * iCH, '*', 0.9, 0.96, 1);
+  }
+  // foreground stars with diffraction spikes (move more than the background -> depth)
+  for (const s of fgs) {
+    const tw = 0.72 + 0.28 * Math.sin(t * 1.3 + s.ph) * Math.sin(t * 0.37 + s.ph * 2), len = s.s * tw;
+    const q = ((s.x * W - driftX * 1.3) * iCW) | 0, r = ((s.y * H - driftY * 1.3) * iCH) | 0;
+    for (let k = 1; k <= len + 0.5; k++) { const m = Math.pow(1 - k / (len + 1), 1.3);
+      glyph(q + k, r, '-', s.r * m, s.g * m, s.b * m); glyph(q - k, r, '-', s.r * m, s.g * m, s.b * m);
+      if (k <= len * 0.62 + 0.5) { glyph(q, r + k, '|', s.r * m, s.g * m, s.b * m); glyph(q, r - k, '|', s.r * m, s.g * m, s.b * m); } }
+    if (s.s > 3) { const m = 0.45 * tw; glyph(q + 1, r - 1, '/', s.r * m, s.g * m, s.b * m); glyph(q - 1, r + 1, '/', s.r * m, s.g * m, s.b * m);
+      glyph(q - 1, r - 1, '\\', s.r * m, s.g * m, s.b * m); glyph(q + 1, r + 1, '\\', s.r * m, s.g * m, s.b * m); }
+    glyph(q, r, s.s > 3 ? '@' : '*', 0.6 + s.r * 0.4, 0.6 + s.g * 0.4, 0.6 + s.b * 0.4);
+  }
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000, dt);
+  // resolve the light buffer: brightness picks the ramp character, hue is kept, overbright drifts to white
+  for (let i = 0; i < N; i++) {
+    if (chb[i]) continue;
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

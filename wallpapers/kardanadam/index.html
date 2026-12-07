@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kardan Adam Ailesi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #050a18; }
+  body { background: linear-gradient(180deg, #03061a 0%, #081030 30%, #142050 56%, #1c2c5c 63%, #101c40 72%, #0a1230 100%); }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.45); mix-blend-mode: screen; opacity: .85; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A snowman family in a snowy village square at night, in ASCII: three shaded snowmen with hats,
+// striped scarves that flutter and carrot noses (the little one waves), warm-lit cottages with smoking
+// chimneys, lamp posts joined by twinkling coloured string lights, a child-built snow fort with a
+// waving flag, far mountains and pines, and snow falling at three depths.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const under = document.createElement('canvas'), uctx = under.getContext('2d');   // static soft light layer
+let W, H, DPR, COLS, ROWS, N, S, chb, cob, sch, sco, dch, dco, buckets;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1), a0 = a[3] === undefined ? 1 : a[3], b0 = b[3] === undefined ? 1 : b[3];
+  return P(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, +(a0 + (b0 - a0) * k).toFixed(2)); });
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const putE = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (chb[i]) return; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') put(q + i, r, s[i], col); };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const R = Math.round, rnd = Math.random;
+function glow(x, y, r, rgb, a) { const gr = uctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); uctx.fillStyle = gr; uctx.fillRect(x - r, y - r, r * 2, r * 2); }
+let hz, lights, chim, wins, posts, spans, men, stars, fl, smoke, flag;
+
+const STAR = ramp([120, 140, 200, .45], [255, 250, 230, 1], 3);
+const MTN = ramp([26, 38, 80, .9], [52, 70, 124, 1], 3), MSNOW = P(140, 162, 215, .9);
+const PINE = ramp([12, 44, 44], [30, 96, 72], 3), PSNOW = P(195, 215, 245);
+const SNOW = ramp([58, 80, 140], [242, 248, 255], 6);
+const GRD = ramp([38, 56, 112, .8], [160, 184, 232, 1], 5);
+const GWARM = ramp([150, 105, 72, .85], [255, 218, 150, 1], 4);
+const WOOD = ramp([66, 40, 30], [158, 104, 62], 4);
+const BRICK = P(165, 76, 58), HATC = P(92, 86, 140), HATB = P(128, 120, 180);
+const WIN = [P(255, 180, 80), P(255, 210, 115), P(255, 236, 175)];
+const IRON = P(78, 88, 118), LAMP = P(255, 238, 175), HALO = ramp([255, 195, 105, .28], [255, 228, 155, .8], 3);
+const COAL = P(16, 18, 28), CARROT = P(255, 128, 28), STICK = P(140, 96, 58), STRAW = P(222, 178, 84);
+const RED = P(228, 44, 50), WHITE = P(246, 246, 252), GREEN = P(46, 185, 92), GOLD = P(255, 205, 70), BLUE = P(70, 135, 235);
+const BULB = [[255, 60, 60], [255, 200, 50], [70, 230, 110], [70, 190, 255], [255, 90, 210], [255, 140, 40]].map(k => [P(k[0] * .42, k[1] * .42, k[2] * .42, .9), P(k[0], k[1], k[2], 1)]);
+const SPARK = P(255, 255, 240), WIRE = P(72, 82, 108, .85);
+const SMOKE = ramp([160, 168, 195, .7], [95, 105, 140, .25], 4);
+const FL = [P(135, 155, 210, .5), P(190, 205, 240, .75), P(250, 252, 255, 1)];
+const ICE = P(165, 212, 255, .95);
+
+function ball(cx, cy, rad) {
+  const ry = rad / ASP;
+  for (let r = Math.ceil(cy - ry); r <= Math.floor(cy + ry); r++) for (let q = Math.ceil(cx - rad); q <= Math.floor(cx + rad); q++) {
+    const dx = (q - cx) / rad, dy = (r - cy) / ry, d = dx * dx + dy * dy; if (d > 1) continue;
+    const L = (-dx * .5 - dy * .6 + Math.sqrt(1 - d) * .65) * .5 + .5;
+    const lv = clamp(Math.floor(L * 6.4 + hash(q, r) * .9 - .7), 0, 5);
+    put(q, r, ':+oO#@'[lv], SNOW[lv]);
+  }
+}
+function stick(x0, y0, a, len, col) {
+  const cs = Math.cos(a), sn = Math.sin(a), ch = Math.abs(cs) < .35 ? '|' : Math.abs(sn) < .3 ? '-' : cs * sn > 0 ? '/' : '\\';
+  let x = x0, y = y0;
+  for (let k = 0; k < len; k++) { x = R(x0 + cs * k); y = R(y0 - sn * k / ASP); put(x, y, ch, col); }
+  return [x, y];
+}
+function pine(x, base, h) {
+  for (let y = 0; y < h; y++) { const half = Math.floor(y * .42) + (y % 3 === 2 ? 1 : 0), r = base - h + y;
+    for (let dx = -half; dx <= half; dx++) { const e = half - Math.abs(dx), n = hash(x + dx, r);
+      const snow = (y % 3 === 2 && e < 2) || (y < 2) || n < .1;
+      put(x + dx, r, y === 0 ? '^' : e === 0 ? (dx < 0 ? '/' : '\\') : n < .5 ? '#' : '*', snow ? PSNOW : PINE[dx < 0 ? 2 : n < .5 ? 1 : 0]); } }
+  put(x, base, '|', WOOD[1]);
+}
+function house(q0, base, w, wh, rh, id) {
+  const top = base - wh, mid = q0 + (w >> 1);
+  for (let y = 0; y < wh; y++) for (let x = 0; x < w; x++) { const n = hash(q0 + x, y + id), e = x === 0 || x === w - 1;
+    put(q0 + x, top + y, e ? '|' : y % 2 ? '=' : n < .2 ? '~' : '-', WOOD[e ? 3 : 1 + (y % 2) - (n < .15 ? 1 : 0)]); }
+  for (let k = 0; k < rh; k++) { const half = R((k + 1) * (w / 2 + 2) / rh), r = top - rh + k;
+    for (let x = -half; x <= half; x++) { const e = half - Math.abs(x), n = hash(mid + x, r);
+      if (e < 4 || k < 2) put(mid + x, r, e === 0 ? (x < 0 ? '.' : ',') : n < .45 ? '#' : n < .8 ? '@' : '%', SNOW[e === 0 ? 3 : x < 0 ? 5 : 4]);
+      else put(mid + x, r, (mid + x) % 3 ? ':' : '|', WOOD[k === rh - 1 ? 0 : 1]); } }
+  for (let x = -2; x <= w + 1; x++) { const n = hash(q0 + x, id * 3.3); if (n < .42) put(q0 + x, top, n < .2 ? '!' : "'", ICE); if (n < .1) put(q0 + x, top + 1, "'", ICE); }
+  if (rh > 5) text(mid - 1, top - 3, '(#)', WIN[1]);
+  // chimney with a snow cap
+  const cxo = R(w * .24), k0 = Math.ceil(cxo * rh / (w / 2 + 2)), cr = top - rh + k0;
+  for (let y = -3; y <= 0; y++) for (let x = -1; x <= 1; x++) put(mid + cxo + x, cr + y, (x + y) & 1 ? 'H' : '#', BRICK);
+  text(mid + cxo - 2, cr - 4, '.@#@.', SNOW[5]);
+  chim.push({ q: mid + cxo, r: cr - 5 });
+  // door + windows
+  const dw = 4, dq = mid - 2, dh = Math.min(5, wh - 2);
+  for (let y = 0; y < dh; y++) for (let x = 0; x < dw; x++) put(dq + x, base - 1 - y, y === dh - 1 ? '_' : x === 0 || x === dw - 1 ? '|' : ':', WOOD[x === 0 || x === dw - 1 || y === dh - 1 ? 3 : 0]);
+  put(dq + 2, base - 3, 'o', GOLD); put(dq + 1, base - dh + 1, '@', GREEN); put(dq + 2, base - dh + 1, '@', GREEN);
+  for (const wq of [q0 + 3, q0 + w - 9]) { wins.push({ q: wq, r: top + 2, w: 6, h: Math.min(3, wh - 4), id: id + wq });
+    lights.push({ q: wq + 3, r: base + 3, rad: 10 * S, k: .75 }); }
+  for (let x = -1; x <= w; x++) put(q0 + x, base, hash(x, id) < .5 ? '~' : '.', SNOW[4]);
+}
+function lamp(q, base, top) {
+  for (let r = top + 3; r <= base; r++) put(q, r, r % 6 === 0 ? '#' : '|', IRON);
+  put(q - 1, base, '/', IRON); put(q + 1, base, '\\', IRON); put(q - 1, top + 3, '~', IRON); put(q + 1, top + 3, '~', IRON);
+  text(q - 2, top - 1, '.~~~.', SNOW[5]); text(q - 2, top, '/___\\', IRON); text(q - 2, top + 1, '[   ]', IRON); text(q - 1, top + 2, '\\_/', IRON);
+  text(q - 1, top + 1, '@@@', LAMP);
+  lights.push({ q, r: base + 1, rad: 17 * S, k: 1 });
+  posts.push({ q, r: top + 1 });
+  glow((q + .5) * CW, (top + 1.5) * CH, 150 * S, '255,205,120', .34);
+}
+function snowman(m) {
+  const r1 = 13 * S * m.s, r2 = 9.5 * S * m.s, r3 = 6.5 * S * m.s, q = m.q;
+  const c1 = m.base - r1 / ASP, c2 = c1 - r1 / ASP * .8 - r2 / ASP * .75, c3 = c2 - r2 / ASP * .8 - r3 / ASP * .7;
+  ball(q, c1, r1); ball(q, c2, r2); ball(q, c3, r3);
+  const hy = R(c3), my = R(c2), e = Math.max(1, R(r3 * .36)), ry3 = r3 / ASP;
+  m.neck = R(c3 + ry3 * .92); m.half = R(r3 * .9); m.my = my; m.r2 = r2; m.len = R(r2 * .95);
+  // face: coal eyes and smile, carrot nose sticking out sideways
+  put(q - e, hy - 1, '@', COAL); put(q + e, hy - 1, '@', COAL);
+  if (m.s > .7) { put(q - e + 1, hy - 1, ')', COAL); put(q + e - 1, hy - 1, '(', COAL); }
+  const nl = R(r3 * 1.05); for (let k = 1; k <= nl; k++) put(q + m.dir * k, hy, k === nl ? (m.dir > 0 ? '>' : '<') : k === 1 ? '#' : '=', CARROT);
+  const mr = hy + (ry3 > 3.2 ? 2 : 1); for (let x = -e; x <= e; x++) if (x - m.dir) put(q + x, mr - (Math.abs(x) === e ? 1 : 0), Math.abs(x) === e ? "'" : '.', COAL);
+  const bs = m.s > .7 ? 2 : 1; for (let k = -1; k <= 1; k++) put(q, my + k * bs + 1, 'O', COAL);
+  // hat
+  const brim = R(c3 - ry3 * .72);
+  if (m.hat === 0) { const bw = R(r3 * 1.2), cw = R(r3 * .72), hh = R(4 * S * m.s) + 1;
+    for (let x = -bw; x <= bw; x++) put(q + x, brim, '=', HATB);
+    for (let y = 1; y <= hh; y++) for (let x = -cw; x <= cw; x++) put(q + x, brim - y, y === 1 ? '=' : x === -cw ? '[' : x === cw ? ']' : '#', y === 1 ? RED : x < -cw + 2 ? HATB : HATC);
+    for (let x = -cw; x <= cw; x++) put(q + x, brim - hh - 1, hash(x, 3) < .5 ? '@' : '#', SNOW[5]);
+    put(q + m.dir * (cw - 1), brim - 1, '*', GREEN); put(q + m.dir * (cw - 2), brim - 1, 'o', GOLD);
+  } else { const a = m.hat === 1 ? RED : GREEN, b = m.hat === 1 ? WHITE : GOLD, bw = R(r3 * .95), hh = Math.max(2, R(3.4 * S * m.s));
+    for (let y = 1; y <= hh; y++) { const hw = R(bw * Math.sqrt(1 - Math.pow((y - .5) / (hh + .4), 2)));
+      for (let x = -hw; x <= hw; x++) put(q + x, brim - y, y % 2 ? 'x' : (x & 1 ? 'v' : '^'), y % 2 ? a : b); }
+    for (let x = -bw; x <= bw; x++) put(q + x, brim, '%', b);
+    text(q - 1, brim - hh - 1, '(@)', m.hat === 1 ? WHITE : GOLD);
+    if (m.hat === 2) { put(q - R(r3) , hy, '@', RED); put(q + R(r3), hy, '@', RED); }
+  }
+  // scarf band (the tail is animated)
+  for (let x = -m.half; x <= m.half; x++) { put(q + x, m.neck, '=', ((x + 60) >> 1) % 2 ? m.c1 : m.c2); if (m.s > .7) put(q + x, m.neck + 1, '#', ((x + 61) >> 1) % 2 ? m.c1 : m.c2); }
+  // arms
+  const sy = my - 1;
+  if (m.hat === 0) { stick(q - R(r2 * .85), sy, 2.45, m.len, STICK); const [hx, hyy] = stick(q + R(r2 * .85), sy, .35, m.len, STICK);
+    const p = stick(q - R(r2 * .85) - R(m.len * .55), sy - 2, 1.7, 3, STICK); put(p[0] - 2, p[1] + 1, '\\', STICK);
+    for (let r = hyy - R(9 * S); r <= m.base - 1; r++) put(hx + 1, r, '|', STICK);
+    const bt = hyy - R(9 * S); text(hx - 1, bt - 1, '#####', STRAW); text(hx - 1, bt - 2, '\\|||/', STRAW); text(hx - 2, bt - 3, '\\\\|||//', STRAW); text(hx - 1, bt, '=====', RED);
+    put(hx, hyy, '@', RED);
+  } else if (m.hat === 1) { const a = stick(q - R(r2 * .85), sy, 3.6, m.len, STICK), b = stick(q + R(r2 * .85), sy, -.45, m.len, STICK);
+    put(a[0], a[1], '@', BLUE); put(b[0], b[1], '@', BLUE);
+  } else { const a = stick(q - R(r2 * .85), sy, 3.5, m.len, STICK); put(a[0], a[1], '@', RED); }
+}
+function fort(x0, base, w, h) {
+  const blk = (x, y, r, lit) => { const m = (x + (y % 2) * 3 + 60) % 6; put(x0 + x, r, m === 0 ? '[' : m === 5 ? ']' : '#', SNOW[clamp(lit + (m === 2 ? 1 : 0), 1, 5)]); };
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) blk(x, y, base - h + 1 + y, 4 - (y > h - 3 ? 1 : 0) - (x > w * .7 ? 1 : 0));
+  for (let x = 0; x < w; x++) if (((x / 4) | 0) % 2 === 0) { put(x0 + x, base - h, x % 4 === 0 ? '[' : x % 4 === 3 ? ']' : '#', SNOW[5]); put(x0 + x, base - h - 1, x % 4 === 0 || x % 4 === 3 ? '.' : '_', SNOW[5]); }
+  const dq = (w >> 1) + 3;                                             // arched doorway
+  for (let y = 0; y < 4; y++) for (let x = -3; x <= 3; x++) { if (y === 3 && Math.abs(x) === 3) continue; put(x0 + dq + x, base - y, ' ', COAL); }
+  text(x0 + dq - 3, base - 3, '/', SNOW[3]); text(x0 + dq + 3, base - 3, '\\', SNOW[3]); text(x0 + dq - 2, base - 4, '.---.', SNOW[5]);
+  const tw = R(10 * S), th = h + R(5 * S);                               // corner tower
+  for (let y = 0; y < th; y++) for (let x = -tw; x < 0; x++) blk(x, y, base - th + 1 + y, 5 - (y > th - 4 ? 1 : 0) - (x > -4 ? 1 : 0));
+  for (let x = -tw; x < 0; x++) if (((x + tw) / 3 | 0) % 2 === 0) put(x0 + x, base - th, '#', SNOW[5]);
+  const pq = x0 - (tw >> 1), pt = base - th - R(8 * S);
+  for (let r = pt; r < base - th; r++) put(pq, r, '|', STICK);
+  put(pq, pt - 1, 'o', GOLD); flag = { q: pq + 1, r: pt };
+  for (let x = -tw - 2; x < w + 3; x++) put(x0 + x, base + 1, hash(x, 9) < .5 ? '~' : '.', SNOW[4]);
+  const bq = x0 + w + 4;                                                // snowball pile
+  text(bq, base + 1, 'O O O O', SNOW[5]); text(bq + 1, base, 'O O O', SNOW[5]); text(bq + 2, base - 1, 'O O', SNOW[4]); text(bq + 3, base - 2, 'o', SNOW[4]);
+}
+
+function build() {
+  hz = R(ROWS * .63); lights = []; chim = []; wins = []; posts = []; spans = []; smoke = [];
+  const HS = [[.03, 3, 30, 8, 8], [.205, 1, 24, 6, 7], [.705, 1, 24, 6, 7], [.84, 3, 31, 8, 8]].map((h, i) => [R(COLS * h[0]), hz + R(h[1] * S), R(h[2] * S), R(h[3] * S), R(h[4] * S), i + 1]);
+  const PX = [.03, .35, .665, .972].map(f => R(COLS * f)), pb = hz + R(7 * S), ptop = R(ROWS * .33);
+  // far mountains
+  for (let q = 0; q < COLS; q++) { const mt = R(hz - S * (15 + 6 * Math.sin(q * .03 + 1) + 5 * Math.sin(q * .012 + 4) + 2 * Math.sin(q * .11) + Math.abs(Math.sin(q * .05)) * 4));
+    for (let r = mt; r <= hz; r++) { const d = r - mt, n = hash(q, r);
+      if (d === 0) put(q, r, n < .5 ? '^' : '_', MSNOW); else if (d < 3 + Math.sin(q * .9) * 1.5 && n < .6) put(q, r, n < .3 ? '*' : ':', MSNOW);
+      else if (n < .5) put(q, r, n < .15 ? '/' : n < .3 ? '\\' : n < .4 ? ':' : '.', MTN[clamp(2 - (d >> 2), 0, 2)]); } }
+  for (let x = 2; x < COLS; x += 4 + (hash(x, 1) * 6 | 0)) pine(x, hz + 1, R((5 + hash(x, 2) * 7) * S));
+  // lights must be known before the ground is shaded
+  chb = new Uint8Array(N); cob = new Uint16Array(N);                     // dry run to collect light positions
+  for (const h of HS) house(...h); for (const x of PX) lamp(x, pb, ptop);
+  const L = lights.slice(); chim = []; wins = []; posts = []; lights = [];
+  chb = sch; cob = sco;
+  // snow-covered ground: rolling drifts, warm pools under lamps and windows
+  for (let q = 0; q < COLS; q++) { const gt = hz + R(Math.sin(q * .045) * 1.3 + Math.sin(q * .11 + 2) * .7);
+    for (let r = gt; r < ROWS; r++) { const d = r - gt, n = hash(q, r), n2 = hash(r, q + 5);
+      let warm = 0; for (const l of L) { const dx = (q - l.q) / l.rad, dy = (r - l.r) / (l.rad * .42), v = (1 - dx * dx - dy * dy) * l.k; if (v > warm) warm = v; }
+      const drift = Math.sin(q * .06 + r * .42 + Math.sin(r * .21 + q * .023) * 2.6) * .5 + .5;
+      const v = clamp(drift * .8 + d / (ROWS - gt) * .25 + (n - .5) * .22, 0, .999), wc = warm > .2;
+      if (d === 0) put(q, r, n < .5 ? '_' : '~', wc ? GWARM[2] : GRD[4]);
+      else if (n2 > .975) put(q, r, '*', wc ? GWARM[3] : SNOW[5]);
+      else if (v > .2 || n < .25) put(q, r, v > .8 ? '=' : v > .62 ? '~' : v > .42 ? '-' : v > .3 ? ':' : '.', wc ? GWARM[clamp(Math.floor(warm * 2.6 + v * 1.6), 0, 3)] : GRD[Math.floor(v * 5)]); } }
+  for (const h of HS) house(...h);
+  uctx.clearRect(0, 0, W, H);
+  for (const x of PX) lamp(x, pb, ptop);
+  for (const w of wins) glow((w.q + 3) * CW, (w.r + 1.5) * CH, 70 * S, '255,180,90', .3);
+  for (let i = 0; i < posts.length - 1; i++) { const a = posts[i], b = posts[i + 1];
+    spans.push({ x0: a.q, x1: b.q, y: a.r - 1, sag: 5 * S, ph: i }, { x0: a.q, x1: b.q, y: a.r, sag: 10 * S, ph: i + 3 }); }
+  fort(R(COLS * .125), R(ROWS * .87), R(36 * S), R(8 * S));
+  const mb = R(ROWS * .885);
+  men = [{ q: R(COLS * .5), s: 1, hat: 0, dir: -1, base: mb, c1: RED, c2: WHITE }, { q: R(COLS * .625), s: .8, hat: 1, dir: 1, base: mb + 1, c1: BLUE, c2: WHITE },
+         { q: R(COLS * .405), s: .56, hat: 2, dir: 1, base: mb + 2, c1: GOLD, c2: RED }];
+  for (const m of men) { for (let x = -R(15 * S * m.s); x <= R(15 * S * m.s); x++) put(m.q + x, m.base + 1, hash(x, m.q) < .6 ? '~' : '.', SNOW[3]); snowman(m); }
+  stars = Array.from({ length: 150 }, () => ({ q: rnd() * COLS | 0, r: rnd() * hz * .8 | 0, ph: rnd() * 6.3, b: rnd() }));
+  fl = Array.from({ length: 520 }, (_, i) => ({ x: rnd() * COLS, y: rnd() * ROWS, z: i < 270 ? 0 : i < 440 ? 1 : 2, ph: rnd() * 6.3, v: .7 + rnd() * .6 }));
+}
+
+function draw(t) {
+  for (const s of stars) { const tw = Math.sin(t * (.7 + s.b * 1.6) + s.ph); if (tw > -.4) putE(s.q, s.r, s.b > .8 && tw > .5 ? '+' : s.b > .5 ? '*' : '.', STAR[s.b > .8 ? 2 : tw > .3 ? 1 : 0]); }
+  // far snow only shows against the sky
+  const wind = .05 + Math.sin(t * .23) * .05;
+  for (const f of fl) { const sp = (f.z === 0 ? .11 : f.z === 1 ? .2 : .34) * f.v; f.y += sp; f.x += wind * (1 + f.z) + Math.sin(t * .9 + f.ph) * .05 * (1 + f.z);
+    if (f.y >= ROWS) { f.y = -1; f.x = rnd() * COLS; } if (f.x >= COLS) f.x -= COLS; if (f.x < 0) f.x += COLS;
+    if (f.z === 0 && f.y < hz + 2) putE(f.x, f.y, '.', FL[0]); }
+  // chimney smoke
+  for (const k of chim) if (rnd() < .4) smoke.push({ x: k.q + rnd() - .5, y: k.r, vx: .02 + rnd() * .05, vy: -(.1 + rnd() * .1), life: 0, max: 70 + rnd() * 50 });
+  let n = 0;
+  for (const s of smoke) { s.life++; s.x += s.vx + Math.sin(t * .8 + s.y * .25) * .05; s.y += s.vy; s.vx += .0015; if (s.life >= s.max || s.y < 0) continue; smoke[n++] = s;
+    const k = s.life / s.max; put(R(s.x), R(s.y), k < .2 ? '@' : k < .45 ? 'O' : k < .7 ? 'o' : '.', SMOKE[Math.min(3, k * 4 | 0)]);
+    if (k > .15 && k < .6) putE(R(s.x) + 1, R(s.y), k < .4 ? 'o' : '.', SMOKE[Math.min(3, (k * 4 | 0) + 1)]); }
+  smoke.length = n;
+  // flickering windows
+  for (const w of wins) { const f = Math.sin(t * 3.1 + w.id) + Math.sin(t * 7.7 + w.id * 2) * .5, col = WIN[f > .6 ? 2 : f > -.7 ? 1 : 0];
+    for (let y = 0; y < w.h; y++) for (let x = 0; x < w.w; x++) put(w.q + x, w.r + y, x === 0 || x === w.w - 1 ? '|' : x === (w.w >> 1) ? '+' : y === 1 ? '=' : '#', x === 0 || x === w.w - 1 ? WOOD[3] : col);
+    for (let x = 0; x < w.w; x++) put(w.q + x, w.r + w.h, '~', SNOW[5]); }
+  // lamp halos
+  for (const p of posts) for (let y = -4; y <= 4; y++) for (let x = -8; x <= 8; x++) { const d = Math.hypot(x / 8, y / 4.5);
+    if (d < 1 && d > .2 && hash(x + (t * 5 | 0) * 3, y + p.q) < (1 - d) * .55) putE(p.q + x, p.r + y, d < .5 ? ':' : '.', HALO[d < .4 ? 2 : d < .7 ? 1 : 0]); }
+  // string lights: sagging wires with coloured bulbs that twinkle and slowly rotate colour
+  let b = 0;
+  for (const sp of spans) { const w = sp.x1 - sp.x0, sw = Math.sin(t * .6 + sp.ph) * .35;
+    for (let i = 2; i < w - 1; i++) { const u = i / w, q = sp.x0 + i, r = R(sp.y + (sp.sag + sw) * 4 * u * (1 - u)), sl = sp.sag * 4 * (1 - 2 * u) / w;
+      if (i % 4 === 2) { b++; const on = hash(b, (t * 1.3 + hash(b, 7) * 5) | 0) > .22, ci = (b + (t * .4 | 0)) % 6;
+        if (on && (b * 7 + (t * 7 | 0)) % 23 === 0) put(q, r, '*', SPARK); else put(q, r, on ? '@' : 'o', BULB[ci][on ? 1 : 0]);
+        if (on) putE(q, r + 1, "'", BULB[ci][0]); }
+      else putE(q, r, sl > .45 ? '\\' : sl < -.45 ? '/' : '-', WIRE); } }
+  // scarf tails, waving arm, flag
+  for (const m of men) { const len = Math.max(3, R(7 * S * m.s)), tx = m.q - m.dir * R(m.half * .55) - 1;
+    for (let y = 1; y <= len; y++) { const ox = R(Math.sin(t * 1.7 + y * .55 + m.q) * (y / len) * 1.5 + (y / len) * 1.4 * -m.dir);
+      for (let x = 0; x < 3; x++) put(tx + x + ox, m.neck + (m.s > .7 ? 1 : 0) + y, y === len ? '"' : '#', (y >> 1) % 2 ? m.c1 : m.c2); }
+    if (m.hat === 2) { const a = .95 + Math.sin(t * 5) * .45, e = stick(m.q + R(m.r2 * .85), m.my - 1, a, m.len + 1, STICK); put(e[0], e[1], '@', RED); } }
+  for (let y = 0; y < 3; y++) for (let x = 0; x < 9 - y * 3; x++) { const wv = Math.sin(t * 5 - x * .8 + y); put(flag.q + x, flag.r + y + (wv > .6 && x > 3 ? 1 : 0), wv > 0 ? '~' : '=', x < 2 ? GOLD : RED); }
+  // mid and near snow fall in front of everything
+  for (const f of fl) { if (f.z === 1) put(f.x, f.y, '*', FL[1]); else if (f.z === 2) put(f.x, f.y, f.ph > 3 ? 'o' : '*', FL[2]); }
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  under.width = Math.ceil(W / 2); under.height = Math.ceil(H / 2); uctx.setTransform(.5, 0, 0, .5, 0, 0);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS; S = ROWS / 90;
+  dch = new Uint8Array(N); dco = new Uint16Array(N); sch = new Uint8Array(N); sco = new Uint16Array(N);
+  buckets = PAL.map(() => []);
+  chb = sch; cob = sco; build(); chb = dch; cob = dco;      // static layer is drawn once, copied every frame
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.set(sch); cob.set(sco);
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(under, 0, 0, W, H);
+  draw(t);
+  for (let p = 0; p < buckets.length; p++) buckets[p].length = 0;
+  for (let i = 0; i < N; i++) if (chb[i] > 32) buckets[cob[i]].push(i);
+  for (let p = 0; p < buckets.length; p++) { const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

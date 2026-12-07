@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Köpekbalığı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #010a1c; }
+  body { background: linear-gradient(180deg, #49b4de 0%, #1f86c2 7%, #0f66a6 22%, #094784 42%, #052c5c 64%, #02183a 84%, #010b1e 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A great white shark circling a diver's cage, in ASCII. The shark orbits the cage in depth: it sweeps past
+// in front, big and close (grey back with rippling light, white belly, gills, teeth, black eye, beating
+// tail), turns off screen and comes back behind the bars, smaller and hazed blue. The cage hangs on a chain
+// from the red hull of a boat at the surface, the diver's bubbles stream upward, sun shafts slant down and
+// two schools of fish split and scatter whenever the shark passes.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, order, cnt, last = 0;
+const PAL = [], CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+const rgb = (r, gg, b, a) => (PAL.push('rgba(' + (r | 0) + ',' + (gg | 0) + ',' + (b | 0) + ',' + (a === undefined ? 1 : a) + ')'), PAL.length - 1);
+const ramp = (n, a, b) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1); return rgb(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k); });
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const putc = (q, r, code, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = code; cob[i] = col; };
+const put = (q, r, ch, col) => putc(Math.round(q), Math.round(r), ch.charCodeAt(0), col);
+
+const SURF = [rgb(130, 205, 238, .6), rgb(195, 236, 250, .9), rgb(246, 253, 255, 1)];
+const RAY = [rgb(120, 200, 240, .2), rgb(150, 215, 245, .32), rgb(195, 234, 250, .46)];
+const PLK = [rgb(120, 175, 215, .28), rgb(170, 210, 235, .5)];
+const GF = ramp(6, [56, 76, 98], [200, 216, 224]), WF = ramp(4, [112, 142, 168], [244, 250, 253]), LITE = rgb(226, 242, 248);
+const GB = ramp(6, [26, 78, 124], [104, 166, 206]), WB = ramp(4, [70, 128, 172], [170, 214, 238]), LITEB = rgb(120, 176, 212);
+const TEETH = rgb(255, 255, 255), GILL = rgb(12, 22, 38), GILLB = rgb(12, 44, 80);
+const HULLC = [rgb(74, 20, 24), rgb(134, 36, 36), rgb(190, 60, 50), rgb(236, 128, 96)], BRASS = rgb(255, 214, 90);
+const STEEL = [rgb(96, 118, 140), rgb(166, 186, 200), rgb(228, 238, 243)], YEL = [rgb(196, 152, 30), rgb(255, 216, 72)];
+const SUIT = rgb(150, 166, 198), LENS = rgb(140, 242, 255), TANK = rgb(255, 204, 60), CHAIN = rgb(160, 176, 190, .85);
+const FISHC = [[rgb(220, 238, 247, .95), rgb(134, 176, 206, .8)], [rgb(255, 212, 104, .95), rgb(224, 152, 72, .8)]];
+const BUB = [rgb(150, 215, 245, .55), rgb(212, 243, 255, .9), rgb(255, 255, 255, 1)];
+const DIVER = ["   .---.", "  ( o-o )", "   '-=-'8", " \\ /###\\ /", "  \\|###|/", "   |###|", "   |/^\\|", "   || ||", "   || ||", "  _|| ||_", " /__| |__\\"];
+
+function prof(P) { const a = new Float32Array(257); let k = 0;
+  for (let i = 0; i <= 256; i++) { const s = i / 256; while (k < P.length - 2 && s > P[k + 1][0]) k++;
+    const p1 = P[k], p2 = P[k + 1], p0 = P[Math.max(0, k - 1)], p3 = P[Math.min(P.length - 1, k + 2)], dx = p2[0] - p1[0], u = (s - p1[0]) / dx;
+    const m1 = (p2[1] - p0[1]) / (p2[0] - p0[0]) * dx, m2 = (p3[1] - p1[1]) / (p3[0] - p1[0]) * dx, u2 = u * u, u3 = u2 * u;
+    a[i] = Math.max(0, (2 * u3 - 3 * u2 + 1) * p1[1] + (u3 - 2 * u2 + u) * m1 + (-2 * u3 + 3 * u2) * p2[1] + (u3 - u2) * m2); }
+  return a; }
+const smp = (a, s) => { s = clamp(s, 0, 1) * 256; const i = s | 0; return i >= 256 ? a[256] : a[i] + (a[i + 1] - a[i]) * (s - i); };
+// shark outline: u runs snout (0) to tail stock (1), heights in body lengths
+const TOP = prof([[0, .004], [.04, .046], [.12, .076], [.25, .096], [.4, .1], [.55, .085], [.7, .058], [.85, .03], [1, .017]]);
+const BOT = prof([[0, .004], [.05, .036], [.12, .074], [.25, .104], [.4, .11], [.55, .09], [.7, .055], [.85, .028], [1, .017]]);
+const DORSAL = [.355, -.088, .4, -.16, .445, -.228, .478, -.246, .481, -.2, .488, -.14, .515, -.08];
+const PECT = [.29, .07, .39, .085, .42, .16, .47, .262, .487, .28, .44, .245, .37, .175];
+const PELV = [.62, .058, .68, .052, .705, .104, .665, .098];
+const DORS2 = [.735, -.042, .775, -.078, .792, -.072, .797, -.036];
+const ANAL = [.775, .034, .808, .064, .825, .06, .83, .028];
+const CAUD = [.965, -.016, 1.03, -.11, 1.09, -.205, 1.118, -.222, 1.102, -.15, 1.062, -.05, 1.046, 0, 1.057, .034, 1.086, .104, 1.1, .168, 1.078, .156, 1.03, .084, .965, .016];
+const FINS = [DORSAL, PELV, DORS2, ANAL];
+function inP(P, x, y) { let k = false; for (let i = 0, j = P.length - 2; i < P.length; j = i, i += 2) { const yi = P[i + 1], yj = P[j + 1]; if ((yi > y) !== (yj > y) && x < (P[j] - P[i]) * (y - yi) / (yj - yi) + P[i]) k = !k; } return k; }
+
+let rays, plk, fish, bubbles, bi = 0, cgx, cgT, cgB, hullD, hullX, hullL, SL;
+const spX = new Float32Array(5), spY = new Float32Array(5); let spR = 0, spOn = 0;
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); order = new Int32Array(N); cnt = new Int32Array(PAL.length + 1);
+  cgx = Math.round(COLS * .5); cgT = Math.round(ROWS * .33); cgB = cgT + 26; SL = Math.min(COLS * .47, ROWS * 1.16);
+  hullD = Math.max(6, Math.round(ROWS * .085)); hullX = cgx + 10; hullL = Math.min(COLS * .27, 58);
+  rays = Array.from({ length: 7 }, (_, i) => ({ x: COLS * (.02 + i * .155 + Math.random() * .05), w: 3 + Math.random() * 5, ph: Math.random() * 6.3 }));
+  plk = Array.from({ length: 170 }, () => ({ x: Math.random() * COLS, y: 5 + Math.random() * (ROWS - 5), s: .02 + Math.random() * .05, ph: Math.random() * 6.3 }));
+  fish = []; for (let s = 0; s < 2; s++) for (let k = 0; k < 56; k++) fish.push({ x: COLS * (.22 + s * .56) + (Math.random() - .5) * 34, y: ROWS * (.46 + s * .34) + (Math.random() - .5) * 10, vx: Math.random() - .5, vy: (Math.random() - .5) * .3, s });
+  bubbles = Array.from({ length: 90 }, () => ({ l: 0, x: 0, y: 0, v: 0, ph: 0, z: 0 }));
+}
+
+function shark(t, th) {
+  const z = Math.sin(th), front = z > 0, dir = front ? -1 : 1, S = SL * (.8 + .2 * z), Le = S * Math.pow(Math.max(Math.abs(z), .22), .75);
+  const sx = cgx + COLS * .57 * Math.cos(th), syU = ROWS * (.54 + .115 * z + .012 * Math.sin(t * .23)) * ASP, ph = t * 2.3;
+  const G = front ? GF : GB, Wh = front ? WF : WB, lite = front ? LITE : LITEB, gill = front ? GILL : GILLB, kc = .72 + .28 * Math.cos(ph);
+  const sp = u => syU + S * .011 * Math.sin(ph - u * 4.2) * u;
+  const X = u => (sx + dir * (.5 - u) * Le) * CW, cu = u => 1 + (u - 1) * kc;
+  let i, q, r;
+  for (i = 0; i < 5; i++) { spX[i] = sx + dir * (.4 - i * .2) * Le; spY[i] = syU / ASP; } spR = S * .2; spOn = sx > -Le && sx < COLS + Le ? 1 : 0;
+  if (sx + Le * .7 < 0 || sx - Le * .7 > COLS) return;
+  // underlay: solid silhouette so the animal reads as one mass
+  ctx.fillStyle = front ? 'rgba(8,20,34,.94)' : 'rgba(6,30,58,.85)'; ctx.beginPath();
+  for (i = 0; i <= 40; i++) { const u = i / 40; ctx.lineTo(X(u), (sp(u) - S * smp(TOP, u)) * CW); }
+  for (i = 40; i >= 0; i--) { const u = i / 40; ctx.lineTo(X(u), (sp(u) + S * smp(BOT, u)) * CW); }
+  ctx.closePath(); ctx.fill();
+  for (const P of [DORSAL, PECT, PELV, DORS2, ANAL, CAUD]) { ctx.beginPath(); for (i = 0; i < P.length; i += 2) { const u = P === CAUD ? cu(P[i]) : P[i]; ctx.lineTo(X(u), (sp(Math.min(1, u)) + S * P[i + 1]) * CW); } ctx.closePath(); ctx.fill(); }
+
+  const q0 = Math.max(0, Math.floor(sx - Le * .66)), q1 = Math.min(COLS - 1, Math.ceil(sx + Le * .66)), r0 = Math.max(0, Math.floor((syU - S * .27) / ASP)), r1 = Math.min(ROWS - 1, Math.ceil((syU + S * .31) / ASP));
+  const du = 1 / Le, gillOn = Le > SL * .55;
+  for (q = q0; q <= q1; q++) { const u = .5 - dir * (q + .5 - sx) / Le; if (u < -.01 || u > 1.14) continue;
+    const yc = sp(Math.min(1, u)), ht = S * smp(TOP, u), hb = S * smp(BOT, u), lx = Math.round(u * S);
+    for (r = r0; r <= r1; r++) { const yu = (r + .5) * ASP, w = (yu - yc) / S, h = hash(lx, r - Math.round(syU / ASP)); let ch = 0, col = 0;
+      const inB = u >= 0 && u <= 1 && yu >= yc - ht && yu <= yc + hb;
+      if (u > .27 && u < .5 && w > .06 && inP(PECT, u, w)) { const e = !inP(PECT, u, w - ASP / S); ch = e ? '=' : h < .5 ? '#' : '%'; col = G[e ? 4 : w > .2 ? 1 : h < .5 ? 3 : 2]; }
+      else if (inB) { const v = yu < yc ? (yu - yc) / ht : (yu - yc) / hb, rv = ASP / (S * (yu < yc ? smp(TOP, u) : smp(BOT, u)));
+        const vl = .16 + .1 * Math.sin(u * 19 + 1) + .06 * Math.sin(u * 47), gk = (u - .205) / .017;
+        const vmo = .34 + (u - .03) * 2.2;
+        if (front && u > .03 && u < .15 && v >= vmo && v < vmo + rv * 1.05) ch = ' ';                                          // the mouth, a dark slit
+        else if (u > .04 && u < .14 && v >= vmo - rv * 1.05 && v < vmo) { ch = (lx & 1) ? 'V' : 'v'; col = TEETH; }       // upper teeth
+        else if (gillOn && gk >= 0 && gk < 5 && gk - Math.floor(gk) < du / .017 && v > -.22 && v < .42) { ch = dir > 0 ? '(' : ')'; col = gill; }
+        else if (v < -1 + rv * 1.05) { ch = '='; col = lite; }
+        else if (v < vl) { const cau = front && v < .05 && Math.sin(u * 46 + w * 70 + t * 1.6) * Math.sin(u * 19 - t * 1.1 + 2) > .42;
+          const li = clamp(.86 - (v + 1) * .42 + (h - .5) * .2 + (cau ? .2 : 0), 0, .999); ch = h < .1 ? '@' : h < .5 ? '#' : h < .82 ? '%' : '&'; col = G[Math.floor(li * 6)]; }
+        else { const li = clamp(1 - (v - vl) / (1 - vl) * .8 + (h - .5) * .15, 0, .999); ch = v > 1 - rv * 1.05 ? '=' : h < .5 ? '#' : h < .8 ? '%' : '@'; col = Wh[Math.floor(li * 4)]; }
+      } else if (u > .95) { const uc = 1 + (u - 1) / kc; if (uc < 1.13 && inP(CAUD, uc, w)) { const e = !inP(CAUD, uc - .012, w); ch = e ? '#' : h < .5 ? '%' : '#'; col = G[e ? 4 : h < .5 ? 2 : 3]; } }
+      else if (u > .34 && u < .84) { for (let f = 0; f < 4; f++) if (inP(FINS[f], u, w)) { const e = f === 0 && !inP(DORSAL, u - .012, w + .004); ch = e ? '#' : h < .5 ? '%' : '#'; col = G[e ? 4 : f === 0 ? (h < .5 ? 3 : 2) : 2]; break; } }
+      if (ch) putc(q, r, ch === ' ' ? 32 : ch.charCodeAt(0), col); } }
+  // the black eye: two empty cells over the dark underlay
+  const eq = Math.round(sx + dir * (.5 - .088) * Le - .5), er = Math.round((sp(.088) - .2 * S * smp(TOP, .088)) / ASP - .5);
+  putc(eq, er, 32, 0); if (Le > SL * .5) putc(eq + dir, er, 32, 0);
+}
+
+function cage(t) {
+  const x0 = cgx - 15, x1 = cgx + 15, dq = cgx - 5, dr = cgT + 6;
+  // chain and bridle from the hull
+  for (let r = hullD - 1; r < cgT - 5; r++) putc(cgx, r, r & 1 ? 56 : 58, CHAIN);
+  for (let k = 0; k < 5; k++) { putc(cgx - 1 - k * 3, cgT - 5 + k, 47, CHAIN); putc(cgx + 1 + k * 3, cgT - 5 + k, 92, CHAIN); if (k < 4) for (let j = 2; j <= 3; j++) { putc(cgx - j - k * 3, cgT - 5 + k, 95, CHAIN); putc(cgx + j + k * 3, cgT - 5 + k, 95, CHAIN); } }
+  ctx.fillStyle = 'rgba(3,18,38,.3)'; ctx.fillRect(x0 * CW, cgT * CH, 31 * CW, (cgB - cgT + 1) * CH);
+  ctx.fillStyle = 'rgba(5,12,24,.6)'; ctx.fillRect((dq + 3) * CW, (dr + 3) * CH, 5 * CW, 6.4 * CH); ctx.beginPath(); ctx.ellipse((dq + 5.5) * CW, (dr + 1.6) * CH, 3.6 * CW, 1.7 * CH, 0, 0, 6.2832); ctx.fill();
+  // the diver, holding on inside
+  for (let y = 0; y < DIVER.length; y++) { const ln = DIVER[y]; for (let i = 0; i < ln.length; i++) { const ch = ln[i]; if (ch === ' ') continue;
+    putc(dq + i, dr + y, ch.charCodeAt(0), ch === 'o' ? LENS : ch === '#' ? TANK : ch === '8' ? STEEL[2] : y >= 9 ? YEL[1] : SUIT); } }
+  // bars, frames, a viewing window, yellow floats on top
+  for (let r = cgT; r <= cgB; r++) for (let q = x0; q <= x1; q++) { const k = q - x0, win = r > cgT + 4 && r < cgT + 12 && k > 8 && k < 22;
+    if (r <= cgT + 1 || r >= cgB - 1) putc(q, r, k % 3 === 0 ? 35 : 61, STEEL[r === cgT || r === cgB - 1 ? 2 : 1]);
+    else if ((r === cgT + 4 || r === cgT + 12) && k >= 8 && k <= 22) putc(q, r, 61, STEEL[2]);
+    else if (k % 3 === 0 && !win) putc(q, r, 124, STEEL[k % 6 === 0 || k === 30 ? 2 : 1]);
+    else if (r === cgT + 17 && k % 3) putc(q, r, 45, STEEL[0]); }
+  for (let s = 0; s < 2; s++) for (let i = 0; i < 9; i++) { const q = s ? x1 - 9 + i : x0 + 1 + i; putc(q, cgT - 1, i === 0 ? 40 : i === 8 ? 41 : 35, YEL[1]); putc(q, cgT - 2, i === 0 || i === 8 ? 32 : 95, YEL[0]); }
+}
+
+function hull(t) {
+  const dep = x => hullD * Math.pow(1 - Math.pow(Math.abs(x), x < 0 ? 4.5 : 2.3), .55);
+  ctx.fillStyle = 'rgba(20,6,10,.93)'; ctx.beginPath(); ctx.moveTo((hullX - hullL) * CW, 0);
+  for (let i = 0; i <= 30; i++) { const x = -1 + i / 15; ctx.lineTo((hullX + x * hullL) * CW, dep(x) * CH); } ctx.lineTo((hullX + hullL) * CW, 0); ctx.fill();
+  for (let q = Math.floor(hullX - hullL); q <= hullX + hullL; q++) { const x = (q + .5 - hullX) / hullL; if (Math.abs(x) >= 1) continue; const d = dep(x);
+    for (let r = 0; r + .5 < d; r++) { const bot = r + 1.5 >= d, h = hash(q, r); putc(q, r, bot ? 61 : r & 1 ? 35 : h < .2 ? 37 : 61, bot ? HULLC[3] : HULLC[r < 1 ? 2 : r & 1 ? 1 : h < .5 ? 1 : 0]); } }
+  // rudder and a slowly turning propeller at the stern
+  const rq = Math.round(hullX - hullL * .9), k = Math.floor(t * 3) % 4;
+  for (let r = hullD - 2; r <= hullD + 2; r++) { putc(rq, r, 35, HULLC[1]); putc(rq + 1, r, 124, HULLC[2]); }
+  putc(rq + 5, hullD, 61, STEEL[1]); putc(rq + 4, hullD, 61, STEEL[1]); putc(rq + 3, hullD, "|/-\\".charCodeAt(k), BRASS); putc(rq + 3, hullD - 1, k & 1 ? 39 : 124, BRASS); putc(rq + 3, hullD + 1, k & 1 ? 46 : 124, BRASS);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000; let i, q, r;
+  chb.fill(0); ctx.clearRect(0, 0, W, H);
+  const th = 1.15 + t * .12, zf = Math.sin(th) > 0;
+
+  // sun shafts: soft painted wedges plus drifting character dust inside them
+  const rayLen = ROWS * .86;
+  for (const ry of rays) { const str = .55 + .45 * Math.sin(t * .27 + ry.ph), sway = Math.sin(t * .15 + ry.ph) * 5, x0 = (ry.x + sway) * CW, w0 = ry.w * CW;
+    const gr = ctx.createLinearGradient(0, 0, 0, rayLen * CH); gr.addColorStop(0, 'rgba(170,230,255,' + (.2 * str).toFixed(3) + ')'); gr.addColorStop(1, 'rgba(120,200,255,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(x0 - w0, 0); ctx.lineTo(x0 + w0, 0); ctx.lineTo(x0 + rayLen * .34 * CW + w0 * 2.8, rayLen * CH); ctx.lineTo(x0 + rayLen * .34 * CW - w0 * 2.8, rayLen * CH); ctx.fill();
+    for (r = 3; r < rayLen; r++) { const f = r / rayLen, cx = ry.x + sway + r * .34, w = ry.w * (1 + f * 1.8);
+      for (q = Math.floor(cx - w); q <= cx + w; q++) { const I = str * (1 - Math.abs(q - cx) / (w + .5)) * Math.pow(1 - f, 1.2);
+        if (I > .06 && hash(q, r + Math.floor(t * 1.5)) < I * .8) putc(q, r, I > .5 ? 124 : I > .26 ? 58 : 46, RAY[Math.min(2, Math.floor(I * 4))]); } } }
+  for (const s of plk) { s.x += s.s * .6 + Math.sin(t * .4 + s.ph) * .02; s.y += Math.sin(t * .3 + s.ph) * .01; if (s.x > COLS) s.x = 0; put(s.x, s.y, s.s > .05 ? ',' : '.', PLK[s.s > .045 ? 1 : 0]); }
+
+  if (!zf) shark(t, th);
+  cage(t);
+  if (zf) shark(t, th);
+
+  // fish: two schools that flock, and split around the shark
+  for (const f of fish) {
+    let ax = 0, ay = 0, cx = 0, cy = 0, vx = 0, vy = 0, n = 0;
+    for (const o of fish) { if (o === f || o.s !== f.s) continue; const dx = o.x - f.x, dy = (o.y - f.y) * ASP, d2 = dx * dx + dy * dy;
+      if (d2 < 150) { cx += o.x; cy += o.y; vx += o.vx; vy += o.vy; n++; if (d2 < 11) { ax -= dx / (d2 + .5) * .22; ay -= dy / (d2 + .5) * .22 / ASP; } } }
+    if (n) { ax += (cx / n - f.x) * .0014 + (vx / n - f.vx) * .06; ay += (cy / n - f.y) * .0014 + (vy / n - f.vy) * .06; }
+    const tx = COLS * (.5 + .36 * Math.sin(t * .07 + f.s * 3.1)), ty = ROWS * (.56 + .16 * Math.sin(t * .11 + f.s * 2.2));
+    ax += (tx - f.x) * .0006; ay += (ty - f.y) * .001; let scare = 0;
+    if (spOn) for (i = 0; i < 5; i++) { const dx = f.x - spX[i], dy = (f.y - spY[i]) * ASP, d2 = dx * dx + dy * dy, R = spR * 1.25; if (d2 < R * R) { const d = Math.sqrt(d2) + .5, k = 1 - d / R; ax += dx / d * .1 * k; ay += (dy >= 0 ? 1 : -1) * .1 * k + dy / d * .05 * k; scare = 1; } }
+    f.vx += ax; f.vy += ay;
+    const sp = Math.hypot(f.vx, f.vy * ASP), mxs = scare ? 1.3 : .7, mn = .3;
+    if (sp > mxs) { f.vx *= mxs / sp; f.vy *= mxs / sp; } else if (sp < mn) { f.vx *= mn / sp; f.vy *= mn / sp; }
+    f.x += f.vx; f.y += f.vy;
+    if (f.y < hullD + 5) f.vy += .06; if (f.y > ROWS * .86) f.vy -= .05;
+    if (f.x < -10) f.x = COLS + 9; if (f.x > COLS + 10) f.x = -9;
+    const dir = f.vx >= 0 ? 1 : -1, P = FISHC[f.s], fx = Math.round(f.x), fy = Math.round(f.y);
+    putc(fx, fy, dir > 0 ? 62 : 60, P[0]); putc(fx - dir, fy, f.s ? 61 : dir > 0 ? 60 : 62, P[1]); if (f.s === 0) putc(fx - dir * 2, fy, dir > 0 ? 62 : 60, P[1]);
+  }
+  // the diver's bubbles: a steady stream from the regulator, with a bigger burst now and then
+  const burst = Math.sin(t * .9) > .55;
+  if (Math.random() < (burst ? .95 : .45)) { const b = bubbles[bi = (bi + 1) % bubbles.length]; b.x = cgx + 3.5 + (Math.random() - .5) * (burst ? 3 : 1); b.y = cgT + 8; b.v = .22 + Math.random() * .25; b.ph = Math.random() * 6.3; b.z = Math.random(); b.l = 1; }
+  for (const b of bubbles) { if (!b.l) continue; b.y -= b.v * (1 + (cgT + 8 - b.y) * .012); b.x += Math.sin(t * 2.6 + b.ph) * .16 + .03; if (b.y < hullD + (Math.abs(b.x - hullX) < hullL * .8 ? 0 : -hullD + 3)) { b.l = 0; continue; }
+    const up = (cgT + 8 - b.y) / (cgT + 8), sz = up * 1.6 + b.z; put(b.x, b.y, sz > 1.7 ? 'O' : sz > 1.1 ? 'o' : sz > .6 ? 'o' : '.', BUB[sz > 1.5 ? 2 : sz > .7 ? 1 : 0]); if (sz > 2.1) { put(b.x - 1, b.y, '(', BUB[1]); put(b.x + 1, b.y, ')', BUB[1]); } }
+
+  // the surface seen from below, then the boat's hull
+  for (r = 0; r < 4; r++) for (q = 0; q < COLS; q++) { const s = Math.sin(q * .17 + t * 1.2 + r * 1.3) + Math.sin(q * .06 - t * .8 + r * .7) + Math.sin(q * .31 + t * .5) * .5;
+    if (s > .9 - r * .1) putc(q, r, r === 0 ? 61 : s > 1.5 ? 126 : 45, SURF[r === 0 ? 2 : s > 1.5 ? 2 : s > 1.2 ? 1 : 0]); else if (r === 0) putc(q, r, 126, SURF[1]); }
+  hull(t);
+
+  const n = PAL.length; cnt.fill(0);
+  for (i = 0; i < N; i++) if (chb[i] > 32) cnt[cob[i] + 1]++;
+  for (i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+  for (i = 0; i < N; i++) if (chb[i] > 32) order[cnt[cob[i]]++] = i;
+  let k2 = 0;
+  for (let p = 0; p < n; p++) { const e = cnt[p]; if (e > k2) { ctx.fillStyle = PAL[p]; for (; k2 < e; k2++) { i = order[k2]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

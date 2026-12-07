@@ -1,0 +1,251 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Mantar Ormanı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03060c; }
+  body { background: linear-gradient(180deg, #03050d 0%, #071426 22%, #0c2238 44%, #0a2030 58%, #061520 72%, #040c14 86%, #02060a 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.9) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// An enchanted forest at night, in ASCII: giant bioluminescent mushrooms pulse in teal, violet and pink
+// and shed drifting spores; a stag stands in the moonlit clearing, lowering its antlered head to the
+// stream and lifting it again; moonbeams slant through the canopy, fireflies blink, mist drifts between
+// the trunks and a small stream carries the glow toward the viewer between two huge framing trees.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bg = document.createElement('canvas'), bgx = bg.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, sbg, strm, bang, gy, shrooms, minis, flies, moonQ, moonR, stagQ, sr0, mask, MW, MH;
+
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const ramp = (r, g, b) => [.2, .36, .54, .74, .92].map(k => P(Math.round(r * k), Math.round(g * k), Math.round(b * k))).concat([P(Math.round(r + (255 - r) * .55), Math.round(g + (255 - g) * .55), Math.round(b + (255 - b) * .55))]);
+const HUES = [ramp(40, 240, 205), ramp(176, 96, 255), ramp(255, 96, 196)], HRGB = ['40,240,205', '176,96,255', '255,96,196'];
+const LIME = [P(120, 170, 60, .7), P(190, 245, 100), P(240, 255, 190)];
+const STAR = [P(170, 195, 240, .5), P(225, 238, 255, .9)], MOON = [P(250, 253, 255), P(214, 230, 250), P(168, 196, 232), P(120, 156, 200, .7)];
+const FART = [P(56, 92, 126, .55), P(40, 70, 100, .5)], MIDT = [P(34, 62, 84), P(22, 42, 60), P(60, 104, 124)];
+const NEAR = [P(26, 40, 56), P(16, 26, 38), P(44, 70, 86)], RIMT = P(40, 190, 170), RIMV = P(130, 84, 210);
+const LEAF = [P(14, 40, 46), P(22, 62, 62), P(40, 96, 88), P(120, 172, 190)], VINE = P(30, 80, 72);
+const GRD = [P(24, 60, 62), P(40, 96, 90), P(70, 140, 118), P(120, 190, 160)], ROCKC = [P(60, 80, 100), P(110, 140, 160)];
+const MIST = [P(110, 160, 200, .16), P(140, 190, 225, .28)], DUST = [P(170, 205, 240, .3), P(215, 235, 255, .6)];
+const WATER = [P(30, 70, 110, .8), P(60, 120, 160, .85), P(150, 200, 235), P(235, 248, 255)];
+const STAGC = [P(34, 44, 70), P(196, 220, 255), P(70, 210, 195), P(120, 150, 190)], ANT = [P(236, 243, 255), P(120, 144, 184)], EYE = P(200, 255, 245);
+const BK = PAL.map(() => []);
+const SOLID = [null, [10, 20, 32, 255], [8, 25, 29, 255], [4, 7, 12, 255], [4, 11, 13, 255], [10, 30, 50, 255]];   // mid trunk, ground, near trunk, canopy
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const S = (q, r, ch, col, k) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; sch[i] = ch; sco[i] = col; sbg[i] = k; };
+const lv = (h, x) => h[x < 0 ? 0 : x > 5 ? 5 : x | 0];
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); sbg = new Uint8Array(N);
+  strm = new Uint8Array(N); bang = new Float32Array(N);
+  const C = COLS; seed = 1234;
+  moonQ = Math.round(C * 0.66); moonR = Math.round(ROWS * 0.2); stagQ = Math.round(C * 0.61);
+  gy = new Int16Array(C);
+  for (let q = 0; q < C; q++) { const d = (q - stagQ) / (C * 0.09); gy[q] = Math.round(ROWS * 0.71 + Math.sin(q * 0.05) * 1.4 + Math.sin(q * 0.13 + 2) * 0.8 - 2.6 * Math.exp(-d * d)); }
+  const G = q => gy[Math.max(0, Math.min(C - 1, Math.round(q)))];
+  shrooms = [[0.115, 8, 12, 2], [0.19, 21, 26, 0], [0.335, 11, 16, 1], [0.845, 17, 25, 1], [0.745, 9, 11, 0], [0.475, 5, 6, 2], [0.945, 7, 9, 0]]
+    .map(([f, R, h, hue], k) => { const s = Math.min(1.15, C / 206), q = Math.round(f * C); return { q, R: R * s, h: Math.round(h * s), hue, g: G(q), ph: k * 2.1, w: 0.7 + (k % 3) * 0.22, bend: (k % 2 ? 1 : -1) }; });
+
+  // stars and moon in the canopy gap
+  for (let k = 0; k < 90; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * ROWS * 0.45); S(q, r, rnd() < 0.7 ? '.' : '+', STAR[rnd() < 0.25 ? 1 : 0], 0); }
+  const MRq = 8;
+  for (let y = -6; y <= 6; y++) for (let x = -MRq; x <= MRq; x++) { const d = Math.hypot(x, y * ASP) / MRq; if (d > 1) continue;
+    const cr = hash(Math.floor((x + 20) / 3), Math.floor((y + 20) / 2)) < 0.22; S(moonQ + x, moonR + y, d > 0.9 ? '*' : cr ? 'o' : d > 0.6 ? '#' : '@', MOON[d > 0.9 ? 2 : cr ? 2 : d > 0.6 ? 1 : 0], 0); }
+  // far then mid trunks
+  for (let k = 0; k < 16; k++) { const q = Math.floor((k + rnd()) / 16 * C), w = 1 + Math.floor(rnd() * 2); for (let r = 0; r < G(q); r++) for (let x = 0; x < w; x++) S(q + x, r, hash(q + x, r) < 0.3 ? ':' : '|', FART[x ? 1 : 0], 0); }
+  for (const f of [0.13, 0.275, 0.375, 0.44, 0.735, 0.8, 0.9]) { const q0 = Math.round(f * C + rnd() * 4), w = 3 + Math.floor(rnd() * 4);
+    for (let r = 0; r < G(q0) + 2; r++) { const fl = Math.max(0, r - G(q0) + 5) * 0.5, lean = Math.round(Math.sin(r * 0.05 + f * 20) * 1.5);
+      for (let x = -Math.floor(fl); x < w + fl; x++) { const h = hash(q0 + x, r * 3); S(q0 + x + lean, r, x <= 0 ? '(' : x >= w - 1 ? ')' : h < 0.25 ? ':' : h < 0.4 ? '{' : '|', x >= w - 2 ? MIDT[2] : h < 0.5 ? MIDT[0] : MIDT[1], 1); } } }
+  // ground with grass, tinted near the mushrooms
+  for (let q = 0; q < C; q++) for (let r = gy[q]; r < ROWS; r++) {
+    const d = r - gy[q], h = hash(q, r); let col = GRD[d === 0 ? 3 : d < 3 ? (h < 0.5 ? 2 : 1) : h < 0.12 ? 2 : h < 0.5 ? 1 : 0], best = 0, bh = 0;
+    for (const m of shrooms) { const dx = (q - m.q) / (m.R * 1.7), dy = (r - m.g) / 10, I = Math.exp(-dx * dx - dy * dy); if (I > best) { best = I; bh = m.hue; } }
+    if (best > 0.12 && h < best * 1.6) col = lv(HUES[bh], 0.6 + best * 3.4);
+    S(q, r, d === 0 ? (h < 0.3 ? "\"" : h < 0.55 ? "v" : h < 0.8 ? "w" : "W") : h < 0.16 ? "\"" : h < 0.36 ? "," : h < 0.52 ? "v" : h < 0.66 ? "`" : h < 0.8 ? ";" : h < 0.86 ? "w" : undefined, col, 2);
+    if (d === 0 && h > 0.86) S(q, r - 1, h > 0.93 ? '|' : '\'', GRD[2], 0);
+  }
+  // stream: narrow in the distance, widening as it winds toward the lower left
+  sr0 = Math.round(ROWS * 0.71) - 1;
+  for (let r = sr0; r < ROWS; r++) { const u = (r - sr0) / (ROWS - sr0), cx = C * 0.47 - (r - sr0) * 0.85 * (C / 206) + Math.sin(r * 0.27) * 3, hw = 1.4 + Math.pow(u, 1.3) * C * 0.085;
+    for (let q = Math.round(cx - hw); q <= Math.round(cx + hw); q++) { if (q < 0 || q >= C || r < gy[q]) continue; const i = r * C + q, e = Math.abs(q - cx) / hw;
+      strm[i] = 1 + Math.min(200, Math.round(e * 100)); sch[i] = undefined; sbg[i] = 5;
+      if (e > 0.86 && hash(q, r) < 0.3) { strm[i] = 0; S(q, r, hash(q, r) < 0.12 ? 'O' : 'o', ROCKC[hash(r, q) < 0.4 ? 1 : 0], 2); } } }
+  // canopy across the top, open around the moon
+  for (let q = 0; q < C; q++) { const f = q / C, hh = 5 + Math.sin(q * 0.06) * 2.5 + Math.sin(q * 0.19 + 1) * 1.8 + Math.pow(Math.abs(f - 0.62), 1.4) * ROWS * 0.4;
+    for (let r = 0; r < hh + hash(q, 77) * 3; r++) { const h = hash(q * 1.7, r * 2.3), edge = r > hh - 2;
+      if (edge && h < 0.35) continue; S(q, r, h < 0.2 ? '&' : h < 0.4 ? '%' : h < 0.6 ? '@' : h < 0.8 ? '#' : '*', edge ? (h > 0.7 ? LEAF[3] : LEAF[2]) : h < 0.55 ? LEAF[0] : LEAF[1], 4); }
+    if (hash(q, 5) < 0.09) { const len = 3 + Math.floor(hash(q, 6) * 11); for (let y = 0; y < len; y++) S(q, Math.floor(hh) + y, y === len - 1 ? '\'' : hash(q, y) < 0.3 ? ':' : '|', VINE, 0); } }
+  // two huge framing trunks with flared roots; inner edges catch the mushroom light
+  for (let r = 0; r < ROWS; r++) { const fl = Math.pow(Math.max(0, r - ROWS * 0.74), 1.45) * 0.55;
+    const wl = Math.round(C * 0.072 + Math.sin(r * 0.21) * 1.2 + Math.sin(r * 0.07) * 1.5 + fl), wr = Math.round(C * 0.06 + Math.sin(r * 0.17 + 2) * 1.3 + Math.sin(r * 0.06 + 1) * 1.6 + fl * 0.9);
+    for (let x = 0; x <= wl; x++) { const h = hash(x * 0.7, r * 1.3), e = wl - x; S(x, r, e === 0 ? ")" : h < 0.1 ? "(" : h < 0.18 ? "{" : h < 0.26 ? ":" : h < 0.3 ? "}" : h < 0.5 ? "|" : " ", e === 0 ? RIMT : e < 4 && h < 0.5 - e * 0.1 ? RIMT : h < 0.4 ? NEAR[0] : h > 0.9 ? NEAR[2] : NEAR[1], 3); }
+    for (let x = 0; x <= wr; x++) { const h = hash(x * 0.7 + 50, r * 1.3), e = wr - x; S(C - 1 - x, r, e === 0 ? "(" : h < 0.1 ? ")" : h < 0.18 ? "}" : h < 0.26 ? ":" : h < 0.3 ? "{" : h < 0.5 ? "|" : " ", e === 0 ? RIMV : e < 4 && h < 0.5 - e * 0.1 ? RIMV : h < 0.4 ? NEAR[0] : h > 0.9 ? NEAR[2] : NEAR[1], 3); } }
+
+  bg.width = C; bg.height = ROWS;
+  const im = bgx.createImageData(C, ROWS);
+  for (let i = 0; i < N; i++) { const s = SOLID[sbg[i]]; if (!s) continue; im.data[i * 4] = s[0]; im.data[i * 4 + 1] = s[1]; im.data[i * 4 + 2] = s[2]; im.data[i * 4 + 3] = s[3]; }
+  bgx.putImageData(im, 0, 0);
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < C; q++) bang[r * C + q] = Math.atan2((r - moonR) * ASP, q - moonQ);
+
+  // little glowing mushrooms on the ground and bracket fungi on the big trunks
+  minis = [];
+  for (let k = 0; k < 26; k++) { const q = Math.floor(C * (0.1 + rnd() * 0.82)), r = G(q) + Math.floor(rnd() * rnd() * (ROWS - G(q)) * 0.8); if (strm[r * C + q] || strm[r * C + q + 1] || strm[r * C + q - 1]) continue; minis.push({ q, r, hue: Math.floor(rnd() * 3), ph: rnd() * 6.3, big: rnd() < 0.4 }); }
+  for (let k = 0; k < 9; k++) { const left = k % 2 === 0, r = Math.round(ROWS * (0.2 + k * 0.07)); let q = left ? 0 : C - 1; while (sbg[r * C + q] === 3) q += left ? 1 : -1; minis.push({ q, r, hue: left ? (k % 4 ? 0 : 2) : 1, ph: rnd() * 6.3, shelf: left ? 1 : -1 }); }
+  flies = Array.from({ length: 46 }, () => ({ x: C * (0.08 + rnd() * 0.84), y: ROWS * (0.3 + rnd() * 0.55), ax: 3 + rnd() * 10, ay: 1.5 + rnd() * 4, wx: 0.2 + rnd() * 0.5, wy: 0.25 + rnd() * 0.5, ph: rnd() * 6.3, bw: 1 + rnd() * 2 }));
+  MW = 64; MH = 36; mask = new Uint8Array(MW * MH);
+}
+
+// --- giant mushroom ---------------------------------------------------------------------------------
+const CAPCH = [":", "=", "+", "%", "#", "@"];
+function shroom(m, t) {
+  const H = HUES[m.hue], p = 0.56 + 0.44 * Math.sin(t * m.w + m.ph), R = m.R, Ry = Math.max(2, Math.round(R * 0.66 / ASP)), capB = m.g - m.h;
+  const cxTop = m.q + Math.round(Math.sin(m.h * 0.12 + m.ph) * R * 0.1 * m.bend);
+  // stem, lit from above by the gills
+  const ws = Math.max(0.5, R * 0.14);
+  for (let y = 0; y <= m.h + 1; y++) { const r = capB + y, u = y / m.h, off = Math.sin((m.h - y) * 0.12 + m.ph) * R * 0.1 * m.bend, hw = Math.round(ws * (1 + Math.pow(u, 3) * 0.9) - 0.2), cq = Math.round(m.q + off);
+    const L = p * (4.6 * Math.exp(-y / (m.h * 0.45)) + 0.6) + 0.9, ring = y === Math.round(m.h * 0.3) && R > 7;
+    for (let x = -hw - (ring ? 1 : 0); x <= hw + (ring ? 1 : 0); x++) put(cq + x, r, ring ? '=' : x === -hw && hw ? '(' : x === hw && hw ? ')' : hash(x, y) < 0.3 ? ':' : '|', lv(H, L + (ring ? 1 : 0) - (x === hw ? 0.8 : 0))); }
+  // gills
+  for (let y = 0; y < (R > 7 ? 2 : 1); y++) { const w = Math.round(R * (y ? 0.5 : 0.84)); for (let x = -w; x <= w; x++) put(cxTop + x, capB + 1 - (R > 7 ? 1 - y : 0), x < -w * 0.25 ? '\\' : x > w * 0.25 ? '/' : '|', lv(H, p * 4.4 + 1.2 - y * 0.8 + hash(x, y) * 0.8)); }
+  // cap: glowing rim and underside, darker crown with bright spots
+  const cb = capB - (R > 7 ? 1 : 0);
+  for (let y = 0; y <= Ry; y++) { const w = y === 0 ? Math.round(R - 1) : Math.max(Math.round(R * 0.28), Math.round(R * Math.sqrt(1 - (y / Ry) * (y / Ry)))), r = cb - y, ny = y / Ry;
+    for (let x = -w; x <= w; x++) { const nx = x / (w + 0.01), rim = Math.max(Math.pow(Math.abs(nx), 5), Math.pow(1 - ny, 3) * 0.75), e = Math.abs(x) === w;
+      const spot = !e && y > 0 && hash(Math.floor((x + 200) / 3), Math.floor(y / 2) + m.q) < 0.24;
+      const L = p * (2.1 + 3.2 * rim) + 1.1 + (spot ? 1.6 + p : 0) + (hash(x, y) - 0.5) * 0.7;
+      put(cxTop + x, r, y === Ry ? '_' : e ? (x < 0 ? '(' : ')') : spot ? (hash(x, y) < 0.5 ? 'O' : 'o') : CAPCH[L < 0 ? 0 : L > 5 ? 5 : L | 0], lv(H, e || y === Ry ? p * 3.5 + 2 : L)); } }
+  // spores drifting up from the cap
+  const ns = Math.round(6 + R * 0.7);
+  for (let k = 0; k < ns; k++) { const sp = 0.035 + hash(k, m.q) * 0.03, age = (t * sp + hash(k, 3 + m.q)) % 1;
+    const q = Math.round(cxTop + (hash(k, 9) - 0.5) * 2.2 * R + Math.sin(age * 9 + k) * 3 + age * 6), r = Math.round(cb - Ry * 0.6 - age * (16 + hash(k, 4) * 22));
+    if (r > 1 && sbg[r * COLS + q] !== 3) put(q, r, age < 0.25 ? '*' : age < 0.6 ? (Math.sin(t * 3 + k) > 0 ? '+' : '.') : age < 0.85 ? '.' : '\'', lv(H, (1 - age) * 4.5 + 1 + Math.sin(t * 2 + k))); }
+  // soft light under the characters
+  const x = (cxTop + 0.5) * CW, y = (cb + 1) * CH, rr = R * CW * 2.3;
+  let gr = ctx.createRadialGradient(x, y, 0, x, y, rr); gr.addColorStop(0, `rgba(${HRGB[m.hue]},${(0.1 + 0.26 * p).toFixed(3)})`); gr.addColorStop(1, `rgba(${HRGB[m.hue]},0)`);
+  ctx.fillStyle = gr; ctx.fillRect(x - rr, y - rr, rr * 2, rr * 2);
+  ctx.fillStyle = `rgba(${HRGB[m.hue]},${(0.1 + 0.12 * p).toFixed(3)})`; ctx.beginPath(); ctx.ellipse(x, y, R * CW, (Ry + 0.6) * CH, 0, Math.PI, Math.PI * 2); ctx.fill();
+}
+
+// --- stag: capsules rasterised into a small mask, then rim-lit by the moon (top/right) and the glow (below)
+const caps = new Float32Array(20 * 5); let capN = 0;
+const cap = (x1, y1, x2, y2, r) => { caps[capN * 5] = x1; caps[capN * 5 + 1] = y1; caps[capN * 5 + 2] = x2; caps[capN * 5 + 3] = y2; caps[capN * 5 + 4] = r; capN++; };
+function line(x1, y1, x2, y2, col) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = a > 1.25 && a < 1.9 ? '|' : a < 0.35 || a > 2.8 ? '_' : sl ? '/' : '\\';
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+function stag(t) {
+  const s = Math.min(1.7, COLS / 158), ox = (stagQ + 0.5) * CW, oy = gy[stagQ] * CH + 4;
+  // head pose: 0 lowered to the water, 1 raised and alert
+  const cyc = (t % 17) / 17, e = cyc < 0.3 ? 0 : cyc < 0.38 ? (cyc - 0.3) / 0.08 : cyc < 0.86 ? 1 : 1 - (cyc - 0.86) / 0.14, a = e * e * (3 - 2 * e) + (e === 1 ? Math.sin(t * 0.9) * 0.03 : Math.sin(t * 2.2) * 0.04 * (1 - e));
+  capN = 0;
+  cap(-28, -104, 32, -104, 21); cap(-40, -102, -34, -98, 26); cap(38, -104, 40, -100, 23);
+  cap(-46, -84, -48, -42, 5.5); cap(-48, -42, -47, 0, 3.6); cap(-32, -82, -29, -42, 5); cap(-29, -42, -31, 0, 3.4);
+  cap(50, -92, 62, -50, 7); cap(62, -50, 55, 0, 3.8); cap(36, -88, 46, -48, 6); cap(46, -48, 40, 0, 3.5);
+  cap(64, -118, 71, -108 + Math.sin(t * 1.3) * 3, 4.5);
+  const th = (143 + 104.5 * a) * Math.PI / 180, nx = Math.cos(th), ny = Math.sin(th), nl = 1, n0x = -52, n0y = -116;
+  const hx = n0x + nx / nl * 50, hy = n0y + ny / nl * 50; cap(n0x + 6, n0y + 8, hx, hy, 13); cap(n0x + 14, n0y + 4, n0x + nx * 22, n0y + ny * 22, 16);
+  const ph = (120 + 46 * a) * Math.PI / 180, fx = Math.cos(ph), fy = Math.sin(ph), ux = -fy, uy = fx;
+  cap(hx, hy, hx + fx * 16, hy + fy * 16, 9.5); cap(hx + fx * 16, hy + fy * 16, hx + fx * 31, hy + fy * 31, 5.5);
+  cap(hx - fx * 4 + ux * 8, hy - fy * 4 + uy * 8, hx - fx * 15 + ux * 17, hy - fy * 15 + uy * 17, 3.4);   // ear
+  const q0 = Math.floor((ox - 140 * s) / CW), r0 = Math.floor((oy - 196 * s) / CH);
+  mask.fill(0);
+  for (let j = 0; j < MH; j++) for (let i = 0; i < MW; i++) {
+    const px = ((q0 + i + 0.5) * CW - ox) / s, py = ((r0 + j + 0.5) * CH - oy) / s;
+    for (let k = 0; k < capN; k++) { const x1 = caps[k * 5], y1 = caps[k * 5 + 1], dx = caps[k * 5 + 2] - x1, dy = caps[k * 5 + 3] - y1, rr = caps[k * 5 + 4];
+      let u = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy + 0.001); u = u < 0 ? 0 : u > 1 ? 1 : u;
+      const ex = px - x1 - dx * u, ey = py - y1 - dy * u; if (ex * ex + ey * ey < rr * rr) { mask[j * MW + i] = 1; break; } }
+  }
+  // antlers (far one dimmer), drawn in the head's own frame so they tip with it
+  const A = (f, u, o) => [ox + (hx + fx * (f - o * 7) + ux * (u + o * 2)) * s, oy + (hy + fy * (f - o * 7) + uy * (u + o * 2)) * s];
+  for (let o = 1; o >= 0; o--) { const col = ANT[o], seg = [[-2, 7, -15, 30], [-15, 30, -13, 56], [-13, 56, 0, 80], [-4, 14, 14, 26], [-15, 30, 6, 46], [-13, 56, 9, 70], [-14, 42, -30, 60]];
+    for (const [f1, u1, f2, u2] of seg) { const p1 = A(f1, u1, o), p2 = A(f2, u2, o); line(p1[0], p1[1], p2[0], p2[1], col); if (!o) line(p1[0] + 5, p1[1], p2[0] + 5, p2[1], col); } }
+  ctx.fillStyle = '#080d18'; ctx.beginPath();
+  for (let j = 1; j < MH - 1; j++) for (let i = 1; i < MW - 1; i++) { if (!mask[j * MW + i]) continue;
+    const up = !mask[(j - 1) * MW + i], dn = !mask[(j + 1) * MW + i], lf = !mask[j * MW + i - 1], rt = !mask[j * MW + i + 1], q = q0 + i, r = r0 + j;
+    ctx.rect(q * CW, r * CH, CW, CH);
+    if (up) put(q, r, rt ? '\\' : lf ? '/' : '"', STAGC[1]); else if (rt) put(q, r, ')', STAGC[1]); else if (dn) put(q, r, ',', STAGC[2]); else if (lf) put(q, r, '(', STAGC[3]);
+    else put(q, r, hash(i, j) < 0.3 ? ':' : hash(i, j) < 0.5 ? '/' : ' ', STAGC[0]); }
+  ctx.fill();
+  put(Math.floor((ox + (hx + fx * 13 + ux * 3) * s) / CW), Math.floor((oy + (hy + fy * 13 + uy * 3) * s) / CH), Math.sin(t * 0.7) > 0.96 ? '-' : '*', EYE);
+}
+
+let last = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;   // optional time offset (?t=seconds) for previewing
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 40 + T0, C = COLS;
+  for (let i = 0; i < N; i++) chb[i] = sch[i];
+  cob.set(sco);
+  ctx.clearRect(0, 0, W, H);
+  // moon haze, slanting moonbeams, then the solid silhouettes
+  const mx = (moonQ + 0.5) * CW, my = (moonR + 0.5) * CH;
+  let gr = ctx.createRadialGradient(mx, my, 10, mx, my + H * 0.2, W * 0.36);
+  gr.addColorStop(0, 'rgba(150,190,240,.42)'); gr.addColorStop(0.35, 'rgba(80,130,190,.2)'); gr.addColorStop(1, 'rgba(60,110,170,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  for (let k = 0; k < 9; k++) { const a = ((Math.PI / 2 + Math.PI * 2 * (k + 2) - t * 0.05) / 14) % (Math.PI * 2 / 14) + Math.PI * 2 / 14 * k + 1.2; if (a < 1.55 || a > 2.75) continue;
+    const fade = Math.min(1, (a - 1.55) * 4, (2.75 - a) * 4), L = H * 0.95, wd = 0.035;
+    gr = ctx.createLinearGradient(mx, my, mx + Math.cos(a) * L, my + Math.sin(a) * L); gr.addColorStop(0, `rgba(170,205,255,${(0.2 * fade).toFixed(3)})`); gr.addColorStop(1, 'rgba(150,190,255,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(mx + Math.cos(a - wd) * L, my + Math.sin(a - wd) * L); ctx.lineTo(mx + Math.cos(a + wd) * L, my + Math.sin(a + wd) * L); ctx.fill(); }
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+
+  // drifting mist and moon dust in the open air
+  const tick = Math.floor(t * 2.5);
+  for (let r = 3; r < ROWS - 4; r++) for (let q = 0; q < C; q++) {
+    const i = r * C + q; if (chb[i] !== undefined || sbg[i]) continue;
+    const a = bang[i];
+    if (a > 1.5 && a < 2.8) { const b = Math.sin(a * 14 + t * 0.05); if (b > 0.55 && hash(q + tick * 7, r) < (b - 0.55) * 0.3) { chb[i] = hash(q, r + tick) < 0.4 ? '/' : hash(q, r) < 0.5 ? '.' : '\''; cob[i] = DUST[b > 0.9 ? 1 : 0]; continue; } }
+    const f = r / ROWS; if (f > 0.4 && f < 0.74) { const n = Math.sin(q * 0.04 + t * 0.07 + r * 0.5) + Math.sin(q * 0.11 - t * 0.05 + r * 1.3) * 0.6; if (n > 1.05) { chb[i] = n > 1.35 ? '~' : '-'; cob[i] = MIST[n > 1.35 ? 1 : 0]; } }
+  }
+  // stream: flowing ripples that pick up teal on one bank, violet on the other and moon silver between
+  for (let r = sr0; r < ROWS; r++) for (let q = 0; q < C; q++) { const i = r * C + q, e = strm[i]; if (!e) continue;
+    const n = Math.sin(r * 1.5 + q * 0.5 - t * 3.2 + Math.sin(q * 0.3 + t) * 1.2) + Math.sin(q * 0.9 + r * 0.4 + t * 1.7) * 0.5, h = hash(q + tick * 3, r);
+    if (n > -0.15 || h > 0.9) { const hue = Math.sin(q * 0.11 + r * 0.23 + t * 0.4) > 0.25 ? HUES[0] : Math.sin(q * 0.07 - r * 0.19 - t * 0.3) > 0.3 ? HUES[1] : null;
+      chb[i] = h > 0.96 ? "*" : n > 1 ? "=" : n > 0.55 ? "~" : "-"; cob[i] = h > 0.96 ? WATER[3] : hue ? lv(hue, 2.6 + n * 2) : WATER[n > 0.9 ? 3 : n > 0.5 ? 2 : 1]; }
+    else if (e > 90) { chb[i] = '_'; cob[i] = WATER[0]; } }
+
+  for (const m of shrooms) shroom(m, t);
+  for (const m of minis) { const H = HUES[m.hue], p = 0.5 + 0.5 * Math.sin(t * 1.4 + m.ph);
+    if (m.shelf) { for (let k = 0; k < 4; k++) put(m.q + k * m.shelf, m.r, k === 3 ? (m.shelf > 0 ? ')' : '(') : '=', lv(H, 2 + p * 3.5 - k * 0.3)); for (let k = 0; k < 2; k++) put(m.q + k * m.shelf, m.r + 2, k ? (m.shelf > 0 ? ')' : '(') : '=', lv(H, 1.5 + p * 3)); }
+    else if (m.big) { put(m.q - 1, m.r - 2, '(', lv(H, 2 + p * 3)); put(m.q, m.r - 2, '@', lv(H, 3 + p * 3)); put(m.q + 1, m.r - 2, ')', lv(H, 2 + p * 3)); put(m.q, m.r - 1, '|', lv(H, 1 + p * 2)); }
+    else { put(m.q, m.r - 1, 'n', lv(H, 2.5 + p * 3)); } }
+  stag(t);
+  // fireflies
+  for (const f of flies) { const b = Math.sin(t * f.bw + f.ph); if (b < -0.1) continue;
+    const q = Math.round(f.x + Math.sin(t * f.wx + f.ph) * f.ax + Math.sin(t * 0.07 + f.ph) * 6), r = Math.round(f.y + Math.cos(t * f.wy + f.ph * 2) * f.ay);
+    put(q, r, b > 0.75 ? '*' : b > 0.3 ? 'o' : '.', LIME[b > 0.75 ? 2 : b > 0.3 ? 1 : 0]); if (b > 0.9) { put(q - 1, r, '-', LIME[0]); put(q + 1, r, '-', LIME[0]); } }
+
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Ay Yuruyusu</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020206; }
+  body { background: linear-gradient(180deg, #010104 0%, #03030a 60%, #0a0a10 66%, #060608 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Moonwalk, in ASCII. A grey lunar plain baked once with perspective terrain, craters, rocks and long
+// shadows thrown by a low sun on the right. A big blue Earth (rotating continents, clouds, thin
+// atmosphere) hangs over the horizon. On the right stand a gold-foil lander and a flag; in the middle an
+// astronaut built from shaded capsule shapes gazes at Earth, raises an arm, then turns and takes slow
+// bouncing low-gravity hops to the lander and back. Every push-off and landing throws dust that flies in
+// airless parabolas, and the astronaut's long shadow slides away while airborne.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, cnt, off, order;
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length;
+const SOL = Array.from("=+*#%@", s => s.charCodeAt(0));
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+// explicit glyph in a cell (wins over the light buffer)
+function glyph(q, r, ch, R, G, B) { q = Math.floor(q); r = Math.floor(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; cob[i] = ci(R, G, B); }
+// additive light into a cell; resolved to a ramp character + colour at the end of the frame
+function light(q, r, R, G, B) { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; }
+// light at a float pixel position, spread over the four nearest cells (smooth sub-cell motion)
+function splat(px, py, R, G, B) { const x = px / CW - 0.5, y = py / CH - 0.5, q = Math.floor(x), r = Math.floor(y), u = x - q, v = y - r;
+  let w = (1 - u) * (1 - v); light(q, r, R * w, G * w, B * w); w = u * (1 - v); light(q + 1, r, R * w, G * w, B * w);
+  w = (1 - u) * v; light(q, r + 1, R * w, G * w, B * w); w = u * v; light(q + 1, r + 1, R * w, G * w, B * w); }
+// a solid, shaded cell: brightness picks a dense character so bodies read as opaque masses
+function solid(i, R, G, B) { const m = R > G ? (R > B ? R : B) : (G > B ? G : B), L = m > 1 ? 1 : m < 0 ? 0 : m, k = (0.36 + 0.64 * L) / (m + 1e-4);
+  chb[i] = SOL[(L * 5.99) | 0]; cob[i] = ci(R * k, G * k, B * k); }
+// seeded random + value noise
+let seed = 1234567; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const mix = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+// rounded shapes: return true when (x,y) is inside and leave a pseudo normal in gX,gY (direction) and gN (0 centre .. 1 edge)
+let gX = 0, gY = 0, gN = 0;
+function cap(x, y, ax, ay, bx, by, r) { const pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay; let h = (pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6); h = h < 0 ? 0 : h > 1 ? 1 : h;
+  const ex = pax - bax * h, ey = pay - bay * h, d = Math.sqrt(ex * ex + ey * ey); if (d >= r) return false; const inv = d > 1e-4 ? 1 / d : 0; gX = ex * inv; gY = ey * inv; gN = d / r; return true; }
+function box(x, y, cx, cy, hx, hy, rad) { const ax = Math.abs(x - cx), ay = Math.abs(y - cy), qx = ax - hx + rad, qy = ay - hy + rad, ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+  if (Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - rad >= 0) return false;
+  const nx = (x - cx) / hx, ny = (y - cy) / hy, l = Math.hypot(nx, ny) || 1; gN = Math.max(Math.abs(nx), Math.abs(ny)); gN *= gN; gX = nx / l; gY = ny / l; return true; }
+const T0 = +(new URLSearchParams(location.search).get('t')) || 0;
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+const GR = Array.from(".,:;!ox%#@", ch => ch.charCodeAt(0)), GRL = GR.length;
+const TL = 72, HOPS = 4, HOPT = 3.4, MAXD = 320;
+const FLAG = ["################", "####.-~-.#######", "###/ .-'########", "##(  (###*######", "###\\ '-.########", "####'-~-'#######", "################"];
+const dX = new Float32Array(MAXD), dY = new Float32Array(MAXD), dVX = new Float32Array(MAXD), dVY = new Float32Array(MAXD), dL = new Float32Array(MAXD);
+let dn = 0, lastP = -1, starCh, starPh, hz, surf, stCh, stCo, craters, LX, LY, SC2, FX, FY, GY, AX0, AX1;
+function puff(x, y, n, pw) { for (let k = 0; k < n; k++) { const j = dn++ % MAXD; dX[j] = x + (rnd() - 0.5) * 30; dY[j] = y; dVX[j] = (rnd() - 0.5) * 120 * pw; dVY[j] = -(12 + rnd() * 70) * pw; dL[j] = 1; } }
+
+function drawLander() {
+  const s = SC2;
+  for (let r = ((LY - 100 * s) / CH) | 0; r <= (LY + 2 * s) / CH; r++) for (let q = ((LX - 64 * s) / CW) | 0; q <= (LX + 64 * s) / CW; q++) {
+    if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue;
+    const x = ((q + 0.5) * CW - LX) / s, y = ((r + 0.5) * CH - LY) / s; let p = 0;
+    if (cap(x, y, 0, -30, 0, -6, 2.8) || box(x, y, 0, -2.5, 8, 2.5, 1)) p = 1;                                // front leg + pad
+    else if (box(x, y, 0, -51, 5.5, 5.5, 1)) p = 2;                                                             // hatch
+    else if (box(x, y, -9.5, -69, 4.6, 3.8, 1.5) || box(x, y, 9.5, -69, 4.6, 3.8, 1.5)) p = 3;                  // windows
+    else if (box(x, y, 0, -63, 19, 15, 6)) p = 4;                                                               // cabin
+    else if (cap(x, y, -24, -59, -24, -59, 9.5) || cap(x, y, 24, -59, 24, -59, 9.5)) p = 5;                     // tanks
+    else if (box(x, y, 0, -80.5, 6, 3.5, 1)) p = 6;                                                             // docking tunnel
+    else if (cap(x, y, 14, -78, 20, -89, 1.4) || cap(x, y, 16, -93, 25, -90, 4.6)) p = 7;                       // antenna dish
+    else if (box(x, y, -32, -70, 3, 3, 0.5) || box(x, y, 32, -70, 3, 3, 0.5)) p = 8;                            // thruster quads
+    else if (box(x, y, 0, -33, 29, 11, 2)) p = 9;                                                               // descent stage
+    else if (cap(x, y, -27, -40, -52, -6, 3) || cap(x, y, 27, -40, 52, -6, 3) || cap(x, y, -29, -24, -45, -15, 2.2) || cap(x, y, 29, -24, 45, -15, 2.2)
+      || box(x, y, -53, -2.5, 8, 2.5, 1) || box(x, y, 53, -2.5, 8, 2.5, 1)) p = 1;                              // side legs + pads
+    else if (y > -22 && y < -8) { const hw = 5 + (y + 22) * 0.6; if (Math.abs(x) < hw) { p = 11; gX = x < 0 ? -1 : 1; gY = 0; gN = Math.abs(x) / hw; } }
+    if (!p) continue;
+    const nx = gX * gN, ny = gY * gN, nz = Math.sqrt(Math.max(0, 1 - gN * gN)), key = Math.max(0, nx * 0.8 - ny * 0.25 + nz * 0.55), es = Math.max(0, -nx) * 0.3;
+    let R = 0.8, G = 0.82, B = 0.88;
+    if (p === 1) { R = 0.95; G = 0.68; B = 0.2; }
+    else if (p === 2) { R = 0.07; G = 0.07; B = 0.09; }
+    else if (p === 3) { const gl = Math.exp(-((Math.abs(x) - 11) * (Math.abs(x) - 11) + (y + 70.5) * (y + 70.5)) / 3); R = 0.08 + gl; G = 0.14 + gl; B = 0.3 + gl; }
+    else if (p === 5) { R = 0.55; G = 0.58; B = 0.68; }
+    else if (p === 6 || p === 8) { R = 0.45; G = 0.46; B = 0.52; }
+    else if (p === 7) { R = G = B = 1; }
+    else if (p === 9) { const ax = Math.abs(x), f = 0.6 + 0.7 * hash((x / 2.6) | 0, (y / 3.4) | 0); if (ax > 11 && ax < 18) { R = 0.34 * f; G = 0.34 * f; B = 0.4 * f; } else { R = 1.05 * f; G = 0.7 * f; B = 0.16 * f; } }
+    else if (p === 11) { R = 0.3; G = 0.3; B = 0.34; }
+    const li = 0.34 + 0.8 * key;
+    solid(r * COLS + q, R * li + es * 0.08, G * li + es * 0.16, B * li + es * 0.4);
+  }
+  for (let k = 0; k < 5; k++) glyph(LX / CW, (LY - (8 + k * 5) * s) / CH, 'H', 0.75, 0.6, 0.3);
+}
+function drawFlag() {
+  const fq = (FX / CW) | 0, r0 = ((FY / CH) | 0) - 16;
+  for (let y = 0; y <= 16; y++) glyph(fq, r0 + y, '|', 0.8, 0.82, 0.9);
+  glyph(fq, r0 - 1, 'o', 1, 0.9, 0.5);
+  for (let y = 0; y < 7; y++) for (let x = 0; x < 16; x++) { const ch = FLAG[y][x], sh = 0.8 + 0.2 * Math.sin(x * 0.8 + y * 0.35);
+    if (ch === '#') glyph(fq + 1 + x, r0 + y, '#', sh, 0.1 * sh, 0.12 * sh); else glyph(fq + 1 + x, r0 + y, ch === ' ' ? '@' : ch, sh, sh, sh); }
+}
+
+function init() {
+  seed = 4242; dn = 0; dL.fill(0);
+  LX = W * 0.83; LY = H * 0.775; SC2 = H / 290; FX = W * 0.6; FY = H * 0.81; GY = H * 0.865; AX0 = W * 0.4; AX1 = W * 0.52;
+  starCh = new Uint8Array(N); starPh = new Float32Array(N);
+  for (let k = 0; k < 430; k++) { const i = (rnd() * N * 0.69) | 0, b = rnd(); starCh[i] = (b > 0.9 ? '*' : b > 0.6 ? '+' : b > 0.25 ? '.' : ',').charCodeAt(0); starPh[i] = rnd() * 6.3; }
+  hz = new Float32Array(COLS + 1);
+  for (let q = 0; q <= COLS; q++) { const px = (q + 0.5) * CW, e = (px - W * 0.7) / (W * 0.09); hz[q] = H * 0.655 - (fbm(px * 0.0035 + 3, 1.5, 3) - 0.45) * H * 0.075 - Math.exp(-e * e) * H * 0.03; }
+  craters = [{ x: W * 0.15, y: H * 0.9, rx: W * 0.085, ry: H * 0.036 }, { x: W * 0.47, y: H * 0.715, rx: W * 0.04, ry: H * 0.01 }, { x: W * 0.9, y: H * 0.9, rx: W * 0.06, ry: H * 0.028 }, { x: W * 0.1, y: H * 0.71, rx: W * 0.03, ry: H * 0.008 }];
+  for (let k = 0; k < 200 && craters.length < 30; k++) { const d = 0.06 + rnd() * 0.94, x = rnd() * W, y = H * 0.67 + d * H * 0.33, rx = (20 + rnd() * 55) * (0.3 + d * 1.3);
+    if ((y > H * 0.83 && y < H * 0.91 && x > W * 0.32 && x < W * 0.6) || (y > H * 0.72 && y < H * 0.83 && x > W * 0.66)) continue; craters.push({ x, y, rx, ry: rx * (0.16 + 0.22 * d) }); }
+  const rocks = []; for (let k = 0; k < 13; k++) { const d = 0.1 + rnd() * 0.9; rocks.push({ x: rnd() * W, y: H * 0.68 + d * H * 0.3, rx: (4 + rnd() * 9) * (0.4 + d) }); }
+  surf = new Float32Array(N);
+  for (let r = 0; r < ROWS; r++) { const py = (r + 0.5) * CH;
+    for (let q = 0; q < COLS; q++) { const i = r * COLS + q, px = (q + 0.5) * CW, h = hz[q];
+      if (py < h) { surf[i] = -1; continue; }
+      const d = (py - h) / (H - h), wz = 1 / (d * 1.2 + 0.22), wx = (px - W * 0.5) * wz * 0.006;
+      const n0 = fbm(wx, wz * 5, 4), n1 = fbm(wx + 0.07, wz * 5, 4);
+      let b = 0.33 + (n0 - n1) * 3.2 + (fbm(wx * 0.5 + 9, wz * 2, 3) - 0.5) * 0.3 + 0.1 * (1 - d) * (1 - d);
+      if (d < 0.16) { const sl = hz[Math.min(COLS, q + 3)] - hz[Math.max(0, q - 3)]; b += clamp(sl * 0.06, -0.3, 0.35) * (1 - d / 0.16); }
+      for (let k = 0; k < craters.length; k++) { const cr = craters[k], u = (px - cr.x) / cr.rx, v = (py - cr.y) / cr.ry, dd = u * u + v * v; if (dd > 1.8) continue; const d1 = Math.sqrt(dd);
+        if (d1 < 0.85) b = mix(b, mix(0.6, 0.0, sstep(-0.5, 0.15, u + v * v * 0.3 - 0.1)), sstep(0.85, 0.62, d1));
+        const bump = 1 - Math.abs(d1 - 1.03) / 0.3; if (bump > 0) b += 0.36 * u / d1 * bump; }
+      for (let k = 0; k < rocks.length; k++) { const rk = rocks[k], u = (px - rk.x) / rk.rx, v = (py - rk.y) / (rk.rx * 0.62);
+        if (u * u + v * v < 1) b = 0.4 + 0.42 * u - 0.2 * v; else if (u < 0 && u > -6 && Math.abs(v - 0.3) < 0.75 * (1 + u / 6)) b *= 0.08; }
+      // long static shadows of the lander and the flag
+      let e = (px - (LX - 62 * SC2 - W * 0.13)) / (W * 0.15), v = (py - LY - 2) / (H * 0.022), sh = sstep(1.2, 0.8, e * e + v * v);
+      e = (px - (LX - 62 * SC2 - W * 0.25)) / (W * 0.045); v = (py - LY - 2) / (H * 0.024); sh = Math.max(sh, sstep(1.2, 0.8, e * e + v * v));
+      if (px < FX && px > FX - W * 0.13 && Math.abs(py - FY - 3) < 5) sh = 1;
+      e = (px - (FX - W * 0.15)) / (W * 0.035); v = (py - FY - 3) / (H * 0.011); sh = Math.max(sh, sstep(1.2, 0.8, e * e + v * v));
+      b *= 1 - 0.95 * sh;
+      surf[i] = clamp(b + (hash(q, r) - 0.5) * 0.06, 0.02, 0.85);
+    } }
+  chb.fill(0); drawLander(); drawFlag(); stCh = chb.slice(); stCo = cob.slice(); chb.fill(0);
+}
+
+function scene(t, dt) {
+  // ---- astronaut timeline: gaze at Earth, turn, hop to the lander, pause, turn, hop back
+  const tt = t % TL, sc = H / 292, HT = HOPT * HOPS;
+  let f = 1, pos = 0, p = -1;
+  if (tt < 22) { }
+  else if (tt < 24) f = Math.cos(Math.PI * sstep(22, 24, tt));
+  else if (tt < 24 + HT) { f = -1; const u = (tt - 24) / HOPT, n = Math.floor(u); p = u - n; pos = (n + clamp((p - 0.3) / 0.45, 0, 1)) / HOPS; }
+  else if (tt < 44) { f = -1; pos = 1; }
+  else if (tt < 46) { f = -Math.cos(Math.PI * sstep(44, 46, tt)); pos = 1; }
+  else if (tt < 46 + HT) { const u = (tt - 46) / HOPT, n = Math.floor(u); p = u - n; pos = 1 - (n + clamp((p - 0.3) / 0.45, 0, 1)) / HOPS; }
+  let cr = 0.03 + 0.03 * Math.sin(t * 0.9), air = 0, hg = 0;
+  const acx = AX0 + (AX1 - AX0) * pos;
+  if (p >= 0) {
+    if (p < 0.2) cr += sstep(0, 0.2, p); else if (p < 0.3) cr += 1 - sstep(0.2, 0.3, p);
+    else if (p < 0.75) { const u = (p - 0.3) / 0.45; hg = 4 * u * (1 - u) * 17; air = Math.sin(Math.PI * u); }
+    else cr += Math.sin(Math.PI * (p - 0.75) / 0.25) * 0.7;
+    if (lastP < 0.3 && p >= 0.3) puff(acx, GY, 12, 0.75);
+    if (lastP < 0.75 && p >= 0.75) puff(acx, GY, 30, 1);
+  }
+  lastP = p;
+  const a0 = 0.12 + 0.6 * cr + 0.45 * air, b0 = 0.1 + 0.8 * cr + 0.2 * air, a1 = -0.14 + 0.6 * cr - 0.35 * air, b1 = 0.12 + 0.8 * cr + 0.6 * air;
+  const k0x = -19 * Math.sin(a0), k0y = 16 + 19 * Math.cos(a0), n0x = k0x + 18 * Math.sin(b0), n0y = k0y + 18 * Math.cos(b0);
+  const k1x = -19 * Math.sin(a1), k1y = 16 + 19 * Math.cos(a1), n1x = k1x + 18 * Math.sin(b1), n1y = k1y + 18 * Math.cos(b1);
+  const ext = Math.max(n0y, n1y) + 5.5, acy = GY - (ext + hg) * sc;
+  const th = -(0.02 + 0.1 * air + 0.16 * cr), c = Math.cos(th), s = Math.sin(th);
+  const ar = tt < 22 ? sstep(6, 9.5, tt) * (1 - sstep(15, 18.5, tt)) : 0;
+  const ua = 0.2 + 1.7 * ar + 0.5 * air - 0.3 * cr, fo = ua + 0.55 - 0.45 * ar, ub = -0.25 - 0.5 * air + 0.3 * cr;
+  const ex1 = 1 - 13 * Math.sin(ua), ey1 = -11 + 13 * Math.cos(ua), hx1 = ex1 - 12 * Math.sin(fo), hy1 = ey1 + 12 * Math.cos(fo);
+  const ex2 = 2 - 13 * Math.sin(ub), ey2 = -11 + 13 * Math.cos(ub), hx2 = ex2 - 11 * Math.sin(ub + 0.5), hy2 = ey2 + 11 * Math.cos(ub + 0.5);
+
+  // ---- sky, Earth and the baked ground
+  const shOff = hg * sc * 1.7, sx1 = acx - W * 0.1 - shOff, sx2 = acx - W * 0.205 - shOff, sy = GY + 4, sr0 = ((sy - 20) / CH) | 0, sr1 = ((sy + 20) / CH) | 0;
+  const er = H * 0.235, ex = W * 0.2, ey = H * 0.43 - Math.sin(t * 0.02) * H * 0.012, ero = (er + 34) * (er + 34);
+  for (let r = 0; r < ROWS; r++) {
+    const py = (r + 0.5) * CH;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, sf = surf[i];
+      if (sf >= 0) { let L = sf;
+        if (r >= sr0 && r <= sr1) { const px = (q + 0.5) * CW, u1 = (px - sx1) / (W * 0.105), u2 = (px - sx2) / (W * 0.02), v1 = (py - sy) / (H * 0.011), v2 = (py - sy) / (H * 0.014);
+          L *= 1 - 0.96 * Math.max(sstep(1.25, 0.8, u1 * u1 + v1 * v1), sstep(1.25, 0.8, u2 * u2 + v2 * v2)); }
+        if (L < 0.035) continue;
+        const j = (L * 1.3 * GRL + (hash(q, r) - 0.5) * 1.4) | 0, cc = 0.1 + L; chb[i] = GR[j < 0 ? 0 : j >= GRL ? GRL - 1 : j]; cob[i] = ci(cc * 0.97, cc * 0.96, cc + 0.03); continue; }
+      const px = (q + 0.5) * CW, dx = px - ex, dy = py - ey, d2 = dx * dx + dy * dy;
+      if (d2 < ero) {
+        const d = Math.sqrt(d2);
+        if (d < er) {
+          const nx = dx / er, ny = dy / er, nz = Math.sqrt(1 - nx * nx - ny * ny), lon = Math.atan2(nx, nz) + t * 0.012, lat = Math.asin(ny);
+          const ndl = nx * 0.72 - ny * 0.2 + nz * 0.66, day = sstep(-0.12, 0.3, ndl) * (0.3 + 0.7 * Math.max(0, ndl)) * 1.35;
+          const land = fbm(lon * 1.25 + 5, lat * 1.5 + 3, 4), lm = sstep(0.5, 0.55, land);
+          const cl = Math.max(sstep(0.52, 0.76, fbm(lon * 2.3 + 40 + t * 0.004, lat * 3.4 + Math.sin(lon * 2) * 0.3, 4)), sstep(0.8, 0.9, Math.abs(ny) + land * 0.12));
+          const sx = nx - 0.34, sy = ny + 0.1, rim = Math.pow(1 - nz, 2.5), sp = Math.exp(-(sx * sx + sy * sy) / 0.03) * (1 - lm) * 0.45;
+          let R = mix(mix(0.03, 0.1 + land * 0.4, lm) + sp, 1, cl) + rim * 0.15, G = mix(mix(0.22, 0.5, lm) + sp, 1, cl) + rim * 0.4, B = mix(mix(0.78, 0.15, lm) + sp, 1.05, cl) + rim * 0.9;
+          const ng = (1 - sstep(-0.15, 0.1, ndl)) * lm * (1 - cl) * sstep(0.6, 0.85, vnoise(lon * 30, lat * 30)) * 0.6;
+          fr[i] = R * day + ng; fg[i] = G * day + ng * 0.7 + 0.01; fb[i] = B * day + ng * 0.3 + 0.04;
+        } else { const a = Math.exp(-(d - er) / 8) * (0.2 + 0.8 * sstep(-0.5, 0.5, (dx * 0.72 - dy * 0.2) / d)); fr[i] = a * 0.25; fg[i] = a * 0.6; fb[i] = a * 1.3; }
+      } else if (starCh[i]) { const tw = Math.sin(t * 1.5 + starPh[i] * 4); if (tw > -0.6) { const b = 0.5 + 0.35 * tw; chb[i] = starCh[i]; cob[i] = ci(b, b, b + 0.12); } }
+    }
+  }
+  // bootprints: the hop marks and the trail back to the ladder
+  { const pr = ((GY + 3) / CH) | 0;
+    for (let k = 0; k <= HOPS; k++) { const q = ((AX0 + (AX1 - AX0) * k / HOPS) / CW) | 0; glyph(q - 2, pr, '(', 0.14, 0.14, 0.17); glyph(q - 1, pr, ')', 0.14, 0.14, 0.17); glyph(q + 1, pr + 1, '(', 0.14, 0.14, 0.17); glyph(q + 2, pr + 1, ')', 0.14, 0.14, 0.17); }
+    for (let k = 1; k < 7; k++) { const u = k / 7, q = ((AX1 + (LX - AX1) * u) / CW) | 0, r = ((GY + 3 + (LY + 6 - GY) * u) / CH + (k & 1)) | 0; glyph(q, r, '(', 0.16, 0.16, 0.19); glyph(q + 1, r, ')', 0.16, 0.16, 0.19); } }
+  // lander + flag (baked), blinking beacon
+  for (let i = 0; i < N; i++) if (stCh[i]) { chb[i] = stCh[i]; cob[i] = stCo[i]; }
+  { const on = (t * 0.8) % 1 < 0.18; glyph((LX + 25 * SC2) / CW, (LY - 98 * SC2) / CH, on ? '*' : '.', 1, on ? 0.35 : 0.1, on ? 0.3 : 0.1); }
+
+  // ---- astronaut (profile; f = facing, squeezed through zero while turning)
+  const fa = Math.abs(f) < 0.3 ? (f < 0 ? -0.3 : 0.3) : f, sg = fa < 0 ? -1 : 1;
+  for (let r = Math.max(0, ((acy - 44 * sc) / CH) | 0); r <= Math.min(ROWS - 1, (GY + 4) / CH); r++) for (let q = Math.max(0, ((acx - 46 * sc) / CW) | 0); q <= Math.min(COLS - 1, (acx + 46 * sc) / CW); q++) {
+    const lx = ((q + 0.5) * CW - acx) / (sc * fa), ly = ((r + 0.5) * CH - acy) / sc, x = lx * c + ly * s, y = -lx * s + ly * c, i = r * COLS + q;
+    let part = 0, base = 0.95;
+    const vx = x + 6, vy = y + 27, hd = x * x + vy * vy;
+    if (cap(x, y, hx1, hy1, hx1, hy1, 4.8)) { part = 2; base = 0.5; }                                                // near glove
+    else if (cap(x, y, 1, -11, ex1, ey1, 5.6) || cap(x, y, ex1, ey1, hx1, hy1, 5)) part = 2;                         // near arm
+    else if (hd < 150 && vx * vx / 44 + vy * vy / 60 < 1) part = 1;                                                  // visor
+    else if (cap(x, y, 0, -27, 0, -27, 12.6)) part = 2;                                                              // helmet
+    else if (box(x, y, -11.5, 1, 3.6, 6, 1.5)) { part = 2; base = 0.45; }                                            // chest pack
+    else if (box(x, y, 0, 0, 10, 17, 6)) part = 2;                                                                   // torso
+    else if (cap(x, y, n0x, n0y, n0x - 6.5, n0y + 1, 5.5)) { part = 2; base = 0.5; }                                 // near boot
+    else if (cap(x, y, 0, 16, k0x, k0y, 6.4) || cap(x, y, k0x, k0y, n0x, n0y, 5.7)) { part = 2; base = 0.9; }        // near leg
+    else if (box(x, y, 12.5, -6, 6.5, 18, 3)) { part = 2; base = 0.72; }                                             // life-support pack
+    else if (cap(x, y, n1x, n1y, n1x - 6.5, n1y + 1, 5.5)) { part = 2; base = 0.34; }                                // far boot
+    else if (cap(x, y, 0, 16, k1x, k1y, 6.2) || cap(x, y, k1x, k1y, n1x, n1y, 5.5)) { part = 2; base = 0.6; }        // far leg
+    else if (cap(x, y, 2, -11, ex2, ey2, 5.2) || cap(x, y, ex2, ey2, hx2, hy2, 4.8)) { part = 2; base = 0.58; }      // far arm
+    if (!part) continue;
+    chb[i] = 0;
+    if (part === 1) {   // gold visor mirroring the Earth, the horizon and a sun glint
+      const sh = 0.55 - vy * 0.04; let R = 0.7 * sh, G = 0.46 * sh, B = 0.1 * sh;
+      if (vy > 3.2) { R = 0.42; G = 0.4; B = 0.42; }
+      const e1 = vx + 1.6, e2 = vy + 1.2, ed = e1 * e1 + e2 * e2; if (ed < 7.5 && sg > 0) { const w = hash(q, r) > 0.6 ? 0.5 : 0; R = 0.15 + w; G = 0.5 + w; B = 1.25; }
+      const g1 = vx - 2.6, g2 = vy + 4.2, gl = Math.exp(-(g1 * g1 + g2 * g2) / 2.6) * (sg < 0 ? 2.2 : 0.8); R += gl; G += gl; B += gl * 0.9;
+      fr[i] = R; fg[i] = G; fb[i] = B; continue;
+    }
+    const wx = (gX * c - gY * s) * sg * gN, wy = (gX * s + gY * c) * gN, nz = Math.sqrt(Math.max(0, 1 - gN * gN));
+    const key = Math.max(0, wx * 0.8 - wy * 0.28 + nz * 0.53), es = Math.max(0, -wx * 0.7 + nz * 0.3) * 0.26, li = (0.1 + key) * base * (gN > 0.88 ? 0.75 : 1);
+    solid(i, li + es * 0.2 * base, li * 0.99 + es * 0.4 * base, li * 1.02 + es * 0.85 * base);
+  }
+  // ---- dust in vacuum: plain ballistic arcs under weak gravity
+  for (let j = 0; j < MAXD; j++) { if (dL[j] <= 0) continue; dVY[j] += 46 * dt; dX[j] += dVX[j] * dt; dY[j] += dVY[j] * dt; dL[j] -= dt * 0.3;
+    if (dY[j] > GY + 8) { dL[j] = 0; continue; } const a = Math.min(1, dL[j] * 2.5), b = 0.45 + 0.5 * a; glyph(dX[j] / CW, dY[j] / CH, a > 0.75 ? 42 : a > 0.4 ? 58 : 46, b, b, b); }
+  // a command module crossing the sky
+  { const sx = ((t * 7) % (W + 300)) - 150, sy = H * 0.07 + sx * 0.05; splat(sx, sy, 1.1, 1.05, 0.9); splat(sx - 9, sy - 0.45, 0.3, 0.3, 0.3); }
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000 + T0, dt);
+  // resolve the light buffer: brightness picks the ramp character, hue is kept, overbright drifts to white
+  for (let i = 0; i < N; i++) {
+    if (chb[i]) continue;
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

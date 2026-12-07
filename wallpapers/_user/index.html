@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Karakter</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.5) saturate(1.5); mix-blend-mode: screen; opacity: .8; }
+  #scan { pointer-events: none; position: fixed; inset: 0; background: repeating-linear-gradient(0deg, rgba(0,0,0,.12) 0 1px, transparent 1px 3px); }
+</style>
+</head>
+<body>
+<!-- A character wallpaper made from one of the user's own pictures.
+     As the desktop wallpaper the Mac host injects window.PORTRAIT / PORTRAIT_FX before this runs;
+     as a gallery preview the data file and effect come from the URL (?d=<file url>&fx=<type>&c=r,g,b). -->
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<div id="scan"></div>
+<script>
+(function () {
+  const load = (src, then) => { const s = document.createElement('script'); s.src = src; s.onload = then; document.body.appendChild(s); };
+  const go = () => load('portrait.js');
+  if (window.PORTRAIT) return go();
+  const q = new URLSearchParams(location.search), d = q.get('d');
+  if (!d) return;
+  window.PORTRAIT_FX = { type: q.get('fx') || 'stars', color: (q.get('c') || '150,200,255').split(',').map(Number) };
+  load(d, go);
+})();
+</script>
+</body>
+</html>

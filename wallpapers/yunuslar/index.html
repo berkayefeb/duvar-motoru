@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Gun Batiminda Yunuslar</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a1a38; }
+  body { background: linear-gradient(180deg, #1c1440 0%, #3d2260 11%, #742e70 22%, #b8446c 32%, #ea7355 41%, #ffb868 47%,
+    #8a4268 47.3%, #54305f 55%, #2a2a5a 68%, #122a52 84%, #0a1a38 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Open sea at sunset in ASCII: a huge orange-pink sun sinks into the horizon and lays a flickering
+// glitter path over the water, under-lit clouds drift across the sky, a sailing ship rides the horizon,
+// gulls flap past, layered swells roll by with foaming crests and dolphins leap out of them in long
+// arcs (silhouetted against the sun), throwing spray and leaving foam rings where they dive back in.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, order, cnt, last = 0;
+let hz, sx, sy, R, RX, stars, gulls, dolph, parts, rings, pi = 0, ri = 0, shipx, bandY;
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const rgb = (r, gg, b, a) => pal('rgba(' + (r | 0) + ',' + (gg | 0) + ',' + (b | 0) + ',' + (a === undefined ? 1 : a) + ')');
+const ramp = (a, b, n) => { const o = []; for (let i = 0; i < n; i++) { const f = i / (n - 1); o.push(rgb(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, +(a[3] + (b[3] - a[3]) * f).toFixed(2))); } return o; };
+const SKYT = ramp([170, 130, 220, .30], [255, 190, 130, .55], 6), STAR = rgb(255, 235, 255, .85);
+const SUNC = [rgb(255, 250, 205), rgb(255, 238, 170), rgb(255, 218, 135), rgb(255, 192, 110), rgb(255, 162, 96), rgb(255, 132, 96), rgb(255, 106, 108), rgb(250, 88, 124)];
+const HALO = ramp([255, 140, 90, .28], [255, 214, 150, .8], 4);
+const CLDC = [rgb(104, 66, 128, .85), rgb(132, 76, 132, .95), rgb(78, 52, 108, .95)];
+const CLDL = [rgb(255, 128, 120, .95), rgb(255, 176, 132, 1), rgb(255, 226, 190, 1)];
+const SEA = []; for (let d = 0; d < 6; d++) { const f = d / 5, r0 = 178 + (30 - 178) * f, g0 = 98 + (92 - 98) * f, b0 = 138 + (140 - 138) * f; SEA.push([rgb(r0 * .55, g0 * .55, b0 * .6, .8), rgb(r0 * .85, g0 * .85, b0 * .9, .9), rgb(Math.min(255, r0 * 1.25 + 20), Math.min(255, g0 * 1.3 + 20), Math.min(255, b0 * 1.3 + 20), 1)]); }
+const GOLD = ramp([255, 118, 72, .85], [255, 240, 180, 1], 4);
+const FOAM = [rgb(255, 186, 190, .9), rgb(255, 240, 230, 1)];
+const WV = []; for (let k = 0; k < 5; k++) { const f = k / 4, r0 = 120 + (16 - 120) * f, g0 = 74 + (70 - 74) * f, b0 = 126 + (112 - 126) * f; WV.push([rgb(r0 * .6, g0 * .6, b0 * .7), rgb(r0, g0, b0), rgb(r0 + 80, g0 + 80, b0 + 70)]); }
+const DOL = [rgb(30, 36, 66), rgb(56, 68, 104), rgb(112, 124, 152), rgb(196, 184, 196)], DRIM = rgb(255, 172, 112), DEYE = rgb(245, 235, 240);
+const SAIL = rgb(255, 216, 172), SAILD = rgb(226, 150, 124), HULL = rgb(64, 30, 52), MAST = rgb(120, 62, 74), SHREF = rgb(70, 36, 66, .8);
+const GULL = [rgb(255, 232, 222, .95), rgb(70, 36, 76, .95)];
+const SPR = [rgb(255, 200, 196, .8), rgb(255, 250, 242, 1)];
+const SHIP = ["         |    |    |", "        )_)  )_)  )_)", "       )___))___))___)\\", "      )____)____)_____)\\\\", "    _____|____|____|____\\\\\\__", "    \\%%%%%%%%%%%%%%%%%%%%%%%/", "     \\=====================/"];
+const BY = [0.13, 0.29, 0.49, 0.71, 0.95], FOAMCH = "~^\"'";
+const CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const vn = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const fbm = (x, y) => vn(x, y) * 0.65 + vn(x * 2.3 + 7.1, y * 2.1 + 3.3) * 0.35;
+const put = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+function spawn(d, t, delay) {
+  d.H = d.h0 + Math.random() * 4; d.g = 15; d.vy = Math.sqrt(2 * d.g * d.H); d.T = 2 * d.vy / d.g;
+  d.vx = d.dir * (19 + Math.random() * 4) * d.sc; d.y0 = bandY[d.b] + 1;
+  d.x0 = COLS * (d.home + (Math.random() - 0.5) * d.rng) - d.vx * d.T / 2; d.t0 = t + delay; d.st = 0; d.pause = 1.6 + Math.random() * 3.2;
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); order = new Int32Array(N); cnt = new Int32Array(PAL.length + 1);
+  hz = Math.floor(ROWS * 0.47); R = ROWS * 0.2; RX = R * ASP; sx = COLS * 0.42; sy = hz - R * 0.45;
+  bandY = BY.map(f => Math.round(hz + (ROWS - hz) * f));
+  stars = Array.from({ length: 46 }, () => ({ q: Math.floor(Math.random() * COLS), r: Math.floor(Math.random() * hz * 0.3), ph: Math.random() * 6.3 }));
+  gulls = Array.from({ length: 8 }, (_, i) => ({ x: Math.random() * COLS, y: ROWS * (0.07 + Math.random() * 0.3), vx: (i % 3 ? 1 : -1) * (0.12 + Math.random() * 0.14), big: i < 3, ph: Math.random() * 6.3, rate: 0.8 + Math.random() * 0.5 }));
+  dolph = [{ b: 1, sc: 0.9, home: 0.42, rng: 0.05, h0: 17, dir: 1 }, { b: 1, sc: 0.8, home: 0.33, rng: 0.08, h0: 13, dir: 1 },
+           { b: 3, sc: 1.3, home: 0.72, rng: 0.12, h0: 15, dir: -1 }, { b: 0, sc: 0.6, home: 0.14, rng: 0.1, h0: 7, dir: 1 }, { b: 2, sc: 1.05, home: 0.22, rng: 0.14, h0: 13, dir: 1 }];
+  const t = performance.now() / 1000; dolph.forEach((d, i) => spawn(d, t, 0.5 + i * 1.7));
+  parts = Array.from({ length: 200 }, () => ({ l: 0, x: 0, y: 0, vx: 0, vy: 0 }));
+  rings = Array.from({ length: 10 }, () => ({ t0: -99, x: 0, y: 0, sc: 1 }));
+  shipx = shipx === undefined ? COLS * 0.7 : shipx;
+}
+function burst(x, y, sc, n) { for (let i = 0; i < n; i++) { const p = parts[pi = (pi + 1) % parts.length]; p.x = x + (Math.random() - 0.5) * 5 * sc; p.y = y; p.vx = (Math.random() - 0.5) * 15 * sc; p.vy = -(4 + Math.random() * 11) * Math.sqrt(sc); p.l = 1; } }
+function ring(x, y, sc, t) { const o = rings[ri = (ri + 1) % rings.length]; o.x = x; o.y = y; o.sc = sc; o.t0 = t; }
+
+function drawDolphin(d, t) {
+  const tau = t - d.t0; if (tau < 0) return;
+  const sc = d.sc, Lb = 21 * sc, yw = d.y0;
+  if (d.st === 0) { burst(d.x0, yw, sc, 20); ring(d.x0, yw, sc, t); d.st = 1; }
+  if (d.st === 1 && tau >= d.T) { const ex = d.x0 + d.vx * d.T; burst(ex, yw, sc, 30); ring(ex, yw, sc, t); d.st = 2; }
+  if (tau > d.T + d.pause) { spawn(d, t, 0); return; }
+  if (tau < d.T * 0.45 && Math.random() < 0.6) { const p = parts[pi = (pi + 1) % parts.length]; const tb = Math.max(0, tau - 0.5); p.x = d.x0 + d.vx * tb; p.y = yw - (d.vy * tb - 0.5 * d.g * tb * tb); p.vx = (Math.random() - 0.5) * 3; p.vy = -Math.random() * 2; p.l = 0.7; }
+  let dist = 0, tt = tau, eq = -1, er = -1;
+  while (dist < Lb && tt > -1.5) {
+    const u = dist / Lb, px = d.x0 + d.vx * tt, py = yw - (d.vy * tt - 0.5 * d.g * tt * tt);
+    let tx = d.vx, ty = -(d.vy - d.g * tt) * ASP; const sp = Math.hypot(tx, ty); tx /= sp; ty /= sp;
+    if (py < yw + 4) {
+      const bx = d.dir * ty, by = -d.dir * tx;
+      let w = u < 0.06 ? 0.6 : u < 0.16 ? 0.6 + (u - 0.06) / 0.1 * 1.6 : u < 0.45 ? 2.2 + (u - 0.16) / 0.29 * 0.8 : u < 0.86 ? 0.7 + 2.3 * Math.pow(1 - (u - 0.45) / 0.41, 1.1) : u < 0.95 ? 0.7 + (u - 0.86) / 0.09 * 2.3 : 3.0 - (u - 0.95) / 0.05 * 1.4;
+      w *= sc; const tail = u >= 0.86;
+      const fin = (u < 0.40 ? 0 : u < 0.53 ? (u - 0.4) / 0.13 : u < 0.58 ? 1 - (u - 0.53) / 0.05 : 0) * 3.2 * sc;
+      const pec = (u > 0.22 && u < 0.34 ? 1 - Math.abs(u - 0.3) / 0.08 : 0) * 1.7 * sc;
+      const wt = w + fin, wb = w + Math.max(0, pec);
+      for (let k = -wb; k <= wt + 0.01; k += 0.45) {
+        const q = Math.round(px + bx * k), r = Math.round(py + by * k / ASP); if (r > yw) continue;
+        const s = k / w; let col, ch;
+        if (tail) { col = k > wt - 0.5 ? DRIM : DOL[s > 0 ? 0 : 1]; ch = '#'; }
+        else if (k > wt - 0.5) { col = DRIM; ch = '#'; }
+        else if (s > 0.3) { col = DOL[0]; ch = '#'; } else if (s > -0.25) { col = DOL[1]; ch = '%'; } else if (s > -0.7) { col = DOL[2]; ch = '='; } else { col = DOL[3]; ch = ':'; }
+        put(q, r, ch, col);
+      }
+      if (eq < 0 && u > 0.13) { eq = Math.round(px + bx * w * 0.15); er = Math.round(py + by * w * 0.15 / ASP); }
+    }
+    const st = 0.4 / sp; tt -= st; dist += 0.4;
+  }
+  if (eq >= 0 && er <= yw) put(eq, er, 'o', DEYE);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  const t = now / 1000; let i, q, r;
+  chb.fill(0);
+
+  // sky grain and the first stars at the top
+  for (r = 0; r < hz; r++) { const col = SKYT[Math.min(5, Math.floor(r / hz * 6))]; for (q = 0; q < COLS; q++) { const h = hash(q, r); if (h < 0.15) put(q, r, h < 0.04 ? '-' : '.', col); } }
+  for (const s of stars) if (Math.sin(t * 1.7 + s.ph) > -0.4) put(s.q, s.r, Math.sin(t * 1.7 + s.ph) > 0.7 ? '+' : '.', STAR);
+
+  // sun: halo, then the disc, shaded from pale gold at the top to hot pink at the horizon
+  const r0 = Math.max(0, Math.floor(sy - R * 2.1));
+  for (r = r0; r < hz; r++) { const dy = (r - sy) / R; for (q = Math.max(0, Math.floor(sx - RX * 2.2)); q <= Math.min(COLS - 1, sx + RX * 2.2); q++) {
+    const dn = Math.hypot((q - sx) / RX, dy); if (dn <= 1 || dn > 2.1) continue; const I = (2.1 - dn) / 1.1;
+    if (hash(q * 1.3 + Math.floor(t * 2) * 17, r) < I * I * 0.6) put(q, r, I > 0.7 ? '*' : I > 0.35 ? ':' : '.', HALO[Math.min(3, Math.floor(I * 4))]); } }
+  const top = sy - R;
+  for (r = Math.max(0, Math.ceil(top)); r < hz; r++) {
+    const dy = (r - sy) / R, v = (r - top) / (hz - top), wob = v > 0.8 ? Math.sin(t * 2.2 + r * 2) * 1.2 : 0, half = Math.sqrt(Math.max(0, 1 - dy * dy)) * RX;
+    for (q = Math.ceil(sx - half + wob); q <= sx + half + wob; q++) {
+      const dn = Math.hypot((q - wob - sx) / RX, dy); let ch = dn < 0.5 ? '@' : dn < 0.84 ? '#' : '%';
+      if (dn > 0.92 && hash(q + Math.floor(t * 3) * 7, r) < 0.35) ch = '*';
+      put(q, r, ch, SUNC[Math.min(7, Math.floor(v * 8 + (hash(q, r) - 0.5) * 0.9))]);
+    }
+  }
+
+  // clouds: drifting noise bands, purple cores with sun-lit undersides
+  for (r = 1; r < hz - 1; r++) {
+    const fr = r / hz, a1 = (fr - 0.17) / 0.11, a2 = (fr - 0.5) / 0.06, a3 = (fr - 0.8) / 0.035;
+    const mask = Math.max(Math.exp(-a1 * a1), 0.85 * Math.exp(-a2 * a2), 0.7 * Math.exp(-a3 * a3)); if (mask < 0.08) continue;
+    const thr = 0.88 - 0.36 * mask, off = t * 0.012 * (1.4 - fr), ys = fr > 0.4 ? 0.34 : 0.2, xs = fr > 0.4 ? 0.022 : 0.032;
+    for (q = 0; q < COLS; q++) {
+      const d = fbm(q * xs + off, r * ys) - thr; if (d <= 0) continue;
+      const lit = fbm(q * xs + off, (r + 1.5) * ys) - thr < 0.025, near = Math.hypot((q - sx) / RX, (r - sy) / R) < 1.7;
+      const ch = d < 0.03 ? '.' : d < 0.07 ? (lit ? '~' : ':') : d < 0.13 ? '=' : '#';
+      put(q, r, ch, lit ? CLDL[d < 0.04 ? 0 : d < 0.1 || !near ? 1 : 2] : near ? CLDC[d < 0.06 ? 0 : 1] : CLDC[d < 0.05 ? 0 : d < 0.14 ? 1 : 2]);
+    }
+  }
+
+  // gulls
+  for (const b of gulls) {
+    b.x += b.vx; if (b.x > COLS + 8) b.x = -8; if (b.x < -8) b.x = COLS + 8;
+    const f = Math.sin(t * 5 * b.rate + b.ph), y = b.y + Math.sin(t * 0.4 + b.ph) * 1.5, col = GULL[y > hz * 0.5 ? 1 : 0];
+    const a = b.big ? (f > 0.35 ? "\\_   _/" : f > -0.35 ? "__   __" : "       ") : (f > 0.3 ? "\\v/" : f > -0.3 ? "-v-" : "/^\\");
+    const a2 = b.big ? (f > 0.35 ? "  \\v/  " : f > -0.35 ? "  \\v/  " : "_/'v'\\_") : null;
+    for (i = 0; i < a.length; i++) if (a[i] !== ' ') put(b.x + i, y, a[i], col);
+    if (a2) for (i = 0; i < a2.length; i++) if (a2[i] !== ' ') put(b.x + i, y + 1, a2[i], col);
+  }
+
+  // open water: perspective ripples and the sun's glitter path
+  for (r = hz; r < ROWS; r++) {
+    const d = (r - hz) / (ROWS - hz), S = SEA[Math.min(5, Math.floor(d * 6))], kx = 0.5 / (0.12 + d * 1.4);
+    const gw = RX * (0.3 + d * 1.15), gcx = sx + Math.sin(r * 0.9 + t * 1.3) * (0.5 + d * 3), tq = Math.floor(t * 6) * 31;
+    for (q = 0; q < COLS; q++) {
+      const w = Math.sin(q * kx + r * 2.1 + t * (0.8 + d * 1.2)) + Math.sin(q * kx * 0.37 - t * 0.5 + r * 1.3);
+      const gx = Math.abs(q - gcx);
+      if (gx < gw) { const I = 1 - gx / gw; if (hash(q + tq, r) < I * (1 - d * 0.35) + 0.04) { put(q, r, w > 0.6 ? '=' : w > -0.3 ? '~' : '-', GOLD[Math.min(3, Math.floor(I * 4.4 * (0.55 + 0.45 * hash(q, r + tq))))]); continue; } }
+      if (r === hz) { put(q, r, '=', S[w > 0 ? 2 : 1]); continue; }
+      if (w > 1.1) put(q, r, '~', S[2]); else if (w > 0.3) put(q, r, '-', S[1]); else if (w > -0.6 && ((q + r) & 1)) put(q, r, d > 0.5 ? '_' : '.', S[0]);
+    }
+  }
+  // ship on the horizon with a dark reflection
+  shipx += 0.008; if (shipx > COLS + 4) shipx = -34;
+  const sq = Math.floor(shipx), sr = hz - SHIP.length + 1 + (Math.sin(t * 0.8) > 0.6 ? 0 : 0);
+  for (let y = 0; y < SHIP.length; y++) { const ln = SHIP[y]; for (i = 0; i < ln.length; i++) { const ch = ln[i]; if (ch === ' ') continue;
+    put(sq + i, sr + y, ch, y >= 5 ? HULL : ch === '|' ? MAST : y === 4 ? HULL : (i + y) % 5 === 0 ? SAILD : SAIL); } }
+  put(sq + 10, sr - 1, Math.sin(t * 3) > 0 ? '~' : '-', SUNC[6]);
+  for (i = 6; i < 27; i++) { if (hash(i + Math.floor(t * 3), 3) < 0.7) put(sq + i, hz + 1, '=', SHREF); if (i > 9 && i < 23 && hash(i + Math.floor(t * 3), 9) < 0.45) put(sq + i, hz + 2, '-', SHREF); }
+
+  // rolling swells, far to near, with foaming crests; dolphins leap out between the layers
+  for (let k = 0; k < 5; k++) {
+    const yk = bandY[k], A = 0.9 + k * 0.75, lam = 19 + k * 14, sp = 0.55 + k * 0.2, base = yk + 1 + (k >> 1), P = WV[k], tf = Math.floor(t * 5);
+    const dd = (yk - hz) / (ROWS - hz), gw = RX * (0.3 + dd * 1.15);
+    for (q = 0; q < COLS; q++) {
+      const ph = q * 6.2832 / lam - t * sp + k * 1.7; let h = 0.5 + 0.5 * Math.sin(ph); h = h * h * (0.72 + 0.28 * Math.sin(q * 0.045 + t * 0.21 + k * 2));
+      if (h < 0.07) continue;
+      const tp = Math.round(yk - A * 2.3 * h), crest = h > 0.4, gl = 1 - Math.abs(q - sx) / gw, body = base - tp, front = Math.cos(ph) < 0;
+      put(q, tp, crest ? FOAMCH[(q * 7 + tf) & 3] : h > 0.15 ? '-' : '_', crest ? FOAM[h > 0.62 ? 1 : 0] : gl > 0.2 ? GOLD[1] : P[2]);
+      for (let j = 1; j <= body; j++) { r = tp + j; const fj = j / body, hh = hash(q + tf * 3, r);
+        if (crest && j <= (front ? 3 : 1) && hh < 0.62 - j * 0.15) { put(q, r, j === 1 ? "'" : '.', FOAM[0]); continue; }
+        if (fj > 0.6 && hash(q, r) < 0.35) continue;
+        if (gl > 0 && hh < gl * 0.4) { put(q, r, '~', GOLD[Math.min(3, 1 + Math.floor(gl * 3))]); continue; }
+        put(q, r, j === 1 ? '~' : fj < 0.65 ? (front ? '=' : '/') : '-', P[j === 1 || (front && fj < 0.4) ? 2 : fj < 0.7 ? 1 : 0]); }
+    }
+    for (const o of rings) { if (Math.round(o.y - 1) !== yk) continue; const a = t - o.t0; if (a > 2.4) continue; const hw = (2 + a * 6) * o.sc;
+      for (let dx = -Math.floor(hw); dx <= hw; dx++) { const e = Math.abs(dx) / hw; if (hash(dx + tf, o.x) < (1 - a / 2.4) * (0.3 + 0.7 * e)) put(o.x + dx, o.y - (e < 0.4 && a < 0.5 ? 1 : 0), e > 0.75 ? '"' : a < 0.6 ? '^' : '~', FOAM[a < 1.2 ? 1 : 0]); } }
+    for (const d of dolph) if (d.b === k) drawDolphin(d, t);
+  }
+  // spray
+  for (const p of parts) { if (p.l <= 0) continue; p.l -= dt * 0.75; p.vy += 24 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+    put(p.x, p.y, p.vy < -4 ? "'" : p.l > 0.6 ? ':' : p.l > 0.3 ? '.' : ',', SPR[p.l > 0.45 ? 1 : 0]); }
+
+  ctx.clearRect(0, 0, W, H);
+  let gr = ctx.createRadialGradient(sx * CW, sy * CH, 0, sx * CW, sy * CH, R * CH * 3.2);
+  gr.addColorStop(0, 'rgba(255,190,110,.42)'); gr.addColorStop(0.35, 'rgba(255,120,90,.16)'); gr.addColorStop(1, 'rgba(255,90,110,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, hz * CH);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, hz * CH); ctx.clip();
+  gr = ctx.createLinearGradient(0, (sy - R) * CH, 0, hz * CH); gr.addColorStop(0, 'rgba(255,236,170,.55)'); gr.addColorStop(1, 'rgba(255,90,110,.5)');
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.ellipse((sx + 0.5) * CW, (sy + 0.5) * CH, RX * CW, R * CH, 0, 0, 6.2832); ctx.fill(); ctx.restore();
+  gr = ctx.createRadialGradient(sx * CW, hz * CH, 0, sx * CW, hz * CH, RX * CW * 1.6); gr.addColorStop(0, 'rgba(255,170,100,.30)'); gr.addColorStop(1, 'rgba(255,140,90,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, hz * CH, W, H - hz * CH);
+
+  const n = PAL.length; cnt.fill(0);
+  for (i = 0; i < N; i++) if (chb[i]) cnt[cob[i] + 1]++;
+  for (i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+  for (i = 0; i < N; i++) if (chb[i]) order[cnt[cob[i]]++] = i;
+  let k2 = 0;
+  for (let p = 0; p < n; p++) { const e = cnt[p]; if (e > k2) { ctx.fillStyle = PAL[p]; for (; k2 < e; k2++) { i = order[k2]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

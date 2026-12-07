@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Lotus Göleti</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1c1036; }
+  body { background: linear-gradient(180deg, #2c1750 0%, #6e2c7c 11%, #c64d8c 21%, #f8847e 29%, #ffc27a 34.5%, #e8727c 38%, #a8457e 50%, #5c2c70 68%, #2a1848 88%, #160c2c 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.65) saturate(1.45); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="fl"></canvas>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A calm lotus pond at sunset, in ASCII: three big pink lotus flowers (the largest up front) slowly breathing
+// open over broad lily pads, a couple of buds, wide open water with a path of sun glitter, a few fireflies,
+// and a red arched bridge silhouetted against the setting sun on the horizon.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, order, cnt, T = 0;
+const PAL = [], CHS = [];
+for (let i = 0; i < 128; i++) CHS.push(String.fromCharCode(i));
+// every colour is a pair: itself, and a dimmer tinted copy (index + 1) used for water reflections
+let RF = [0.8, 0.8, 0.9, 30, 0.42];
+const pal = (r, g, b, a = 1) => { PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`, `rgba(${r * RF[0] | 0},${g * RF[1] | 0},${Math.min(255, b * RF[2] + RF[3]) | 0},${(a * RF[4]).toFixed(3)})`); return PAL.length - 2; };
+// multi-stop colour ramp -> n palette indices
+const ramp = (st, n) => { const o = []; for (let i = 0; i < n; i++) { const f = (n > 1 ? i / (n - 1) : 0) * (st.length - 1), k = Math.min(st.length - 2, Math.floor(f)), u = f - k, a = st[k], b = st[k + 1], a3 = a[3] === undefined ? 1 : a[3], b3 = b[3] === undefined ? 1 : b[3];
+  o.push(pal(a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, +(a3 + (b3 - a3) * u).toFixed(3))); } return o; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+// RM = reflection mode: objects standing in water are drawn a second time flipped below row RB
+let RM = 0, RB = 0, RS = 0.8;
+const put = (q, r, ch, col) => {
+  if (RM) { const d = RB - r; if (d < 0) return; r = RB + 1 + d * RS; q += Math.sin(r * 0.9 + T * 1.4) * (0.35 + d * 0.07); col |= 1; }
+  q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let x = 0; x < s.length; x++) if (s[x] !== ' ') put(q + x, r, s[x], col); };
+// sprite: rows of text, colour looked up per character
+const sprite = (q, r, rows, cmap, def) => { for (let y = 0; y < rows.length; y++) { const s = rows[y]; for (let x = 0; x < s.length; x++) { const ch = s[x]; if (ch !== ' ') put(q + x, r + y, ch, cmap[ch] === undefined ? def : cmap[ch]); } } };
+// thick poly-line stroke: pts = [[x, y, halfWidth], ...]
+const stroke = (pts, fn) => { for (let k = 0; k < pts.length - 1; k++) { const [x0, y0, w0] = pts[k], [x1, y1, w1] = pts[k + 1], n = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 1.5) || 1;
+  for (let s = 0; s <= n; s++) { const f = s / n, x = x0 + (x1 - x0) * f, y = y0 + (y1 - y0) * f, w = w0 + (w1 - w0) * f; for (let dx = -w; dx <= w; dx += 1) fn(Math.round(x + dx), Math.round(y), dx, w); } } };
+// textured gradient sky with drifting streak clouds
+function skyFill(r0, r1, SKY, CLD, dens, cs, q0, q1) {
+  q0 = Math.max(0, Math.floor(q0 === undefined ? 0 : q0)); q1 = Math.min(COLS, Math.ceil(q1 === undefined ? COLS : q1));
+  for (let r = Math.max(0, r0); r < r1; r++) { const f = (r - r0) / (r1 - r0), ci = Math.min(SKY.length - 1, f * SKY.length | 0), row = r * COLS;
+    for (let q = q0; q < q1; q++) {
+      const n = noise(q * 0.028 + T * cs, r * 0.24) * 0.62 + noise(q * 0.085 - T * cs * 2, r * 0.55 + 7) * 0.38;
+      if (n > 0.62) { chb[row + q] = n > 0.73 ? 61 : n > 0.67 ? 126 : 45; cob[row + q] = CLD[ci]; }
+      else { const h = hash(q, r); if (h < dens) { chb[row + q] = h < dens * 0.5 ? 46 : h < dens * 0.8 ? 45 : 58; cob[row + q] = SKY[ci]; } }
+    } }
+}
+// mirror everything above the waterline wl into the water below it, with a ripple wobble
+function mirror(wl, squash, mask) {
+  const tt = Math.floor(T * 2);
+  for (let r = wl + 1; r < ROWS; r++) {
+    const src = wl - 1 - Math.floor((r - wl - 1) * squash); if (src < 0) break;
+    const amp = 0.3 + (r - wl) * 0.045;
+    for (let q = 0; q < COLS; q++) {
+      if (mask && !mask(q, r)) continue;
+      const sh = Math.round(Math.sin(r * 0.9 + T * 1.2 + q * 0.02) * amp), s = src * COLS + clamp(q + sh, 0, COLS - 1);
+      if (!chb[s]) continue;
+      const i = r * COLS + q; chb[i] = (r * 3 + q + tt) % 11 === 0 ? 126 : chb[s]; cob[i] = cob[s] | 1;
+    }
+  }
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Uint8Array(COLS * ROWS); cob = new Uint16Array(COLS * ROWS); order = new Int32Array(COLS * ROWS); cnt = new Int32Array(PAL.length + 1);
+  init();
+}
+// draw the buffers bucketed by colour (counting sort, no per-frame allocation), then the bloom copy
+function render() {
+  const n = chb.length, np = PAL.length; cnt.fill(0);
+  for (let i = 0; i < n; i++) if (chb[i] > 32) cnt[cob[i] + 1]++;
+  for (let p = 0; p < np; p++) cnt[p + 1] += cnt[p];
+  for (let i = 0; i < n; i++) if (chb[i] > 32) order[cnt[cob[i]]++] = i;
+  ctx.clearRect(0, 0, W, H);
+  let k = 0;
+  for (let p = 0; p < np; p++) { const end = cnt[p]; if (end === k) continue; ctx.fillStyle = PAL[p];
+    for (; k < end; k++) { const i = order[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, (i / COLS | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; T = now / 1000; chb.fill(0); draw(T); render();
+}
+addEventListener('resize', resize);
+// solid underlay: one flat colour per cell on a static canvas beneath the characters, so masses read as solid
+const bgc = document.getElementById('bg'), bctx = bgc.getContext('2d'); let U;
+function underReset() { bgc.width = W * DPR; bgc.height = H * DPR; bctx.setTransform(DPR, 0, 0, DPR, 0, 0); U = new Float32Array(COLS * ROWS * 4); }
+const us = (q, r, R, G, B, A) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = (r * COLS + q) * 4; U[i] = R; U[i + 1] = G; U[i + 2] = B; U[i + 3] = A; };
+// paints the underlay; with a waterline it first adds a dim mirrored copy of everything above it
+function underPaint(wl, squash, k) {
+  if (wl) for (let r = wl + 1; r < ROWS; r++) { const src = wl - 1 - Math.floor((r - wl - 1) * squash); if (src < 0) break;
+    for (let q = 0; q < COLS; q++) { const s = (src * COLS + q) * 4, i = (r * COLS + q) * 4; if (U[s + 3] > 0 && U[i + 3] === 0) { U[i] = U[s] * 0.8; U[i + 1] = U[s + 1] * 0.75; U[i + 2] = U[s + 2] * 0.9 + 14; U[i + 3] = U[s + 3] * k; } } }
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) { const i = (r * COLS + q) * 4; if (U[i + 3] > 0) { bctx.fillStyle = `rgba(${U[i] | 0},${U[i + 1] | 0},${U[i + 2] | 0},${U[i + 3].toFixed(3)})`; bctx.fillRect(q * CW, r * CH, CW, CH); } }
+}
+// calm sky: faint gradient texture plus a few drifting streak clouds; cov(f) = cloud threshold at height fraction f (higher = fewer)
+function sky(r1, SKY, CLD, dens, cs, cov) {
+  for (let r = 0; r < r1; r++) { const f = r / r1, ci = Math.min(SKY.length - 1, f * SKY.length | 0), row = r * COLS, th = cov(f);
+    for (let q = 0; q < COLS; q++) {
+      const n = noise(q * 0.022 + T * cs, r * 0.21) * 0.65 + noise(q * 0.07 - T * cs * 1.7, r * 0.5 + 7) * 0.35;
+      if (n > th) { const e = n - th; chb[row + q] = e > 0.09 ? 61 : e > 0.04 ? 126 : 45; cob[row + q] = CLD[clamp(ci + (e > 0.09 ? -1 : e > 0.04 ? 0 : 1), 0, CLD.length - 1)]; }
+      else { const h = hash(q, r); if (h < dens) { chb[row + q] = h < dens * 0.5 ? 46 : h < dens * 0.8 ? 45 : 58; cob[row + q] = SKY[ci]; } }
+    } }
+}
+// Fuji-like volcano into the static cell list: concave slopes, notched crater rim, gullies shaded by the light side
+// (sgn = +1 light from the right, -1 from the left), snow cap with fingers down the gullies, haze toward the foot
+function buildFuji(add, o) {
+  const fh = o.wl - o.peak, prof = new Float32Array(COLS), mix = (a, b, k) => a + (b - a) * k;
+  for (let q = 0; q < COLS; q++) { const dq = q - o.fq, d = Math.abs(dq) / (dq < 0 ? o.hwL : o.hwR);
+    let h = Math.pow(Math.max(0, 1 - d), o.p) * 1.07; if (dq > 0) h += 0.028 * Math.exp(-Math.pow((d - 0.3) / 0.055, 2));
+    prof[q] = o.wl - Math.min(h, 1 - hash(Math.floor(q / 2), 9) * 0.024 - (Math.abs(dq) < 2 ? 0.02 : 0)) * fh; }
+  for (let q = 0; q < COLS; q++) { const top = Math.ceil(prof[q]); if (top >= o.wl) continue;
+    for (let r = top; r < o.wl; r++) {
+      const hgt = (o.wl - r) / fh, ax = (q - o.fq) / (r - o.peak + 5), h = hash(q, r), h2 = hash(q >> 1, r >> 1);
+      const ridge = Math.cos(ax * 9 + Math.sin(hgt * 4) * 0.5) * 0.6 + Math.cos(ax * 23 + 1.3) * 0.4;
+      const lit = 0.5 + o.sgn * Math.tanh(ax * 2.2) * 0.27 + o.sgn * ridge * 0.19 + (h - 0.5) * 0.13;
+      const fing = Math.pow(0.5 + 0.5 * Math.sin(ax * 15 + Math.sin(ax * 6) * 0.8), 3), fing2 = Math.pow(0.5 + 0.5 * Math.sin(ax * 41 + 2), 4);
+      const snowline = o.snow - 0.2 * fing - 0.07 * fing2 + (h2 - 0.5) * 0.04, haze = clamp(1 - hgt / 0.46, 0, 1), hz = haze * haze, left = q < o.fq;
+      if (hgt > snowline) { const lv = clamp(Math.floor(lit * 6.4 - 0.4), 0, 4), k = lv / 4;
+        us(q, r, mix(o.US0[0], o.US1[0], k), mix(o.US0[1], o.US1[1], k), mix(o.US0[2], o.US1[2], k), 0.9);
+        if (r === top) { const sl = Math.abs(prof[Math.max(0, q - 1)] - prof[Math.min(COLS - 1, q + 1)]) / 2; add(q, r, sl < 0.3 ? '_' : left ? '/' : '\\', o.EDGE); }
+        else add(q, r, hgt - snowline < 0.025 ? (left ? '/' : '\\') : ':+*%#'[lv], o.SNOW[lv]);
+      } else { const k = clamp(lit * 0.75 + 0.1, 0, 1);
+        us(q, r, mix(mix(o.UR0[0], o.UR1[0], k), o.UH[0], hz), mix(mix(o.UR0[1], o.UR1[1], k), o.UH[1], hz), mix(mix(o.UR0[2], o.UR1[2], k), o.UH[2], hz), 0.94 - hz * 0.3);
+        if (r === top) { const sl = Math.abs(prof[Math.max(0, q - 1)] - prof[Math.min(COLS - 1, q + 1)]) / 2; add(q, r, sl < 0.3 ? '_' : left ? '/' : '\\', o.FUJ[5]); }
+        else add(q, r, h < 0.3 ? (left ? '/' : '\\') : h < 0.3 + 0.42 * (1 - haze) ? (o.sgn * ridge > 0.3 ? '%' : '=') : h < 0.85 ? ':' : '.', o.FUJ[clamp(Math.floor(lit * 4.2 + hz * 2.4), 0, 6)]);
+      }
+    } }
+}
+RF = [0.92, 0.78, 0.9, 22, 0.55];
+const SKY = ramp([[98, 50, 146, .7], [180, 70, 162, .75], [246, 104, 160, .8], [255, 150, 140, .9], [255, 200, 132, .95], [255, 234, 164, 1]], 10);
+const CLD = ramp([[186, 92, 184, .95], [255, 128, 182, 1], [255, 178, 152, 1], [255, 226, 162, 1], [255, 246, 204, 1]], 10);
+const SKYEND = PAL.length;   // colours below this index are sky: they are not mirrored, so the water stays clear
+const SUN = ramp([[255, 138, 96, .95], [255, 196, 120, 1], [255, 232, 160, 1], [255, 250, 224, 1]], 4), SUNH = pal(255, 190, 130, .5);
+const FAR = [pal(136, 62, 122, .95), pal(92, 44, 100, 1), pal(60, 30, 76, 1)];
+const BR = pal(238, 54, 46), BRD = pal(156, 30, 42), BRL = pal(255, 134, 100), BRK = pal(72, 32, 50), GOLD = pal(255, 210, 120);
+const WAT = ramp([[255, 214, 150, .7], [255, 156, 150, .6], [236, 104, 168, .5], [150, 72, 166, .45], [92, 54, 140, .4], [58, 40, 112, .4]], 10), RIP = pal(255, 226, 214, .7), GLIT = [pal(255, 190, 110, .85), pal(255, 240, 190, 1)];
+const PAD = ramp([[20, 70, 72], [34, 108, 88], [70, 148, 98], [140, 198, 116], [216, 238, 150]], 5), PADRIM = pal(255, 170, 160);
+const LOT = ramp([[168, 22, 108], [226, 40, 136], [252, 78, 160], [255, 118, 186], [255, 160, 208], [255, 200, 226], [255, 236, 242]], 7);
+const POD = pal(255, 220, 96), POD2 = pal(214, 150, 56), STEM = pal(96, 160, 104), STEMD = pal(52, 104, 84);
+const FLY = [pal(190, 230, 110, .6), pal(236, 255, 150, 1)];
+
+let wl, bm, si, sk, sc, sn, pi, pk, pc, pn, flowers, flies;
+// the flowers move, so their solid backing is repainted every frame on its own small layer
+const flc = document.getElementById("fl"), fctx = flc.getContext("2d"), LOTU = [[168, 22, 108], [226, 40, 136], [252, 78, 160], [255, 118, 186], [255, 160, 208], [255, 200, 226], [255, 236, 242]].map(c => `rgb(${c[0] * 0.5 | 0},${c[1] * 0.42 | 0},${c[2] * 0.5 | 0})`);
+const PA = new Float32Array(16), PS = new Float32Array(16), PC = new Float32Array(16), PL = new Float32Array(16), PB = new Uint8Array(16);
+
+function init() {
+  underReset(); flc.width = W * DPR; flc.height = H * DPR; fctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  wl = Math.floor(ROWS * 0.36); bm = COLS * 0.5; seed = 3;
+  const I = [], K = [], C = [], add = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; I.push(r * COLS + q); K.push(ch.charCodeAt(0)); C.push(col); };
+  // --- far bank: one soft, low tree line, a little taller toward the edges
+  for (let q = 0; q < COLS; q++) { const u = q / COLS, hg = 2.2 + 1.2 * Math.sin(q * 0.045) + 0.8 * Math.sin(q * 0.12 + 2) + 3.5 * Math.pow(Math.abs(u - 0.5) * 2, 2) + Math.sin(q * 0.31) * 0.35, top = Math.floor(wl - hg);
+    for (let r = top; r < wl; r++) { add(q, r, r === top ? (hash(q, 4) < 0.5 ? '^' : '*') : hash(q, r) < 0.5 ? '%' : '#', r === top ? FAR[0] : r === top + 1 ? FAR[1] : FAR[2]); us(q, r, 50, 24, 64, 1); } }
+  // --- the arched bridge: a clean deck, an open railing with gold-capped posts, two slender piers
+  const hs = COLS * 0.21, ah = ROWS * 0.125;
+  for (let q = Math.ceil(bm - hs); q <= bm + hs; q++) { const u = (q - bm) / hs, y = Math.round(wl - 1 - ah * (1 - u * u)), k = q - Math.ceil(bm - hs), post = k % 9 === 0;
+    add(q, y, '=', BRL); add(q, y + 1, '#', BR); us(q, y, 150, 30, 36, 1); us(q, y + 1, 110, 22, 34, 1);
+    if (y + 2 < wl) { add(q, y + 2, '"', BRD); }
+    add(q, y - 3, '=', BR);
+    if (post) { for (let j = 1; j <= 3; j++) { add(q, y - j, '#', BRK); us(q, y - j, 60, 22, 36, 1); } add(q, y - 4, 'o', GOLD); } else if (k % 3 === 0) { add(q, y - 2, '|', BRD); add(q, y - 1, '|', BRD); }
+    if (Math.abs(Math.abs(u) - 0.62) < 1.2 / hs) for (let r = y + 2; r < wl; r++) { add(q, r, '#', BRD); us(q, r, 84, 18, 32, 1); } }
+  si = Int32Array.from(I); sk = Uint8Array.from(K); sc = Uint16Array.from(C); sn = I.length;
+  underPaint(wl, 1, 0.4);
+  // --- flowers [x, y of the water under the flower, size, phase, bud] and their lily pads, sorted far -> near
+  flowers = [[0.86, 0.5, 0.8, 4.1, 0], [0.4, 0.55, 0.62, 1.0, 1], [0.24, 0.68, 1.5, 2.2, 0], [0.88, 0.72, 0.9, 3.0, 1], [0.63, 0.85, 2.25, 0.3, 0]]
+    .map(([x, y, s, ph, bud]) => ({ x: Math.round(COLS * x), y: Math.round(ROWS * y), s, ph, bud }));
+  const pads = [], kx = COLS / 206;
+  for (const f of flowers) { pads.push({ x: f.x - 8 * f.s * kx, y: f.y + 0.8, rx: 10.5 * f.s * kx, na: 0.6 }); if (!f.bud) pads.push({ x: f.x + 9 * f.s * kx, y: f.y - 0.6, rx: 8 * f.s * kx, na: 2.6 }); }
+  for (const [x, y, rx, na] of [[0.1, 0.93, 21, 5.4], [0.4, 0.9, 16, 1.2], [0.93, 0.9, 17, 3.6], [0.08, 0.56, 9, 2.0], [0.62, 0.5, 6.5, 4.4], [0.14, 0.46, 5.5, 0.4]]) pads.push({ x: COLS * x, y: ROWS * y, rx: rx * kx, na });
+  pads.sort((a, b) => a.y - b.y);
+  I.length = K.length = C.length = 0;
+  pads.forEach((p, id) => { const rx = p.rx, ry = Math.max(1.2, rx * 0.3);
+    for (let dy = -Math.ceil(ry); dy <= ry; dy++) for (let dx = -Math.ceil(rx); dx <= rx; dx++) {
+      const nx = dx / rx, ny = dy / ry, d = nx * nx + ny * ny; if (d > 1) continue;
+      const ang = Math.atan2(ny, nx); let da = Math.abs(ang - p.na + 3.1416) % 6.2832; da = Math.abs(da - 3.1416); if (da > 2.94 && d > 0.03) continue;
+      const q = Math.round(p.x + dx), r = Math.round(p.y + dy), h = hash(q + id * 17, r), rim = d > 0.74, vein = Math.abs(Math.sin(ang * 4 + id)) < 0.13 && d > 0.06 && d < 0.74;
+      const lv = clamp(Math.floor(1.8 - ny * 1.6 - nx * 0.3 + (vein ? 1 : 0) + (h - 0.5) * 0.9), 0, 4);
+      add(q, r, rim ? (Math.abs(nx) > 0.8 ? (nx < 0 ? '(' : ')') : ny < 0 ? '=' : '_') : vein ? (Math.abs(nx) > Math.abs(ny) * 2.2 ? '-' : nx * ny > 0 ? '\\' : '/') : h < 0.5 ? '%' : '#',
+        rim ? (ny < -0.15 ? PADRIM : PAD[ny > 0.3 ? 0 : 3]) : PAD[lv]);
+      us(q, r, 14 + lv * 5, 46 + lv * 12, 52 + lv * 5, 1); } });
+  pi = Int32Array.from(I); pk = Uint8Array.from(K); pc = Uint16Array.from(C); pn = I.length;
+  underPaint(0, 1, 0);
+  flies = Array.from({ length: 9 }, () => ({ x: rnd() * COLS, y: wl + 3 + rnd() * ROWS * 0.35, ph: rnd() * 6.3, sp: 0.5 + rnd() * 0.6 }));
+}
+
+// one lotus: a fan of pointed petals (seven behind, four in front) spreading by "open" (0 = bud, 1 = full bloom)
+function lotus(f, open, t) {
+  const L = 8 * f.s * ROWS / 82, asp = CW / CH, fx = f.x, stem = Math.round(3 + 3 * f.s), fy = f.y - stem; let n = 0;
+  for (let k = -3; k <= 3; k++) { PA[n] = k * 0.47 * open; PL[n] = L * (1 - Math.abs(k) * 0.035); PB[n++] = 1; }
+  for (let k = -2; k <= 1; k++) { PA[n] = (k + 0.5) * 0.42 * open; PL[n] = L * 0.8; PB[n++] = 0; }
+  for (let i = 0; i < n; i++) { PS[i] = Math.sin(PA[i]); PC[i] = Math.cos(PA[i]); }
+  for (let k = 1; k <= stem; k++) { put(fx, fy + k, k % 3 ? '|' : '!', STEM); if (f.s > 1) put(fx + 1, fy + k, '|', STEMD); }
+  const wq = Math.ceil(L / asp * (0.35 + open * 0.75)) + 1;
+  for (let dr = -Math.ceil(L) - 1; dr <= 1; dr++) for (let dq = -wq; dq <= wq; dq++) {
+    const X = dq * asp, Y = -dr + 0.3; let best = -1, bu = 0, bv = 0, bz = -9;
+    for (let i = 0; i < n; i++) { const u = (X * PS[i] + Y * PC[i]) / PL[i]; if (u <= 0.02 || u >= 1) continue;
+      const wp = PL[i] * (PB[i] ? 0.27 : 0.3) * Math.sin(3.1416 * Math.pow(u, 0.68)), v = (X * PC[i] - Y * PS[i]) / (wp + 0.01); if (v < -1 || v > 1) continue;
+      const z = (PB[i] ? 0 : 10) - Math.abs(PA[i]) * 3; if (z > bz) { bz = z; best = i; bu = u; bv = v; } }
+    if (best < 0) continue;
+    const edge = Math.abs(bv) > 0.78, mid = Math.abs(bv) < 0.1 && bu > 0.3 && bu < 0.8 && f.s > 1, h = hash(dq + f.ph * 9, dr);
+    const lv = clamp(Math.floor(5.9 - bu * 3.3 - (edge ? 1.4 : 0) - (PB[best] ? 1 : 0) + bv * 0.5 + (mid ? 0.8 : 0) + (h - 0.5) * 0.9), 0, 6);
+    fctx.fillStyle = LOTU[lv]; fctx.fillRect((fx + dq) * CW, (fy + dr) * CH, CW, CH);
+    put(fx + dq, fy + dr, edge ? (bv < 0 ? (PA[best] < -0.5 ? '\\' : '(') : (PA[best] > 0.5 ? '/' : ')')) : bu > 0.88 ? '^' : mid ? '|' : lv > 4 ? '@' : lv > 3 ? '#' : lv > 2 ? '%' : '*', LOT[lv]);
+  }
+  if (open > 0.55) { const w = Math.round(1 + 2.2 * f.s * open); for (let x = -w; x <= w; x++) { put(fx + x, fy, Math.abs(x) === w ? (x < 0 ? '(' : ')') : 'o', Math.abs(x) === w ? POD2 : POD); if (Math.abs(x) < w && f.s > 0.7) put(fx + x, fy - 1, ':', POD); } }
+}
+// mirror of sun, bank and bridge only (sky cells are skipped)
+function mirrorScene() {
+  for (let r = wl + 1; r < ROWS; r++) { const src = wl - 1 - (r - wl - 1); if (src < 0) break; const amp = 0.3 + (r - wl) * 0.05;
+    for (let q = 0; q < COLS; q++) { const sh = Math.round(Math.sin(r * 0.9 + T * 1.1 + q * 0.02) * amp), s = src * COLS + clamp(q + sh, 0, COLS - 1);
+      if (!chb[s] || cob[s] < SKYEND) continue; const i = r * COLS + q; chb[i] = chb[s]; cob[i] = cob[s] | 1; } }
+}
+const skyCov = f => 0.74 - 0.05 * f;
+
+function draw(t) {
+  sky(wl, SKY, CLD, 0.1, 0.007, skyCov);
+  // setting sun behind the bridge
+  const sx = bm, sy = wl - 1.5, SR = ROWS * 0.105, asp = CH / CW;
+  for (let r = Math.floor(sy - SR * 1.8); r < wl; r++) for (let q = Math.floor(sx - SR * 1.8 * asp); q <= sx + SR * 1.8 * asp; q++) {
+    const d = Math.hypot((q - sx) / asp, r - sy) / SR;
+    if (d < 1) put(q, r, d < 0.5 ? '@' : d < 0.8 ? '#' : '%', SUN[d < 0.5 ? 3 : d < 0.8 ? 2 : 1]);
+    else if (d < 1.8 && hash(q, r + Math.floor(t * 1.5)) < (1.8 - d) * 0.45) put(q, r, d < 1.3 ? '*' : '.', d < 1.3 ? SUN[0] : SUNH);
+  }
+  for (let i = 0; i < sn; i++) { chb[si[i]] = sk[i]; cob[si[i]] = sc[i]; }
+  // open water: a few long, slow ripple lines in the colours of the sky, then the reflection and the sun's glitter path
+  for (let r = wl + 1; r < ROWS; r++) { const col = WAT[Math.min(9, (r - wl) / (ROWS - wl) * 10 | 0)], row = r * COLS, dir = r & 1 ? 1 : -1;
+    for (let q = 0; q < COLS; q++) { const n = noise(q * 0.07 + t * 0.06 * dir, r * 1.37); if (n > 0.76) { chb[row + q] = n > 0.84 ? 126 : 45; cob[row + q] = col; } } }
+  mirrorScene();
+  for (let q = 0; q < COLS; q++) put(q, wl, hash(q, Math.floor(t * 1.5)) < 0.5 ? '~' : '-', RIP);
+  for (let r = wl + 1; r < ROWS * 0.8; r++) { const w = 2 + (r - wl) * 0.2; for (let k = 0; k < w; k++) { const h = hash(k * 7 + r, Math.floor(t * 3 + r * 0.3)); if (h < 0.5) put(sx + (hash(r, k + Math.floor(t * 2)) - 0.5) * w * 2.4, r, h < 0.18 ? '=' : '~', GLIT[h < 0.22 ? 1 : 0]); } }
+  for (let i = 0; i < pn; i++) { chb[pi[i]] = pk[i]; cob[pi[i]] = pc[i]; }
+  fctx.clearRect(0, 0, W, H);
+  // lotus flowers, far -> near, breathing slowly between half and fully open; buds stay closed
+  for (const f of flowers) { const e = 0.5 + 0.5 * Math.sin(t * 0.11 + f.ph); lotus(f, f.bud ? 0.1 + 0.05 * e : 0.62 + 0.38 * e * e * (3 - 2 * e), t); }
+  for (const f of flies) { f.x += Math.sin(t * 0.3 * f.sp + f.ph) * 0.2; f.y += Math.cos(t * 0.4 * f.sp + f.ph * 2) * 0.08; if (f.x < 0) f.x += COLS; if (f.x >= COLS) f.x -= COLS;
+    const b = Math.sin(t * 1.6 * f.sp + f.ph); if (b > 0) put(f.x, f.y, b > 0.7 ? '*' : '.', FLY[b > 0.7 ? 1 : 0]); }
+}
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

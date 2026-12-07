@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kraken</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #010612; }
+  body { background: linear-gradient(180deg, #070b22 0%, #0d1638 12.5%, #0e4a78 13.5%, #0a3560 26%, #062347 45%, #03132d 68%, #010814 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// The kraken in ASCII: a tiny boat with a lantern bobs on the night surface, and far below it a giant
+// octopus fills the deep. Eight huge tentacles (shaded tubes with pale sucker-lined undersides and lit rims)
+// slowly wave and curl their spiral tips up toward the hull, the mantle breathes, and one enormous golden
+// eye tracks the boat and blinks. Schools of fish scatter away from the arms, bubbles rise, moonlight shafts
+// and marine snow fade into a dark blue depth gradient.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, order, cnt, last = 0;
+let sf, kx, ky, RX, RY, stars, snow, bubbles, bi = 0, fish, tents, tpX, tpY, tpN, rays, blinkT = 3, lid = 0;
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const rgb = (r, gg, b, a) => pal('rgba(' + (r | 0) + ',' + (gg | 0) + ',' + (b | 0) + ',' + (a === undefined ? 1 : a) + ')');
+const STAR = [rgb(150, 160, 210, .7), rgb(235, 240, 255, .95)], MOONC = rgb(255, 244, 200);
+const SURF = [rgb(70, 150, 210, .7), rgb(150, 215, 250, .95), rgb(235, 250, 255, 1)];
+const RAY = [rgb(90, 170, 225, .14), rgb(120, 195, 240, .24), rgb(160, 220, 250, .36)];
+const SNOW = [rgb(120, 165, 205, .22), rgb(170, 205, 235, .42)];
+const K = [rgb(58, 12, 40), rgb(104, 20, 52), rgb(158, 34, 60), rgb(210, 58, 68), rgb(246, 108, 88), rgb(255, 172, 132)];
+const KB = [rgb(26, 20, 62), rgb(44, 28, 88), rgb(66, 40, 112), rgb(96, 60, 146), rgb(128, 96, 190), rgb(128, 96, 190)];
+const KU = [rgb(190, 104, 124), rgb(236, 160, 164), rgb(255, 220, 208)], KUB = [rgb(70, 54, 120), rgb(104, 84, 160), rgb(150, 130, 205)];
+const EYE = [rgb(110, 58, 8), rgb(196, 118, 14), rgb(250, 176, 30), rgb(255, 226, 96), rgb(255, 252, 214)], PUP = rgb(8, 4, 10), GLINT = rgb(255, 255, 255);
+const HULL = [rgb(92, 52, 36), rgb(160, 96, 56), rgb(214, 150, 90)], SAIL = rgb(226, 220, 200), LAN = rgb(255, 232, 150), LREF = [rgb(255, 170, 70, .5), rgb(255, 214, 120, .85)];
+const FISH = [[rgb(190, 228, 245, .95), rgb(110, 160, 200, .8)], [rgb(255, 208, 96, .95), rgb(224, 140, 60, .8)]];
+const BUB = [rgb(150, 210, 245, .45), rgb(205, 240, 255, .8)];
+const BOAT = ["     |\\", "     |#\\", "  *  |##\\", "  |& |___\\", "\\_|__|______/", " \\=========/"];
+const CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const vn = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const put = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); order = new Int32Array(N); cnt = new Int32Array(PAL.length + 1);
+  sf = Math.round(ROWS * 0.13); kx = COLS * 0.5; ky = ROWS * 0.8; RX = Math.min(COLS * 0.15, ROWS * 0.36); RY = ROWS * 0.2;
+  const S = ROWS / 82;   // tentacle sizes scale with the screen height
+  // x offset (cols), y offset (rows), start angle, length, base half-width, bend, tip curl, phase, back layer?
+  tents = [[-13, -1, -1.98, 78, 4.2, -0.45, 5.5, 0.3, 1], [12, -1, -1.18, 84, 4.2, 0.4, -5.5, 2.1, 1], [3, -6, -1.6, 72, 3.8, 0.25, 5, 4.2, 1],
+           [-40, 11, -2.45, 108, 5.4, 1.0, 3.6, 1.2, 0], [40, 11, -0.72, 112, 5.4, -1.05, -3.4, 3.3, 0],
+           [-16, 13, -2.95, 82, 5.6, 0.35, -6, 5.1, 0], [16, 13, -0.2, 82, 5.6, -0.3, 6, 0.8, 0],
+           [-26, 10, -2.5, 94, 6.3, 1.2, 5, 2.7, 0], [26, 10, -0.66, 98, 6.3, -1.2, -5, 4.6, 0]]
+    .map(a => ({ ox: a[0] * S, oy: a[1] * S, th: a[2], L: a[3] * S, w: a[4] * S, bend: a[5], curl: a[6], ph: a[7], back: a[8] }));
+  tpX = new Float32Array(600); tpY = new Float32Array(600); tpN = 0;
+  stars = Array.from({ length: 46 }, () => ({ q: Math.floor(Math.random() * COLS), r: Math.floor(Math.random() * (sf - 2)), ph: Math.random() * 6.3 }));
+  snow = Array.from({ length: 230 }, () => ({ x: Math.random() * COLS, y: sf + Math.random() * (ROWS - sf), s: 0.03 + Math.random() * 0.07, ph: Math.random() * 6.3 }));
+  bubbles = Array.from({ length: 80 }, () => ({ l: 0, x: 0, y: 0, v: 0, ph: 0 }));
+  fish = []; for (let s = 0; s < 2; s++) for (let k = 0; k < 48; k++) fish.push({ x: COLS * (0.25 + s * 0.5) + (Math.random() - 0.5) * 30, y: ROWS * (0.3 + s * 0.12) + (Math.random() - 0.5) * 10, vx: Math.random() - 0.5, vy: (Math.random() - 0.5) * 0.3, s });
+  rays = Array.from({ length: 6 }, (_, i) => ({ x: COLS * (0.06 + i * 0.17 + Math.random() * 0.05), w: 2 + Math.random() * 4, ph: Math.random() * 6.3 }));
+}
+
+// one tentacle: integrate a curling spine and stamp shaded cross-sections along it
+function tentacle(T, t) {
+  const n = Math.ceil(T.L * 1.7), dl = T.L / n, P = T.back ? KB : K, U = T.back ? KUB : KU, side = T.curl > 0 ? 1 : -1;
+  let x = kx + T.ox, yu = (ky + T.oy) * ASP; const cf = T.curl * (0.78 + 0.22 * Math.sin(t * 0.23 + T.ph));
+  for (let j = 0; j <= n; j++) {
+    const s = j / n, th = T.th + T.bend * s + 0.5 * Math.sin(8.2 * s - t * 0.5 + T.ph) * s + 0.12 * Math.sin(t * 0.31 + T.ph * 2) + cf * s * s * s;
+    const cs = Math.cos(th), sn = Math.sin(th), w = T.w * Math.pow(1 - s, 0.8) + 0.7, nx = -sn, ny = cs, arc = j * dl, suck = arc % 3.2 < 1.5;
+    if (j % 7 === 0 && tpN < 600) { tpX[tpN] = x; tpY[tpN++] = yu / ASP; }
+    for (let o = -w; o <= w; o += 0.45) {
+      const q = Math.round(x + nx * o), r = Math.round((yu + ny * o) / ASP); if (r <= sf + 1 || r >= ROWS || q < 0 || q >= COLS) continue;
+      const v = o / w * side, up = ny * o < -0.15 * w; let ch, col;
+      if (v > 0.5) { if (v > 0.9) { ch = up ? '\'' : ','; col = U[1]; } else if (suck && v < 0.86) { ch = w > 2.6 ? 'O' : 'o'; col = U[2]; } else { ch = ':'; col = U[0]; } }
+      else if (v < -0.8) { ch = up ? '=' : '#'; col = up ? P[5] : P[0]; }
+      else { const h = hash(q, r); ch = h < 0.1 ? '@' : h < 0.45 ? '%' : h < 0.8 ? '#' : '&'; col = P[v > 0.15 ? 3 : v > -0.4 ? 2 : 1]; if (up && v < -0.55) col = P[4]; }
+      const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col;
+    }
+    x += cs * dl; yu += sn * dl;
+  }
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  const t = now / 1000; let i, q, r;
+  chb.fill(0); tpN = 0;
+  const asp = ASP, bx = Math.round(COLS * 0.5 + Math.sin(t * 0.06) * COLS * 0.09), bob = Math.round(Math.sin(t * 0.9) * 0.6);
+
+  // night sky, crescent moon
+  for (const s of stars) { const v = Math.sin(t * 1.5 + s.ph); if (v > -0.5) put(s.q, s.r, v > 0.75 ? '+' : '.', STAR[v > 0.3 ? 1 : 0]); }
+  const mq = Math.round(COLS * 0.2), mr = Math.max(3, sf - 7); put(mq + 1, mr, '.', MOONC); put(mq + 2, mr, '-', MOONC); put(mq, mr + 1, '(', MOONC); put(mq + 1, mr + 1, '(', MOONC); put(mq + 1, mr + 2, '`', MOONC); put(mq + 2, mr + 2, '-', MOONC);
+
+  // moonlight shafts and marine snow
+  const rayLen = (ROWS - sf) * 0.62;
+  for (const ry of rays) { const str = 0.5 + 0.5 * Math.sin(t * 0.3 + ry.ph), sway = Math.sin(t * 0.17 + ry.ph) * 4;
+    for (r = 1; r < rayLen; r++) { const f = r / rayLen, cx = ry.x + sway + r * 0.3, w = ry.w * (1 + f * 1.6);
+      for (q = Math.floor(cx - w); q <= cx + w; q++) { const I = str * (1 - Math.abs(q - cx) / (w + 0.5)) * Math.pow(1 - f, 1.3);
+        if (I > 0.05 && hash(q + Math.floor(t * 3), r) < I * 1.1) put(q, sf + r, I > 0.45 ? '|' : I > 0.25 ? ':' : '.', RAY[Math.min(2, Math.floor(I * 4))]); } } }
+  for (const s of snow) { s.y += s.s; s.x += Math.sin(t * 0.5 + s.ph) * 0.03; if (s.y > ROWS) { s.y = sf + 1; s.x = Math.random() * COLS; } put(s.x, s.y, s.s > 0.075 ? ',' : '.', SNOW[s.s > 0.065 ? 1 : 0]); }
+
+  // back tentacles, then the mantle
+  for (const T of tents) if (T.back) tentacle(T, t);
+  const br = 1 + 0.025 * Math.sin(t * 0.8), ry2 = RY * br, rx2 = RX * (2 - br);
+  for (r = Math.max(sf + 2, Math.floor(ky - ry2)); r < ROWS; r++) { const ndy = (r - ky) / ry2, hw = ndy < 0 ? Math.sqrt(1 - ndy * ndy) * rx2 : rx2 * (1 - ndy * 0.18);
+    for (q = Math.ceil(kx - hw); q <= kx + hw; q++) { const ndx = (q - kx) / hw * (ndy < 0 ? Math.sqrt(1 - ndy * ndy) : 1), nd = ndy < 0 ? Math.hypot(ndx, ndy) : Math.abs(ndx), n = vn(q * 0.14, r * 0.24 + 5);
+      if (nd > 0.94) { put(q, r, ndy < -0.3 ? '=' : '#', ndy < 0.1 ? K[5] : K[4]); continue; }
+      const li = Math.max(0, Math.min(0.999, 0.52 - ndy * 0.5 - nd * nd * 0.3 + (n - 0.5) * 0.55));
+      put(q, r, n < 0.33 ? 'o' : n < 0.48 ? '%' : n < 0.72 ? '#' : '&', K[Math.floor(li * 5)]); } }
+  // the eye: golden iris rings, slit pupil that tracks the boat, glint, and lids that blink
+  blinkT -= dt; if (blinkT < 0) blinkT = 4 + Math.random() * 5;
+  lid = blinkT < 0.5 ? Math.min(1, 1.35 - Math.abs(blinkT - 0.25) / 0.25 * 1.35) : 0;
+  const open = (1 - lid) * (0.9 + 0.1 * Math.sin(t * 0.4)), ex = kx, ey = Math.round(ky - RY * 0.3), erx = RX * 0.56, ery = RY * 0.43, look = Math.max(-1, Math.min(1, (bx + 6 - kx) / (COLS * 0.1)));
+  for (r = Math.floor(ey - ery - 1); r <= ey + ery + 1; r++) for (q = Math.floor(ex - erx - 2); q <= ex + erx + 2; q++) {
+    const dx = (q - ex) / erx, dy = (r - ey) / ery, dn = Math.hypot(dx, dy);
+    if (dn > 1.22) continue;
+    if (dn > 1 || Math.abs(dy) > open * Math.sqrt(Math.max(0, 1 - dx * dx * 0.85))) { if (dn <= 1.22) put(q, r, dn > 1 ? (dy < 0 ? '~' : '_') : Math.abs(Math.abs(dy) - open) < 0.2 ? '=' : '~', dn > 1 ? K[dy < 0 ? 5 : 1] : K[dy < 0 ? 4 : 2]); continue; }
+    const px = dx - look * 0.2, py = dy + 0.08;
+    if (Math.abs(px) < 0.5 && Math.abs(py) < (0.1 + 0.13 * Math.cos(px * 3.1)) * (1 + 0.15 * Math.sin(t * 0.7))) { put(q, r, '#', PUP); continue; }
+    const a = Math.atan2(dy * ery * asp, dx * erx), fl = hash(Math.floor(a * 9), 3), pd = Math.hypot(px * 0.8, py * 1.5);
+    put(q, r, dn > 0.88 ? '#' : fl < 0.3 ? '|' : pd < 0.5 ? '@' : fl < 0.65 ? '%' : '=', dn > 0.88 ? EYE[0] : EYE[Math.max(1, Math.min(4, Math.floor(4.9 - pd * 3.3 + (fl - 0.5) * 0.9 + 0.3 * Math.sin(t * 1.3))))]);
+  }
+  if (open > 0.5) { put(ex - erx * 0.42, ey - ery * 0.5, '@', GLINT); put(ex - erx * 0.42 + 1, ey - ery * 0.5, '@', GLINT); put(ex - erx * 0.3, ey - ery * 0.5 + 1, 'o', GLINT); }
+  // front tentacles
+  for (const T of tents) if (!T.back) tentacle(T, t);
+
+  // fish: two schools that flock and bolt away from the arms
+  for (const f of fish) {
+    let ax = 0, ay = 0, cx = 0, cy = 0, vx = 0, vy = 0, n = 0;
+    for (const o of fish) { if (o === f || o.s !== f.s) continue; const dx = o.x - f.x, dy = (o.y - f.y) * asp, d2 = dx * dx + dy * dy;
+      if (d2 < 140) { cx += o.x; cy += o.y; vx += o.vx; vy += o.vy; n++; if (d2 < 10) { ax -= dx / (d2 + 0.5) * 0.25; ay -= dy / (d2 + 0.5) * 0.25 / asp; } } }
+    if (n) { ax += (cx / n - f.x) * 0.0015 + (vx / n - f.vx) * 0.06; ay += (cy / n - f.y) * 0.0015 + (vy / n - f.vy) * 0.06; }
+    const tx = COLS * (0.5 + 0.38 * Math.sin(t * 0.09 + f.s * 3.1)), ty = ROWS * (0.36 + 0.14 * Math.sin(t * 0.13 + f.s * 2));
+    ax += (tx - f.x) * 0.0007; ay += (ty - f.y) * 0.0012; let scare = 0;
+    for (i = 0; i < tpN; i++) { const dx = f.x - tpX[i], dy = (f.y - tpY[i]) * asp, d2 = dx * dx + dy * dy; if (d2 < 200) { const d = Math.sqrt(d2) + 0.5; ax += dx / d * 0.12 * (1 - d / 15); ay += dy / d * 0.07 * (1 - d / 15); scare = 1; } }
+    f.vx += ax; f.vy += ay;
+    const sp = Math.hypot(f.vx, f.vy * asp), mxs = scare ? 1.5 : 0.85, mn = 0.35;
+    if (sp > mxs) { f.vx *= mxs / sp; f.vy *= mxs / sp; } else if (sp < mn) { f.vx *= mn / sp; f.vy *= mn / sp; }
+    f.x += f.vx; f.y += f.vy;
+    if (f.y < sf + 4) f.vy += 0.06; if (f.y > ROWS * 0.7) f.vy -= 0.05;
+    if (f.x < -10) f.x = COLS + 9; if (f.x > COLS + 10) f.x = -9;
+    const dir = f.vx >= 0 ? 1 : -1, P = FISH[f.s];
+    put(f.x, f.y, dir > 0 ? '>' : '<', P[0]); put(f.x - dir, f.y, f.s ? '=' : '<>'[dir > 0 ? 0 : 1], P[1]); if (f.s === 0) put(f.x - dir * 2, f.y, dir > 0 ? '>' : '<', P[1]);
+  }
+  // bubbles from the mantle and the arms
+  if (Math.random() < 0.6) { const b = bubbles[bi = (bi + 1) % bubbles.length], k = Math.random() < 0.4 || !tpN ? -1 : Math.floor(Math.random() * tpN);
+    b.x = k < 0 ? kx + (Math.random() - 0.5) * RX : tpX[k]; b.y = k < 0 ? ky - RY : tpY[k]; b.v = 0.2 + Math.random() * 0.3; b.ph = Math.random() * 6.3; b.l = 1; }
+  for (const b of bubbles) { if (!b.l) continue; b.y -= b.v; b.x += Math.sin(t * 3 + b.ph) * 0.2; if (b.y < sf + 1) { b.l = 0; continue; } put(b.x, b.y, b.y < ROWS * 0.35 ? 'O' : b.y < ROWS * 0.6 ? 'o' : '.', BUB[b.y < ROWS * 0.5 ? 1 : 0]); }
+
+  // surface line, lantern reflection, and the little boat
+  for (q = 0; q < COLS; q++) { const s = Math.sin(q * 0.16 + t * 1.4) + Math.sin(q * 0.07 - t * 0.9); put(q, sf, s > 1 ? '^' : s > 0 ? '~' : '-', SURF[s > 1 ? 2 : s > 0 ? 1 : 0]);
+    if (hash(q, Math.floor(t * 4)) < 0.2) put(q, sf + 1 + (s > 0 ? 1 : 0), s > 0.5 ? '~' : '.', SURF[0]); }
+  for (r = 1; r < 13; r++) for (q = -3; q <= 3; q++) if (hash(q + Math.floor(t * 6) * 7, r) < (1 - r / 13) * (1 - Math.abs(q) / 4) * 0.9) put(bx + 2 + q + Math.sin(r * 0.9 + t * 2) * 1.2, sf + r, r < 4 ? '=' : '~', LREF[r < 5 ? 1 : 0]);
+  const by = sf - BOAT.length + 2 + bob;
+  for (let y = 0; y < BOAT.length; y++) { const ln = BOAT[y]; for (i = 0; i < ln.length; i++) { const ch = ln[i]; if (ch === ' ') continue;
+    put(bx + i, by + y, ch === '*' ? (Math.sin(t * 9) > 0.6 ? '@' : '*') : ch, ch === '*' ? LAN : ch === '#' || ch === '\\' && y < 4 ? SAIL : ch === '&' ? HULL[2] : y >= 4 ? HULL[y === 4 ? 2 : 1] : HULL[1]); } }
+
+  ctx.clearRect(0, 0, W, H);
+  const spot = (x, y, rad, col) => { const gg = ctx.createRadialGradient(x, y, 0, x, y, rad); gg.addColorStop(0, col); gg.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = gg; ctx.fillRect(x - rad, y - rad, rad * 2, rad * 2); };
+  spot((bx + 2.5) * CW, (by + 2.5) * CH, 130, 'rgba(255,200,100,.4)');
+  spot(kx * CW, ky * CH, RX * CW * 2.4, 'rgba(150,20,50,.26)');
+  if (open > 0.1) spot((ex + 0.5) * CW, (ey + 0.5) * CH, erx * CW * 2.1, 'rgba(255,190,40,' + (0.42 * open).toFixed(3) + ')');
+  // dark backing so the pupil stays black
+  if (open > 0.3) { ctx.fillStyle = 'rgba(4,2,8,.9)'; ctx.beginPath(); ctx.ellipse((ex + 0.5 + look * 0.2 * erx) * CW, (ey + 0.5 - 0.08 * ery) * CH, erx * 0.5 * CW, ery * 0.21 * CH, 0, 0, 6.2832); ctx.fill(); }
+
+  const n = PAL.length; cnt.fill(0);
+  for (i = 0; i < N; i++) if (chb[i]) cnt[cob[i] + 1]++;
+  for (i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+  for (i = 0; i < N; i++) if (chb[i]) order[cnt[cob[i]]++] = i;
+  let k2 = 0;
+  for (let p = 0; p < n; p++) { const e = cnt[p]; if (e > k2) { ctx.fillStyle = PAL[p]; for (; k2 < e; k2++) { i = order[k2]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

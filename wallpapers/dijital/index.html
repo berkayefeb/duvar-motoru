@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Dijital Yağmur</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #010604; }
+  body { background: radial-gradient(ellipse at 50% 45%, #04160f 0%, #020b08 45%, #010403 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Layered digital rain in ASCII: three depths of glyph columns with white-hot heads and fading trails,
+// falling behind a slowly turning glass icosahedron (with a counter-spinning core), plus cyan glitch rows.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, glyph, cnt, off, order, drops, rowTmp, colTmp, glitch = [];
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const SET = '0123456789ABCDEFHKMNRTXZ$#%&*+=<>?:;!|/\\[]{}()^~'.split('').map(s => s.charCodeAt(0));
+// trail palettes per depth: index 0 = head, 1..5 = bright -> faint
+const TR = [
+  [[150, 230, 180, 0.6], [40, 175, 95, 0.5], [30, 150, 80, 0.4], [25, 125, 70, 0.3], [20, 105, 60, 0.22], [15, 85, 52, 0.14]],
+  [[200, 255, 215, 0.85], [60, 220, 120, 0.7], [45, 190, 100, 0.52], [35, 160, 85, 0.38], [28, 130, 70, 0.26], [20, 105, 60, 0.16]],
+  [[235, 255, 240, 1], [110, 255, 160, 0.95], [60, 235, 125, 0.78], [45, 200, 105, 0.58], [35, 165, 88, 0.4], [25, 130, 72, 0.24]],
+].map(L => L.map(([r, g, b, a]) => pal(`rgba(${r},${g},${b},${a})`)));
+const GLASS = [pal("rgba(60,200,170,0.16)"), pal("rgba(80,220,190,0.28)"), pal("rgba(170,255,230,0.55)")];
+const EDGE = [pal("rgba(90,220,200,0.45)"), pal("rgba(130,250,225,0.85)"), pal("rgb(215,255,245)")];
+const CORE = [pal('rgba(80,255,170,0.45)'), pal('rgb(160,255,200)')];
+const GL = [pal('rgb(90,240,255)'), pal('rgba(60,180,255,0.6)'), pal('rgb(230,255,255)')];
+
+// icosahedron (12 vertices, 30 edges) and octahedron core
+const PHI = (1 + Math.sqrt(5)) / 2;
+const IV = [[-1, PHI, 0], [1, PHI, 0], [-1, -PHI, 0], [1, -PHI, 0], [0, -1, PHI], [0, 1, PHI], [0, -1, -PHI], [0, 1, -PHI], [PHI, 0, -1], [PHI, 0, 1], [-PHI, 0, -1], [-PHI, 0, 1]].map(v => v.map(x => x / Math.hypot(1, PHI)));
+const IE = []; for (let a = 0; a < 12; a++) for (let b = a + 1; b < 12; b++) { const d = Math.hypot(IV[a][0] - IV[b][0], IV[a][1] - IV[b][1], IV[a][2] - IV[b][2]); if (d < 1.1) IE.push(a, b); }
+const OV = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+const OE = []; for (let a = 0; a < 6; a++) for (let b = a + 1; b < 6; b++) if (Math.abs(OV[a][0] * OV[b][0] + OV[a][1] * OV[b][1] + OV[a][2] * OV[b][2]) < 0.1) OE.push(a, b);
+const PX = new Float32Array(12), PY = new Float32Array(12), PZ = new Float32Array(12);
+
+let seed = 3; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); glyph = new Uint8Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  rowTmp = new Uint8Array(COLS); colTmp = new Uint8Array(COLS);
+  for (let i = 0; i < N; i++) glyph[i] = SET[(Math.random() * SET.length) | 0];
+  seed = 3; drops = [];
+  // every column carries a far drop; about half also get mid or near drops
+  for (let q = 0; q < COLS; q++) {
+    const layers = [0];
+    if (rnd() < 0.5) layers.push(0);
+    if (rnd() < 0.7) layers.push(1);
+    if (rnd() < 0.4) layers.push(2);
+    for (const L of layers) drops.push(newDrop(q, L, true));
+  }
+  drops.sort((a, b) => a.L - b.L);
+}
+function newDrop(q, L, init) {
+  const len = [10, 16, 24][L] + Math.floor(rnd() * [10, 16, 22][L]);
+  return { q, L, len, y: init ? rnd() * (ROWS + len) - len : -rnd() * ROWS * 0.6 - 2, v: [0.22, 0.42, 0.75][L] * (0.75 + rnd() * 0.6) };
+}
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const C = s => s.charCodeAt(0);
+const cBAR = C('|'), cDASH = C('-'), cSL = C('/'), cBS = C('\\'), cO = C('O'), cAT = C('@'), cPLUS = C('+'), cDOT = C('.'), cHASH = C('#'), cUND = C('_'), cEQ = C('=');
+
+function rotate(v, ax, ay, az, s, out, k) {
+  let x = v[0], y = v[1], z = v[2], t;
+  t = y * Math.cos(ax) - z * Math.sin(ax); z = y * Math.sin(ax) + z * Math.cos(ax); y = t;
+  t = x * Math.cos(ay) + z * Math.sin(ay); z = -x * Math.sin(ay) + z * Math.cos(ay); x = t;
+  t = x * Math.cos(az) - y * Math.sin(az); y = x * Math.sin(az) + y * Math.cos(az); x = t;
+  const p = 3.2 / (3.2 - z);                  // mild perspective
+  PX[k] = W / 2 + x * s * p; PY[k] = H / 2 + y * s * p; PZ[k] = z;
+}
+function edges(E, n, pals, fine) {
+  for (let e = 0; e < E.length; e += 2) {
+    const a = E[e], b = E[e + 1];
+    const dx = PX[b] - PX[a], dy = PY[b] - PY[a], steps = Math.ceil(Math.max(Math.abs(dx) / CW, Math.abs(dy) / CH) * 1.2);
+    const adx = Math.abs(dx), ady = Math.abs(dy);
+    const ch = ady < adx * 0.3 ? cDASH : adx < ady * 0.3 ? cBAR : (dx * dy > 0 ? cBS : cSL);
+    for (let s = 0; s <= steps; s++) {
+      const u = s / steps, z = PZ[a] + (PZ[b] - PZ[a]) * u;
+      const lvl = z > 0.35 ? 2 : z > -0.35 ? 1 : 0;
+      put((PX[a] + dx * u) / CW, (PY[a] + dy * u) / CH, lvl === 0 && fine ? cDOT : ch, pals[lvl]);
+    }
+  }
+}
+
+let last = 0, frameN = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; frameN++;
+  const t = now / 1000;
+  chb.fill(0);
+
+  // glyphs mutate slowly, so trails shimmer without flicker
+  for (let k = 0, m = N >> 6; k < m; k++) glyph[(Math.random() * N) | 0] = SET[(Math.random() * SET.length) | 0];
+
+  // shape geometry first (needed for the glass mask)
+  const S = Math.min(W, H) * 0.34 * (1 + 0.03 * Math.sin(t * 0.6));
+  const ax = t * 0.21, ay = t * 0.33, az = Math.sin(t * 0.1) * 0.4;
+  const R2c = (S * 1.02 / CW) ** 2, cqx = W / 2 / CW, crx = H / 2 / CH, asp = (CH / CW) ** 2;
+
+  // rain, far to near; cells inside the glass silhouette are dimmed as if seen through it
+  for (const d of drops) {
+    d.y += d.v;
+    if (d.y - d.len > ROWS) Object.assign(d, newDrop(d.q, d.L, false));
+    const head = Math.floor(d.y), pals = TR[d.L], dq = d.q - cqx;
+    for (let k = 0; k < d.len; k++) {
+      const r = head - k; if (r < 0) break; if (r >= ROWS) continue;
+      const i = r * COLS + d.q, dr = r - crx;
+      const inGlass = dq * dq + dr * dr * asp < R2c * 0.78;
+      let col = k === 0 ? pals[0] : pals[1 + Math.min(4, Math.floor(k / d.len * 5))];
+      if (inGlass) col = k === 0 ? GLASS[2] : GLASS[d.L > 1 && k < d.len * 0.4 ? 1 : 0];
+      chb[i] = k === 0 ? SET[(Math.random() * SET.length) | 0] : glyph[i]; cob[i] = col;
+    }
+  }
+
+  // inner core (octahedron, counter-rotating), then the icosahedron shell
+  for (let k = 0; k < 6; k++) rotate(OV[k], -t * 0.5, -t * 0.7, t * 0.2, S * 0.38, null, k);
+  edges(OE, 6, [CORE[0], CORE[0], CORE[1]], true);
+  for (let k = 0; k < 6; k++) put(PX[k] / CW, PY[k] / CH, cPLUS, CORE[1]);
+  for (let k = 0; k < 12; k++) rotate(IV[k], ax, ay, az, S, null, k);
+  edges(IE, 12, EDGE, true);
+  for (let k = 0; k < 12; k++) { const front = PZ[k] > 0; put(PX[k] / CW, PY[k] / CH, front ? cO : cDOT, EDGE[front ? 2 : 0]); if (front) { put(PX[k] / CW - 1, PY[k] / CH, cDASH, EDGE[1]); put(PX[k] / CW + 1, PY[k] / CH, cDASH, EDGE[1]); } }
+
+  // glitch rows: a band shears sideways and flashes cyan for a few frames
+  if (glitch.length < 3 && Math.random() < 0.035) glitch.push({ r: (Math.random() * ROWS) | 0, h: 1 + ((Math.random() * 3) | 0), life: 3 + ((Math.random() * 5) | 0), sh: ((Math.random() - 0.5) * 30) | 0 });
+  for (let gi = glitch.length - 1; gi >= 0; gi--) {
+    const G = glitch[gi];
+    for (let r = G.r; r < Math.min(ROWS, G.r + G.h); r++) {
+      const base = r * COLS, sh = G.sh + (((Math.random() - 0.5) * 4) | 0);
+      for (let q = 0; q < COLS; q++) { rowTmp[q] = chb[base + q]; colTmp[q] = cob[base + q]; }
+      for (let q = 0; q < COLS; q++) {
+        const s = (q - sh + COLS) % COLS, ch = rowTmp[s];
+        if (ch) { chb[base + q] = ch; cob[base + q] = GL[Math.random() < 0.08 ? 2 : 0]; }
+        else if (Math.random() < 0.05) { chb[base + q] = Math.random() < 0.5 ? cUND : cEQ; cob[base + q] = GL[1]; }
+        else chb[base + q] = 0;
+      }
+    }
+    if (--G.life <= 0) glitch.splice(gi, 1);
+  }
+
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

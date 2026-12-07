@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kara Delik</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  body { background: radial-gradient(ellipse at 50% 50%, #0d0a14 0%, #050409 50%, #000 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// ASCII black hole: a tilted accretion disk with Doppler beaming, the lensed far side of the disk arching
+// over and under the shadow, a thin photon ring, and a starfield bent by gravity.
+const FPS = 20, CW = 7, CH = 11;
+const RAMP = " .'`:-~=+*xo%#@";
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, stars;
+
+// temperature palette: deep red -> orange -> gold -> white -> blue-white
+const TEMP = [];
+const stops = [[90, 15, 10], [190, 50, 15], [245, 120, 30], [255, 190, 80], [255, 235, 180], [245, 248, 255], [190, 215, 255]];
+for (let i = 0; i < 28; i++) {
+  const f = i / 27 * (stops.length - 1), k = Math.min(stops.length - 2, Math.floor(f)), u = f - k;
+  const col = stops[k].map((v, j) => Math.round(v + (stops[k + 1][j] - v) * u));
+  TEMP.push(`rgb(${col})`);
+}
+const STAR = ['rgba(200,210,255,.35)', 'rgba(220,230,255,.6)', 'rgba(255,250,240,.95)'];
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  stars = Array.from({ length: 700 }, () => ({ x: (Math.random() - .5) * 2.4, y: (Math.random() - .5) * 2.4, b: Math.random(), ph: Math.random() * 6.3 }));
+}
+
+// cheap smooth noise for turbulent streaks
+const nz = (a, b) => Math.sin(a * 1.7 + Math.sin(b * 1.3)) * 0.5 + Math.sin(a * 3.1 - b * 0.7) * 0.3 + Math.sin(a * 7.3 + b * 2.1) * 0.2;
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  const cx = W / 2, cy = H / 2, S = Math.min(W, H);
+  const rh = S * 0.13;                       // shadow radius
+  const rin = rh * 1.55, rout = rh * 4.2;    // disk extent
+  const tilt = 0.2 + 0.03 * Math.sin(t * 0.07);
+  const buckets = new Map();
+  const put = (q, r, ch, col) => { let a = buckets.get(col); if (!a) buckets.set(col, a = []); a.push(q * CW, r * CH, ch); };
+
+  // stars bent around the hole (radial push grows near the shadow), slow parallax drift
+  for (const s of stars) {
+    let x = s.x + Math.sin(t * 0.01 + s.ph) * 0.002, y = s.y;
+    let X = x * S, Y = y * S; const d = Math.hypot(X, Y);
+    if (d < 1) continue;
+    const d2 = d + (rh * rh * 1.6) / d;
+    X *= d2 / d; Y *= d2 / d;
+    const tw = 0.6 + 0.4 * Math.sin(t * 1.5 + s.ph * 5);
+    const lvl = s.b * tw > 0.8 ? 2 : s.b * tw > 0.4 ? 1 : 0;
+    put(Math.floor((cx + X) / CW), Math.floor((cy + Y) / CH), lvl === 2 ? '*' : lvl ? '+' : '.', STAR[lvl]);
+  }
+
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) {
+    const X = q * CW + CW / 2 - cx, Y = r * CH + CH / 2 - cy;
+    const d = Math.hypot(X, Y);
+    const inShadow = d < rh;                                // only the near side of the disk can cover the shadow
+    let I = 0, temp = 0;
+
+    // photon ring
+    const pr = Math.abs(d - rh * 1.04) / (rh * 0.035);
+    if (pr < 1 && !inShadow) { I = Math.max(I, 0.9 * (1 - pr)); temp = 0.78; }
+
+    // lensed far side of the disk: arcs hugging the shadow, thickest straight above and below
+    const ring = (d - rh * 1.08) / (rh * 0.55);
+    if (ring > 0 && ring < 1 && !inShadow) {
+      const ang = Math.atan2(Y, X), vert = Math.abs(Math.sin(ang));
+      const thick = 0.35 + 0.65 * Math.pow(vert, 1.5);
+      if (ring < thick) {
+        const fall = 1 - ring / thick;
+        const swirl = nz(ang * 6 - t * 0.9, ring * 8);
+        const beam = 1 + 0.45 * Math.cos(ang);             // left side brighter
+        const v = fall * (0.55 + 0.35 * swirl) * beam * (Y < 0 ? 1 : 0.75);
+        if (v > I) { I = v; temp = 0.38 + 0.32 * fall; }
+      }
+    }
+
+    // the near/far disk seen at an angle
+    const dy = Y / tilt, rr = Math.hypot(X, dy);
+    if (rr > rin && rr < rout) {
+      const front = Y > 0, hidden = (!front && d < rh * 1.6) || (inShadow && !front);   // far half behind the shadow
+      if (!hidden) {
+        const phi = Math.atan2(dy, X);
+        const u = (rr - rin) / (rout - rin);
+        const omega = 1.6 / Math.pow(rr / rin, 1.5);           // Keplerian: inner parts spin faster
+        const streak = nz(phi * 9 - t * omega * 3, u * 14);
+        const dopp = 1 + 0.6 * (-X / rr);                      // approaching (left) side brighter and bluer
+        let v = 1.35 * Math.pow(1 - u, 1.2) * (0.6 + 0.4 * streak) * dopp;
+        if (!front) v *= 0.85;
+        if (v > I) { I = v; temp = Math.min(1, (1 - u) * 0.7 + (dopp - 1) * 0.3 + 0.08); }
+      }
+    }
+    if (I < 0.06) continue;
+    const ch = RAMP[Math.min(RAMP.length - 1, 1 + Math.floor(I * (RAMP.length - 1)))];
+    put(q, r, ch, TEMP[Math.max(0, Math.min(TEMP.length - 1, Math.floor(temp * (TEMP.length - 1))))]);
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  for (const [col, a] of buckets) { ctx.fillStyle = col; for (let k = 0; k < a.length; k += 3) ctx.fillText(a[k + 2], a[k], a[k + 1]); }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

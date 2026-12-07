@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Fırtınalı Fener</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03060a; }
+  body { background: linear-gradient(180deg, #070b14 0%, #0d1522 30%, #142131 50%, #08121d 62%, #040a12 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A lighthouse on a rocky cliff in a night storm, in ASCII: twin rotating beams sweep across the rain
+// and sea (lighting every character they cross), rolling foam-crested waves smash into the rocks with
+// spray, slanted rain, churning clouds, lightning flashes, and a small ship with a light on the horizon.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, hz, cliff, lq, lr, rain, spray, waves, shipX;
+
+// every colour is a triple: normal, lit by the beam (warm), lit by lightning (cold)
+const PAL = [];
+const mix = (a, b, k) => Math.round(a + (b - a) * k);
+function P(r, g, b, a) {
+  PAL.push(`rgba(${r},${g},${b},${a})`);
+  PAL.push(`rgba(${mix(r, 255, .65)},${mix(g, 232, .65)},${mix(b, 160, .65)},${Math.min(1, a + .5).toFixed(2)})`);
+  PAL.push(`rgba(${mix(r, 215, .6)},${mix(g, 228, .6)},${mix(b, 255, .6)},${Math.min(1, a + .4).toFixed(2)})`);
+  return PAL.length - 3;
+}
+const CLOUD = [P(60, 72, 95, .35), P(75, 88, 115, .55), P(92, 105, 135, .72), P(118, 130, 160, .85)];
+const RAIN = [P(130, 150, 190, .22), P(150, 170, 210, .38), P(185, 200, 235, .55)];
+const SEA = [P(20, 55, 95, .55), P(25, 70, 120, .7), P(35, 95, 150, .8), P(55, 125, 180, .9), P(90, 160, 210, 1)];
+const FOAM = [P(190, 215, 240, .75), P(240, 248, 255, 1)];
+const ROCK = [P(26, 28, 36, 1), P(40, 44, 56, 1), P(64, 70, 86, 1)];
+const GRASS = P(50, 80, 60, 1);
+const TW = P(225, 228, 235, 1), TR = P(205, 45, 50, 1), METAL = P(95, 100, 115, 1);
+const LAMP = P(255, 235, 150, 1), WARM = P(255, 185, 90, 1);
+const BEAM = [P(255, 225, 150, .3), P(255, 230, 160, .5), P(255, 238, 180, .75), P(255, 245, 210, .95)];
+const BOLT = P(225, 235, 255, 1), SHIP = P(60, 65, 80, 1), SHIPL = [P(255, 70, 60, 1), P(255, 250, 220, 1)];
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Array(COLS * ROWS); cob = new Uint8Array(COLS * ROWS);
+  hz = Math.floor(ROWS * 0.5);
+  // cliff heightmap: flat-ish plateau on the right, a steep jagged face dropping into the sea
+  const plateau = Math.floor(ROWS * 0.47), x1 = COLS * 0.8, x0 = COLS * 0.66;
+  cliff = new Int16Array(COLS);
+  for (let q = 0; q < COLS; q++) {
+    const n = Math.sin(q * 0.9) * 0.8 + Math.sin(q * 0.31 + 1) * 1.2 + Math.sin(q * 2.3) * 0.5;
+    if (q >= x1) cliff[q] = plateau + Math.round(n * 0.5 - (q - x1) / COLS * 8);
+    else if (q >= x0) { const f = (x1 - q) / (x1 - x0); cliff[q] = plateau + Math.round(Math.pow(f, 1.7) * (ROWS - plateau + 2) + n * 1.6); }
+    else cliff[q] = ROWS + 5;
+  }
+  lq = Math.floor(COLS * 0.86); lr = cliff[lq] - 27;
+  waves = Array.from({ length: 7 }, (_, i) => { const p = Math.pow((i + 1) / 7, 1.3);
+    return { base: hz + 1 + Math.round(p * (ROWS - hz + 2)), A: 0.8 + p * 13, k: 0.2 / (0.3 + p * 1.6), w: 0.9 + p * 0.9, ph: i * 1.9, p }; });
+  rain = Array.from({ length: 650 }, () => ({ x: Math.random() * COLS, y: Math.random() * ROWS, z: Math.random() }));
+  spray = []; shipX = COLS * 0.22;
+}
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+
+let last = 0, flash = 0, bolt = null;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(undefined);
+
+  // storm clouds: three drifting sine fields, denser towards the top
+  const cloudRows = Math.floor(ROWS * 0.46);
+  for (let r = 0; r < cloudRows; r++) {
+    const fall = 1 - r / cloudRows;
+    for (let q = 0; q < COLS; q++) {
+      const d = Math.sin(q * 0.045 + t * 0.12 + Math.sin(r * 0.21 + t * 0.05) * 1.6) * 0.55
+              + Math.sin(q * 0.021 - t * 0.05 + r * 0.16) * 0.6
+              + Math.sin(q * 0.12 + r * 0.37 + t * 0.35) * 0.25 + fall * 1.1 - 0.55;
+      if (d < 0.05) continue;
+      const lvl = Math.min(3, Math.floor(d * 2.6));
+      put(q, r, ' .:-=+*#%'[Math.min(8, 1 + Math.floor(d * 5))], CLOUD[lvl]);
+    }
+  }
+
+  // lightning: rare, flickers for a few frames, with a jagged bolt
+  if (flash <= 0 && Math.random() < 0.005) { flash = 7; let q = Math.floor(COLS * (0.08 + Math.random() * 0.45)); bolt = [];
+    for (let r = Math.floor(ROWS * 0.12); r < hz; r++) { const d = Math.floor(Math.random() * 3) - 1; q += d; bolt.push([q, r, d < 0 ? '/' : d > 0 ? '\\' : '|']);
+      if (Math.random() < 0.08) { let bq = q; for (let k = 0; k < 6; k++) bolt.push([bq += 1, r + k, '\\']); } } }
+  const fl = flash > 0 && (flash > 5 || flash === 3 || flash === 2);
+  if (flash > 0) { flash--; if (flash > 3) for (const [q, r, ch] of bolt) put(q, r, ch, BOLT); }
+
+  // far ship on the horizon, rocking, with a blinking light
+  shipX += 0.04; if (shipX > COLS * 0.55) shipX = -10;
+  const sq = Math.floor(shipX), sb = Math.round(Math.sin(t * 1.3) * 0.6);
+  for (const [dx, dy, ch] of [[0, 0, '\\'], [1, 0, '_'], [2, 0, '_'], [3, 0, '_'], [4, 0, '_'], [5, 0, '/'], [2, -1, '|'], [3, -1, '#'], [2, -2, '|']]) put(sq + dx, hz - 1 + dy + sb, ch, SHIP);
+  put(sq + 2, hz - 3 + sb, '*', SHIPL[Math.floor(t * 1.5) % 2]); put(sq + 4, hz - 2 + sb, "'", SHIPL[1]);
+
+  // sea: wave layers far -> near; each column draws its crest and fills down to the next layer's base
+  for (let i = 0; i < waves.length; i++) {
+    const wv = waves[i], next = i + 1 < waves.length ? waves[i + 1].base : ROWS, far = Math.min(4, Math.floor(wv.p * 4.5));
+    for (let q = 0; q < COLS; q++) {
+      let s = 0.5 + 0.5 * Math.sin(q * wv.k - t * wv.w + wv.ph + Math.sin(q * 0.013 + t * 0.2) * 2);
+      s = s * s * (0.75 + 0.25 * Math.sin(q * 0.031 + t * 0.4 + i));
+      const crest = Math.round(wv.base - wv.A * s);
+      for (let r = crest; r < next; r++) {
+        const k = r - crest;
+        const h = hash(q + Math.floor(t * 3) * 7, r);
+        if (k === 0) put(q, r, s > 0.55 ? (s > 0.78 ? (h < 0.5 ? '@' : '%') : '~') : '~', s > 0.55 ? FOAM[s > 0.78 ? 1 : 0] : SEA[Math.min(4, far + 1)]);
+        else if (k <= 2 && s > 0.6 + k * 0.08) put(q, r, h < 0.4 ? '*' : h < 0.7 ? '~' : '.', FOAM[0]);
+        else if (k < 3) put(q, r, k === 1 ? '=' : '~', SEA[Math.min(4, far)]);
+        else { const dk = Math.min(far, (k - 2) >> 1); if (h > 0.25 + dk * 0.1) put(q, r, h < 0.55 ? '-' : h < 0.8 ? '~' : ':', SEA[far - dk]); }
+      }
+    }
+  }
+
+  // cliff with shaded rock and a grassy lip; it hides the waves behind it
+  for (let q = 0; q < COLS; q++) {
+    if (cliff[q] >= ROWS) continue;
+    for (let r = Math.max(0, cliff[q]); r < ROWS; r++) {
+      const d = r - cliff[q], h = hash(q, r);
+      if (d === 0) put(q, r, q > COLS * 0.77 ? (h < 0.5 ? '"' : ',') : (cliff[q - 1] > cliff[q] ? '/' : '\\'), q > COLS * 0.77 ? GRASS : ROCK[2]);
+      else {
+        const edge = cliff[q - 1] > r || d < 2;            // exposed left face / lip catches light
+        const strata = Math.sin(r * 0.9 + q * 0.15 + Math.sin(q * 0.07) * 3);
+        put(q, r, edge ? (h < 0.5 ? '#' : '%') : strata > 0.55 ? '=' : h < 0.35 ? '#' : h < 0.6 ? '%' : h < 0.8 ? ':' : '.', ROCK[edge ? 2 : strata > 0.55 || h < 0.12 ? 1 : 0]);
+      }
+    }
+  }
+  // waves breaking on the rock face: foam and spray particles
+  for (let q = Math.floor(COLS * 0.66); q < COLS * 0.8; q += 2) {
+    const r = cliff[q]; if (r <= hz + 1 || r >= ROWS) continue;
+    const surge = 0.5 + 0.5 * Math.sin(t * 1.4 - q * 0.08);
+    put(q - 1, r, '*', FOAM[1]); put(q - 2, r + 1, '~', FOAM[0]);
+    if (Math.random() < surge * surge * 0.35) spray.push({ x: q - 1, y: r, vx: -0.2 - Math.random() * 0.9, vy: -0.6 - Math.random() * 1.4 * surge, life: 0 });
+  }
+  spray = spray.filter(s => (s.life++, s.x += s.vx, s.y += s.vy, s.vy += 0.12, s.life < 30));
+  for (const s of spray) put(Math.round(s.x), Math.round(s.y), s.life < 6 ? 'o' : s.life < 14 ? '*' : '.', FOAM[s.life < 12 ? 1 : 0]);
+
+  // lighthouse: tapered red/white striped tower, gallery, lantern room and dome
+  const base = cliff[lq], tH = 22;
+  for (let y = 0; y < tH; y++) {
+    const half = Math.round(5 - y * 2 / tH), r = base - 1 - y, stripe = Math.floor(y / 4) % 2;
+    for (let x = -half; x <= half; x++) put(lq + x, r, x === -half ? '/' : x === half ? '\\' : (x === 0 && y % 7 === 5 ? '#' : stripe ? '=' : '|'), x === 0 && y % 7 === 5 ? WARM : stripe ? TR : TW);
+  }
+  const gr = base - 1 - tH;
+  for (let x = -5; x <= 5; x++) put(lq + x, gr, x === -5 || x === 5 ? '+' : '=', METAL);
+  for (let x = -4; x <= 4; x++) { put(lq + x, gr - 1, '|', METAL); }
+  for (let y = 2; y <= 3; y++) for (let x = -3; x <= 3; x++) put(lq + x, gr - y, x === -3 || x === 3 ? '|' : '#', x === -3 || x === 3 ? METAL : LAMP);
+  for (let x = -3; x <= 3; x++) put(lq + x, gr - 4, x < 0 ? '/' : x > 0 ? '\\' : '^', TR);
+  for (let x = -2; x <= 2; x++) put(lq + x, gr - 5, x === 0 ? '^' : x < 0 ? '/' : '\\', TR);
+  put(lq, gr - 6, '|', METAL);
+  lr = gr - 3;
+  // keeper's cottage
+  const hq = lq + 9;
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 11; x++) { const w = (x === 3 || x === 7) && y === 2; put(hq + x, cliff[hq] - 1 - y, w ? '#' : x === 0 || x === 10 ? '|' : ':', w ? WARM : TW); }
+  for (let y = 0; y < 4; y++) for (let x = -1 + y; x <= 11 - y; x++) put(hq + x, cliff[hq] - 5 - y, x === -1 + y ? '/' : x === 11 - y ? '\\' : '=', ROCK[2]);
+
+  // rain: slanted streaks at three depths
+  for (const d of rain) {
+    const sp = 1.2 + d.z * 1.6; d.y += sp; d.x -= sp * 0.45;
+    if (d.y >= ROWS) { d.y = -Math.random() * 6; d.x = Math.random() * (COLS + 40); }
+    if (d.x < 0) d.x += COLS + 40;
+    const lv = d.z < 0.45 ? 0 : d.z < 0.8 ? 1 : 2;
+    put(Math.floor(d.x), Math.floor(d.y), '/', RAIN[lv]);
+    if (lv === 2) put(Math.floor(d.x + 0.45), Math.floor(d.y - 1), '/', RAIN[1]);
+  }
+
+  // twin rotating beams: a cone from the lantern; whatever it crosses turns to its "lit" colour
+  const a = t * 0.55, aspect = CH / CW, cones = [];
+  for (const off of [0, Math.PI]) {
+    const cx = Math.cos(a + off), facing = Math.sin(a + off);
+    const dir = cx < 0 ? -1 : 1, len = (COLS * 0.95) * Math.pow(Math.abs(cx), 0.5);
+    const power = facing > 0 ? 1 : 0.45, maxQ = Math.min(len, dir < 0 ? lq : COLS - lq);
+    { const e = Math.min(len, dir < 0 ? lq : COLS - lq), hw = (0.6 + e * 0.17 * (0.35 + 0.65 * Math.abs(cx))) * CW, ex = (lq + dir * e) * CW, ey = (lr + e * 0.1 / aspect) * CH + CH / 2;
+      cones.push([ex, ey, hw, power * (1 - e / len * 0.6), dir]); }
+    for (let s = 2; s < maxQ; s++) {
+      const q = lq + dir * s, center = lr + s * 0.1 / aspect, halfW = (0.6 + s * 0.17 * (0.35 + 0.65 * Math.abs(cx))) / aspect;
+      const r0 = Math.max(0, Math.floor(center - halfW)), r1 = Math.min(ROWS - 1, Math.ceil(center + halfW));
+      for (let r = r0; r <= r1; r++) {
+        const I = (1 - Math.abs(r - center) / (halfW + 0.5)) * (1 - s / len) * power;
+        if (I <= 0.04) continue;
+        const i = r * COLS + q;
+        if (chb[i] !== undefined && chb[i] !== ' ') { if (I > 0.12) cob[i] = cob[i] - cob[i] % 3 + 1; }
+        else if (hash(q + Math.floor(t * 6), r) < I * 1.4) { chb[i] = I > 0.55 ? '=' : I > 0.3 ? '-' : I > 0.15 ? ':' : '.'; cob[i] = BEAM[Math.min(3, Math.floor(I * 4.5))]; }
+      }
+    }
+    // when a beam swings toward the viewer, the lantern flares
+    const flare = facing > 0 ? Math.pow(Math.max(0, 1 - Math.abs(cx) * 2.2), 2) : 0;
+    if (flare > 0.05) { const R = 2 + flare * 12;
+      for (let y = -R / aspect; y <= R / aspect; y++) for (let x = -R; x <= R; x++) { const d = Math.hypot(x, y * aspect) / R; if (d < 1 && hash(x + Math.floor(t * 8), y) < (1 - d) * 1.4) put(lq + x, Math.round(lr + y), d < 0.3 ? '#' : d < 0.6 ? '*' : '.', BEAM[Math.min(3, Math.floor((1 - d) * 4 * flare + 0.5))]); } }
+  }
+  put(lq, lr, '@', LAMP);
+
+  ctx.clearRect(0, 0, W, H);
+  // soft light cones under the characters
+  for (const [ex, ey, hw, pw] of cones) { const x0 = lq * CW + CW / 2, y0 = lr * CH + CH / 2;
+    const gr = ctx.createLinearGradient(x0, y0, ex, ey); gr.addColorStop(0, `rgba(255,236,170,${0.22 * pw})`); gr.addColorStop(1, "rgba(255,236,170,0)");
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(x0, y0 - 3); ctx.lineTo(ex, ey - hw); ctx.lineTo(ex, ey + hw); ctx.lineTo(x0, y0 + 3); ctx.fill(); }
+  if (fl) { ctx.fillStyle = `rgba(170,190,235,${flash > 5 ? 0.13 : 0.07})`; ctx.fillRect(0, 0, W, H); }
+  const buckets = PAL.map(() => []);
+  for (let i = 0; i < chb.length; i++) { const ch = chb[i]; if (ch === undefined || ch === ' ') continue; let p = cob[i]; if (fl && p % 3 === 0) p += 2; buckets[p].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (const i of b) ctx.fillText(chb[i], (i % COLS) * CW, Math.floor(i / COLS) * CH);
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

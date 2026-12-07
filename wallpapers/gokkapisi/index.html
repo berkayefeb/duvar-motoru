@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Gok Kapisi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03040f; }
+  body { background: linear-gradient(180deg, #02030c 0%, #050a22 28%, #0a1338 50%, #101c4a 60%, #060a22 61%, #02030c 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A huge rune-carved ring floating above a night lake, in ASCII. Inside it a slow vortex opens onto
+// another sky - a golden dawn with its own sun, clouds and mountains. Its light spills across the water
+// in a broken reflection, boulders orbit the ring in a tilted ellipse, and green-violet aurora streamers
+// spiral in from the night sky. A cloaked wanderer with a staff watches from the end of a wooden pier.
+const FPS = 20, CW = 7, CH = 11, TAU = 6.2832;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bg = document.createElement('canvas'), bgx = bg.getContext('2d'), fg = document.createElement('canvas'), fgx = fg.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, SF, HZ, HZY, CX, CY, RO, RI, chb, cob, sch, sco, tch, tco, mask, stars, lamp, FX, FY;
+
+const PAL = [], GL = [];
+for (let k = 0; k < 128; k++) GL.push(String.fromCharCode(k));
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const STAR = [P(120, 140, 210, .5), P(190, 205, 255, .8), P(255, 255, 255)];
+const HILL = [P(20, 28, 66), P(34, 46, 96), P(70, 130, 180)];
+const SKY = [P(60, 214, 204), P(140, 228, 180), P(250, 224, 140), P(255, 176, 130), P(244, 124, 152)];
+const SUN = [P(255, 255, 240), P(255, 232, 150)], OCL = [P(232, 120, 140), P(255, 176, 140), P(255, 226, 180), P(255, 252, 232)];
+const OMT = [P(20, 74, 96), P(36, 118, 128), P(255, 224, 150)];
+const EN = [P(120, 80, 240), P(150, 130, 255), P(120, 220, 255), P(230, 250, 255)];
+const RG = [P(18, 22, 50), P(60, 70, 120), P(104, 120, 176), P(170, 230, 255), P(240, 252, 255)];
+const GLY = [P(70, 110, 170), P(110, 220, 240), P(255, 244, 190)];
+const RK = [P(34, 40, 80), P(70, 84, 136), P(130, 210, 236), P(226, 248, 255)];
+const AUR = [P(40, 200, 130, .5), P(70, 240, 170, .8), P(90, 236, 230, .9), P(130, 170, 255), P(190, 130, 255), P(240, 220, 255)];
+const WAT = [P(26, 40, 96), P(44, 66, 138), P(84, 120, 196)], SPILL = [P(90, 200, 230), P(255, 226, 150), P(250, 255, 250)];
+const CLK = [P(58, 76, 150), P(92, 120, 200), P(120, 214, 240), P(228, 252, 255)], SCARF = [P(196, 40, 60), P(255, 96, 90)];
+const WOOD = [P(50, 40, 60), P(86, 66, 80), P(120, 150, 180), P(190, 236, 250)], LAMP = [P(255, 180, 80), P(255, 236, 160)], REED = [P(18, 34, 50), P(40, 76, 90)];
+const NB = PAL.length, DIM = [];
+for (let k = 0; k < NB; k++) DIM.push(PAL.push(PAL[k].replace(/,[\d.]+\)$/, ',.5)')) - 1);
+const BK = PAL.map(() => []);
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const tri = x => Math.abs((((x % 1) + 1) % 1) - 0.5) * 2;
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); sch = new Uint8Array(N); sco = new Uint8Array(N); tch = new Uint8Array(N); tco = new Uint8Array(N); mask = new Uint8Array(N);
+  SF = Math.min(H / 982, W / 1512 * 1.1); HZ = Math.round(ROWS * 0.61); HZY = HZ * CH;
+  CX = W * 0.575; CY = H * 0.31; RO = 232 * SF; RI = 186 * SF;
+  const C = COLS; seed = 23;
+  stars = [];
+  for (let k = 0; k < 300; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * HZ); stars.push({ i: r * C + q, ph: rnd() * 6.3, w: 0.5 + rnd() * 2.5, b: rnd() }); }
+  bg.width = fg.width = C; bg.height = fg.height = ROWS;
+  const im = bgx.createImageData(C, ROWS), im2 = fgx.createImageData(C, ROWS);
+  const solid = (img, i, r, g, b) => { img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255; };
+  // far shore: two ranges that dip under the ring, their inner slopes catching its light
+  const cq = CX / CW;
+  for (let pass = 0; pass < 2; pass++) for (let q = 0; q < C; q++) { const d = Math.abs(q - cq) / C, hgt = pass ? 1.5 + d * 11 + tri(q * 0.021 + 0.3) * 5 + tri(q * 0.06) * 2 : 4 + d * 6 + tri(q * 0.013 + 0.7) * 8 + tri(q * 0.045 + 0.2) * 2.6, top = Math.round(HZ - hgt);
+    for (let r = top; r < HZ; r++) { const i = r * C + q, h = hash(q + pass * 50, r), lit = (r - top < 2) && d < 0.34;
+      sch[i] = (r === top ? '^' : h < 0.25 ? '/' : h < 0.5 ? '\\' : h < 0.75 ? ':' : '.').charCodeAt(0); sco[i] = lit ? HILL[2] : HILL[pass ? 0 : (h < 0.4 ? 1 : 0)]; solid(im, i, pass ? 6 : 12, pass ? 9 : 17, pass ? 26 : 46); } }
+  bgx.putImageData(im, 0, 0);
+
+  // --- pier (static front layer): planks in perspective, mooring posts, a lantern post --------------
+  const T = (q, r, ch, col, a, b, d) => { if (q < 0 || q >= C || r < 0 || r >= ROWS) return; const i = r * C + q; tch[i] = ch.charCodeAt(0); tco[i] = col; solid(im2, i, a, b, d); };
+  FX = W * 0.275; FY = Math.round(ROWS * 0.795) * CH;
+  const PF = Math.round(ROWS * 0.795), xl = r => Math.round(C * (0.212 - (r - PF) / (ROWS - PF) * 0.2)), xr = r => Math.round(C * (0.342 + (r - PF) / (ROWS - PF) * 0.07));
+  for (let r = PF; r < ROWS; r++) { const a = xl(r), b = xr(r);
+    for (let q = a; q <= b; q++) { const k = (q - a) / (b - a), h = hash(q, r), edge = r === PF, gap = (q + r * 4) % 11 === 0;
+      T(q, r, edge ? '_' : q === b ? '/' : q === a ? '\\' : gap ? '|' : (r - PF) % 2 ? '=' : '-', edge || q === b ? WOOD[3] : gap ? WOOD[0] : k > 0.72 && h < 0.7 ? WOOD[2] : WOOD[h < 0.5 ? 1 : 0], 22, 18, 30); } }
+  const post = (q, r, hgt, lit) => { for (let y = 0; y < hgt; y++) for (let x = 0; x < 2; x++) T(q + x, r - y, y === hgt - 1 ? 'n' : x ? ']' : '[', x || y === hgt - 1 ? (lit ? WOOD[3] : WOOD[2]) : WOOD[1], 16, 14, 26); };
+  for (let r = PF + 1; r < ROWS + 3; r += 5) { post(xl(Math.min(ROWS - 1, r)) - 1, r, 3, false); post(xr(Math.min(ROWS - 1, r)), r, 3, true); }
+  // support piles under the far end standing in the water
+  for (let k = 0; k < 3; k++) { const q = xl(PF) + 2 + k * Math.floor((xr(PF) - xl(PF) - 4) / 2); for (let y = 1; y < 4; y++) T(q, PF + y, '|', WOOD[1], 14, 12, 24); }
+  // lantern post on the far-left corner
+  const lq = xl(PF) + 1; for (let y = 1; y <= 7; y++) T(lq, PF - y, '|', WOOD[2], 16, 14, 26);
+  T(lq - 1, PF - 8, '[', LAMP[0], 90, 50, 20); T(lq, PF - 8, 'o', LAMP[1], 150, 90, 30); T(lq + 1, PF - 8, ']', LAMP[0], 90, 50, 20); T(lq, PF - 9, '^', WOOD[2], 16, 14, 26);
+  lamp = { i: (PF - 8) * C + lq, x: (lq + 0.5) * CW, y: (PF - 7.5) * CH };
+  fgx.putImageData(im2, 0, 0);
+}
+
+// One sample of the ring and what shows through it, at pixel offset (dx,dy) from the ring centre.
+let rc = 0, rcol = 0;
+const RUNE = "XHYTV+IO<A>^";
+function ringCell(dx, dy, t) {
+  const d = Math.hypot(dx, dy); if (d > RO) return 0;
+  const a = Math.atan2(dy, dx), adx = Math.abs(dx), ady = Math.abs(dy), tang = ady < adx * 0.45 ? (dx > 0 ? 41 : 40) : adx < ady * 0.45 ? 61 : dx * dy > 0 ? 47 : 92;
+  if (d >= RI) { const f = (d - RI) / (RO - RI), sa = (a / TAU + 0.5) * 30, fs = sa - Math.floor(sa), seg = Math.floor(sa), b = Math.cos(a - t * 0.5) * 0.6 + Math.cos(a * 3 + t * 0.9) * 0.4;
+    if (f < 0.2) { rc = tang; rcol = RG[hash(seg, 3) < 0.5 + 0.3 * Math.sin(t * 2 + seg) ? 4 : 3]; }
+    else if (f > 0.8) { rc = tang; rcol = RG[dy < -adx * 0.2 ? 2 : 1]; }
+    else if (fs < 0.13) { rc = ady < adx * 0.45 ? 45 : adx < ady * 0.45 ? 124 : dx * dy > 0 ? 92 : 47; rcol = RG[0]; }
+    else if (fs > 0.36 && fs < 0.78 && f > 0.34 && f < 0.68) { rc = RUNE.charCodeAt(seg % 12); rcol = GLY[b > 0.45 ? 2 : b > -0.2 ? 1 : 0]; }
+    else { rc = f > 0.3 && f < 0.7 ? 35 : 37; rcol = RG[f > 0.3 && f < 0.7 ? 2 : 1]; }
+    return 1; }
+  const u = dx / RI, v = dy / RI, rr = d / RI;
+  // vortex arms thickening toward the rim
+  if (rr > 0.56) { const w = (rr - 0.56) / 0.44, sp = Math.sin(a * 5 + rr * 15 - t * 1.5) * 0.6 + Math.sin(a * 3 - rr * 9 + t * 0.8) * 0.4;
+    if (sp > 1.05 - w * 1.45) { rc = sp > 0.6 ? tang : sp > 0.1 ? 126 : 58; rcol = EN[Math.min(3, Math.floor(w * 3.2 + (sp > 0.55 ? 1 : 0)))]; return 1; } }
+  // the other sky: sun, cloud bank, mountains
+  const ridge = 0.6 - tri(u * 1.15 + 0.35) * 0.26 - tri(u * 3.1 + 0.1) * 0.07;
+  if (v > ridge) { const h = hash(Math.floor(u * 40), Math.floor(v * 40)); rc = v - ridge < 0.045 ? 94 : h < 0.3 ? 47 : h < 0.6 ? 92 : 58; rcol = v - ridge < 0.045 ? OMT[2] : OMT[h < 0.45 ? 1 : 0]; return 1; }
+  const sd = Math.hypot(u + 0.26, (v + 0.2));
+  if (sd < 0.15) { rc = 64; rcol = SUN[0]; return 1; }
+  const cn = Math.sin(u * 6 + t * 0.1 + Math.sin(v * 5 + 1) * 1.3) * 0.5 + Math.sin(u * 13 - t * 0.07 + v * 6) * 0.3 + Math.sin(u * 23 + v * 17 + t * 0.16) * 0.2, e = (v - 0.2) / 0.3, cv = (cn * 0.5 + 0.5) * Math.exp(-e * e) - 0.4;
+  if (cv > 0) { const up = (Math.sin(u * 6 + t * 0.1 + Math.sin((v - 0.06) * 5 + 1) * 1.3) * 0.5 + Math.sin(u * 13 - t * 0.07 + (v - 0.06) * 6) * 0.3 + Math.sin(u * 23 + (v - 0.06) * 17 + t * 0.16) * 0.2) * 0.5 + 0.5;
+    const top = up * Math.exp(-(e - 0.2) * (e - 0.2)) - 0.4 <= 0; rc = top ? 64 : cv > 0.22 ? 35 : cv > 0.1 ? 37 : 61; rcol = OCL[top ? 3 : cv > 0.22 ? 1 : cv > 0.1 ? 2 : 0]; return 1; }
+  if (sd < 0.23) { rc = 42; rcol = SUN[1]; return 1; }
+  const ray = Math.sin(Math.atan2(v + 0.2, u + 0.26) * 9 + t * 0.2);
+  if (ray > 0.8 && sd < 0.62) { rc = 46; rcol = SUN[1]; return 1; }
+  if (hash(Math.floor(dx / CW), Math.floor(dy / CH)) < 0.2) { rc = v < -0.3 ? 46 : 39; rcol = SKY[Math.max(0, Math.min(4, Math.floor((v + 1) * 2.6)))]; return 1; }
+  return 0;
+}
+
+// --- orbiting boulders -------------------------------------------------------------------------------
+const RKS = Array.from({ length: 8 }, (_, k) => ({ a0: k / 8 * TAU + hash(k, 1) * 0.4, rx: 1.26 + hash(k, 2) * 0.3, ry: 0.3 + hash(k, 3) * 0.12, w: 20 + hash(k, 4) * 26, sp: 0.1 + hash(k, 5) * 0.04, ph: hash(k, 6) * 6 }));
+function rocks(t, front) {
+  const ca = Math.cos(-0.22), sa = Math.sin(-0.22);
+  for (let k = 0; k < RKS.length; k++) { const o = RKS[k], a = o.a0 + t * o.sp, z = Math.sin(a); if ((z >= 0) !== front) continue;
+    const ex = Math.cos(a) * RO * o.rx, ey = z * RO * o.ry + Math.sin(t * 0.5 + o.ph) * 6 * SF, x = CX + ex * ca - ey * sa, y = CY + ex * sa + ey * ca + RO * 0.1, sc = (0.8 + 0.3 * z) * SF, w = o.w * sc, hh = w * 0.72;
+    // solid body at sub-cell precision, then the characters on top
+    ctx.fillStyle = '#0d1230'; ctx.beginPath(); for (let m = 0; m < 9; m++) { const an = m / 9 * TAU + o.ph, rr = 1.12 + 0.2 * Math.sin(m * 2.3 + o.ph * 3); m ? ctx.lineTo(x + Math.cos(an) * w * rr, y + Math.sin(an) * hh * rr) : ctx.moveTo(x + Math.cos(an) * w * rr, y + Math.sin(an) * hh * rr); } ctx.fill();
+    const lx = CX - x, ly = CY - y, ll = Math.hypot(lx, ly) + 0.01, q0 = Math.floor((x - w) / CW), q1 = Math.floor((x + w) / CW), r0 = Math.floor((y - hh) / CH), r1 = Math.floor((y + hh) / CH);
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x, py = (r + 0.5) * CH - y, e = px * px / (w * w) + py * py / (hh * hh); if (e > 1) continue;
+      const li = (px * lx + py * ly) / ll / w + (e - 0.5) * 0.5, h = hash(q - q0 + k * 7, r - r0);
+      put(q, r, li > 0.5 ? '@' : li > 0.15 ? '#' : li > -0.2 ? (h < 0.5 ? '%' : '/') : h < 0.5 ? ':' : '.', RK[li > 0.5 ? 3 : li > 0.15 ? 2 : li > -0.2 ? 1 : 0]); } }
+}
+
+// --- aurora streamers spiralling into the ring ---------------------------------------------------------
+const NS = 5, SP = 70, axs = new Float32Array(SP), ays = new Float32Array(SP);
+function aurora(t) {
+  for (let j = 0; j < NS; j++) { const A = j / NS * TAU + 0.5 + t * 0.022 + Math.sin(t * 0.05 + j * 2) * 0.2;
+    for (let m = 0; m < SP; m++) { const s = m / (SP - 1), rad = RO * (1.03 + 2.9 * Math.pow(s, 1.25)), an = A + 2.0 * s + 0.22 * Math.sin(s * 6 - t * 0.45 + j * 1.7) * s;
+      axs[m] = CX + Math.cos(an) * rad * 1.12; ays[m] = CY + Math.sin(an) * rad * 0.8; }
+    for (let pass = 0; pass < 2; pass++) { ctx.strokeStyle = pass ? 'rgba(120,255,210,.10)' : 'rgba(60,220,170,.06)'; ctx.lineWidth = (pass ? 16 : 46) * SF; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(axs[0], ays[0]); for (let m = 1; m < SP; m++) ctx.lineTo(axs[m], ays[m]); ctx.stroke(); }
+    for (let m = 0; m < SP - 1; m++) { const s = m / (SP - 1), sub = Math.max(1, Math.ceil(Math.hypot(axs[m + 1] - axs[m], ays[m + 1] - ays[m]) / CW));
+      for (let e = 0; e < sub; e++) { const x = axs[m] + (axs[m + 1] - axs[m]) * e / sub, y = ays[m] + (ays[m + 1] - ays[m]) * e / sub; if (y > HZY - 6) continue;
+        const q = Math.floor(x / CW), I = 0.55 + 0.45 * Math.sin(s * 34 + t * 2.4 + j * 2) * Math.sin(q * 0.9 + t * 0.7 + j), len = Math.round((2 + s * 7) * (0.5 + I * 0.7)), base = s < 0.12 ? 4 : s < 0.3 ? 3 : s < 0.55 ? 2 : 1;
+        for (let y2 = 0; y2 <= len; y2++) { const r = Math.floor(y / CH) - y2, f = y2 / (len + 1); if (r < 0 || r >= HZ) continue;
+          put(q, r, y2 === 0 ? (I > 0.7 ? '#' : '|') : f < 0.4 ? '|' : f < 0.7 ? ':' : '.', AUR[y2 === 0 && I > 0.75 ? 5 : f < 0.45 ? base : Math.max(0, base - 1 - (f > 0.75 ? 1 : 0))]); } } }
+    // motes sliding inward along the streamer
+    for (let k = 0; k < 14; k++) { const s = 1 - ((t * (0.035 + hash(k, j) * 0.02) + hash(k, j + 9)) % 1), fm = s * s * (SP - 1) * 0.999, m = Math.floor(fm), fr = fm - m, x = axs[m] + (axs[m + 1] - axs[m]) * fr + Math.sin(t + k) * 8, y = ays[m] + (ays[m + 1] - ays[m]) * fr - hash(k, 3) * 30 * SF;
+      if (y < HZY - 6) put(Math.floor(x / CW), Math.floor(y / CH), s < 0.4 ? '*' : '+', AUR[5]); } }
+}
+
+// --- the wanderer ------------------------------------------------------------------------------------
+const px_ = new Float32Array(12), py_ = new Float32Array(12);
+let bq0, bq1, br0, br1;
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+}
+const CLOAK = [-31, -146, -9, -158, 9, -158, 31, -146, 36, -100, 44, -52, 60, -8, 30, 0, -36, 0, -40, -70];
+const HOOD = [-10, -156, -15, -172, -10, -188, 1, -194, 11, -188, 15, -172, 10, -156];
+function wanderer(t) {
+  const C = COLS, s = SF * 1.3, w1 = Math.sin(t * 1.5) * 4, w2 = Math.sin(t * 1.5 - 1.1) * 8 + 8;
+  bq0 = C; bq1 = -1; br0 = ROWS; br1 = -1;
+  for (let k = 0; k < 10; k++) { px_[k] = FX + (CLOAK[k * 2] + (k === 5 ? w1 : k === 6 ? w2 : k === 7 ? w2 * 0.6 : 0)) * s; py_[k] = FY + CLOAK[k * 2 + 1] * s; } poly(10, 1);
+  for (let k = 0; k < 7; k++) { px_[k] = FX + HOOD[k * 2] * s; py_[k] = FY + HOOD[k * 2 + 1] * s; } poly(7, 2);
+  // sleeve reaching to the staff
+  px_[0] = FX + 22 * s; py_[0] = FY - 140 * s; px_[1] = FX + 50 * s; py_[1] = FY - 120 * s; px_[2] = FX + 50 * s; py_[2] = FY - 104 * s; px_[3] = FX + 22 * s; py_[3] = FY - 104 * s; poly(4, 1);
+  ctx.fillStyle = '#17224f'; ctx.beginPath(); for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) if (mask[r * C + q]) ctx.rect(q * CW, r * CH, CW, CH); ctx.fill();
+  const aq = Math.round(FX / CW);
+  for (let r = br0; r <= br1; r++) { let rl = 9; for (let q = bq1; q >= bq0; q--) { const i = r * C + q, id = mask[i]; if (!id) { rl = 0; continue; } rl++;
+    const up = mask[i - C] === 0, lf = mask[i - 1] === 0, ax = q - aq, h = hash(ax, r);
+    let ch, col;
+    if (rl === 1) { ch = mask[i + C + 1] ? '\\' : ')'; col = CLK[3]; } else if (rl <= 3) { ch = id === 2 ? '%' : rl === 2 ? '|' : ':'; col = CLK[2]; }
+    else if (up) { ch = id === 2 ? '^' : '_'; col = CLK[2]; } else if (lf) { ch = '('; col = CLK[1]; }
+    else { const fold = Math.sin(ax * 1.25 + r * 0.16 + w2 * 0.03 * (r - br0) / 4); ch = fold > 0.55 ? '|' : fold < -0.6 ? '/' : h < 0.5 ? ':' : '.'; col = CLK[fold > 0.55 || rl < 5 ? 1 : 0]; }
+    chb[i] = ch.charCodeAt(0); cob[i] = col; } }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+  // staff with a glowing stone, held on the portal side
+  const sq = Math.floor((FX + 52 * s) / CW), r0 = Math.floor((FY - 214 * s) / CH), r1 = Math.floor(FY / CH) - 1;
+  for (let r = r0 + 1; r <= r1; r++) put(sq, r, '|', r < r0 + 4 ? CLK[3] : WOOD[2]);
+  put(sq - 1, r0, '(', GLY[1]); put(sq, r0, 'O', GLY[2]); put(sq + 1, r0, ')', GLY[1]); put(sq, r0 - 1, '^', GLY[1]);
+  const gx = (sq + 0.5) * CW, gy = (r0 + 0.5) * CH, pu = 0.7 + 0.3 * Math.sin(t * 1.7); let gr = ctx.createRadialGradient(gx, gy, 0, gx, gy, 34 * s); gr.addColorStop(0, `rgba(170,240,255,${(0.7 * pu).toFixed(3)})`); gr.addColorStop(1, 'rgba(120,200,255,0)'); ctx.fillStyle = gr; ctx.fillRect(gx - 34 * s, gy - 34 * s, 68 * s, 68 * s);
+  // scarf pulled toward the gate
+  ctx.strokeStyle = 'rgba(150,26,46,.9)'; ctx.lineWidth = 6 * s; ctx.lineCap = 'round'; ctx.beginPath();
+  for (let k = 0; k <= 12; k++) { const x = FX + (8 + k * 6.2) * s, y = FY + (-154 - k * 2.4 + Math.sin(t * 2.6 - k * 0.55) * (0.6 + k * 0.75)) * s; k ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    if (k > 0) put(Math.floor(x / CW), Math.floor(y / CH), k > 10 ? '-' : '~', SCARF[k % 3 === 0 || k > 9 ? 1 : 0]); }
+  ctx.stroke();
+}
+
+let last = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 30 + T0, C = COLS;
+  chb.fill(0);
+  for (const s of stars) { const b = Math.sin(t * s.w + s.ph); if (b > -0.6) { chb[s.i] = b > 0.85 && s.b > 0.7 ? 42 : s.b > 0.5 ? 43 : 46; cob[s.i] = STAR[b > 0.85 ? 2 : s.b > 0.5 ? 1 : 0]; } }
+  ctx.clearRect(0, 0, W, H);
+  // halo of the gate on the night sky
+  let gr = ctx.createRadialGradient(CX, CY, RI * 0.8, CX, CY, RO * 2.6); gr.addColorStop(0, 'rgba(120,150,255,.34)'); gr.addColorStop(0.3, 'rgba(90,90,230,.14)'); gr.addColorStop(1, 'rgba(60,60,200,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, HZY);
+  aurora(t);
+  rocks(t, false);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = (HZ - 34) * C; i < HZ * C; i++) if (sch[i]) { chb[i] = sch[i]; cob[i] = sco[i]; }
+
+  // the other sky inside the ring (solid colour underlay), then the ring itself
+  ctx.save(); ctx.beginPath(); ctx.arc(CX, CY, RI + 2, 0, TAU); ctx.clip();
+  gr = ctx.createLinearGradient(0, CY - RI, 0, CY + RI); gr.addColorStop(0, '#0e5a78'); gr.addColorStop(0.35, '#2a8f8a'); gr.addColorStop(0.6, '#b9924e'); gr.addColorStop(0.8, '#b85a4e'); gr.addColorStop(1, '#5a2a52');
+  ctx.fillStyle = gr; ctx.fillRect(CX - RI, CY - RI, RI * 2, RI * 2);
+  const sux = CX - 0.26 * RI, suy = CY - 0.2 * RI; gr = ctx.createRadialGradient(sux, suy, 0, sux, suy, RI * 0.8); gr.addColorStop(0, 'rgba(255,250,220,.95)'); gr.addColorStop(0.2, 'rgba(255,224,150,.5)'); gr.addColorStop(1, 'rgba(255,200,120,0)');
+  ctx.fillStyle = gr; ctx.fillRect(CX - RI, CY - RI, RI * 2, RI * 2);
+  ctx.fillStyle = '#0b3046'; ctx.beginPath(); ctx.moveTo(CX - RI, CY + RI); for (let x = -RI; x <= RI; x += 4) { const u = x / RI; ctx.lineTo(CX + x, CY + (0.6 - tri(u * 1.15 + 0.35) * 0.26 - tri(u * 3.1 + 0.1) * 0.07) * RI); } ctx.lineTo(CX + RI, CY + RI); ctx.fill();
+  gr = ctx.createRadialGradient(CX, CY, RI * 0.5, CX, CY, RI); gr.addColorStop(0, 'rgba(90,60,220,0)'); gr.addColorStop(0.75, 'rgba(100,70,235,.45)'); gr.addColorStop(1, 'rgba(150,210,255,.9)');
+  ctx.fillStyle = gr; ctx.fillRect(CX - RI, CY - RI, RI * 2, RI * 2);
+  ctx.restore();
+  ctx.fillStyle = '#12173a'; ctx.beginPath(); ctx.arc(CX, CY, RO, 0, TAU); ctx.arc(CX, CY, RI, 0, TAU, true); ctx.fill();
+  const q0 = Math.max(0, Math.floor((CX - RO) / CW)), q1 = Math.min(C - 1, Math.floor((CX + RO) / CW)), r0 = Math.max(0, Math.floor((CY - RO) / CH)), r1 = Math.min(ROWS - 1, Math.floor((CY + RO) / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const dx = (q + 0.5) * CW - CX, dy = (r + 0.5) * CH - CY, d2 = dx * dx + dy * dy; if (d2 > RO * RO) continue;
+    const i = r * C + q; if (ringCell(dx, dy, t)) { chb[i] = rc; cob[i] = rcol; } else chb[i] = 0; }
+  rocks(t, true);
+
+  // lake: dark water, the light spilling down it, a rippled mirror image of the gate
+  gr = ctx.createLinearGradient(0, HZY, 0, H); gr.addColorStop(0, '#0b1338'); gr.addColorStop(0.3, '#070c26'); gr.addColorStop(1, '#03040f'); ctx.fillStyle = gr; ctx.fillRect(0, HZY, W, H - HZY);
+  ctx.save(); ctx.translate(CX, HZY); ctx.scale(1, 1.25); gr = ctx.createRadialGradient(0, 0, 0, 0, 0, RO * 1.9); gr.addColorStop(0, 'rgba(150,210,255,.5)'); gr.addColorStop(0.3, 'rgba(110,130,250,.24)'); gr.addColorStop(1, 'rgba(80,80,220,0)');
+  ctx.fillStyle = gr; ctx.fillRect(-RO * 2, 0, RO * 4, RO * 2); ctx.restore();
+  for (let r = HZ; r < ROWS; r++) { const dp = (r - HZ) / (ROWS - HZ), py = (r + 0.5) * CH, ry = HZY - (py - HZY) / 0.66 - CY, wob = Math.sin(r * 0.9 + t * 1.3) * (2 + dp * 16) + Math.sin(r * 2.3 - t * 0.9) * 2, half = RO * (0.34 + dp * 0.5);
+    for (let q = 0; q < C; q++) { const i = r * C + q, px = (q + 0.5) * CW, dx = px - CX, rip = Math.sin(q * (0.5 - dp * 0.3) + r * 1.7 + t * (0.9 + dp) + Math.sin(r * 0.6 - t * 0.5) * 2);
+      if (Math.abs(dx) < RO + 20 && ry > -RO && rip > -0.45 && ringCell(dx + wob, ry, t)) { chb[i] = rc === 64 || rc === 35 ? 61 : rc === 41 || rc === 40 ? 126 : rc; cob[i] = rip > 0.5 ? rcol : DIM[rcol]; continue; }
+      const sp = Math.abs(dx + wob * 2) / half;
+      if (sp < 1 && Math.sin(q * 0.8 + r * 2.9 - t * 2.2) > 0.25 + sp * 0.7) { chb[i] = sp < 0.3 ? 61 : 126; cob[i] = SPILL[sp < 0.25 && rip > 0.3 ? 2 : (q + r) % 3 ? 0 : 1]; continue; }
+      if (rip > 0.72) { chb[i] = rip > 0.93 ? 126 : 45; cob[i] = WAT[rip > 0.93 ? (Math.abs(dx) < RO * 2 ? 2 : 1) : dp < 0.3 ? 1 : 0]; } } }
+  // far-shore reflection: a dark band under the hills
+  gr = ctx.createLinearGradient(0, HZY, 0, HZY + 60 * SF); gr.addColorStop(0, 'rgba(3,5,18,.75)'); gr.addColorStop(1, 'rgba(3,5,18,0)'); ctx.fillStyle = gr; ctx.fillRect(0, HZY, W, 60 * SF);
+
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(fg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = (HZ) * C; i < N; i++) if (tch[i]) { chb[i] = tch[i]; cob[i] = tco[i]; }
+  const fl = 0.8 + 0.2 * Math.sin(t * 7) * Math.sin(t * 2.3); cob[lamp.i] = LAMP[fl > 0.85 ? 1 : 0];
+  gr = ctx.createRadialGradient(lamp.x, lamp.y, 0, lamp.x, lamp.y, 80 * SF); gr.addColorStop(0, `rgba(255,190,90,${(0.55 * fl).toFixed(3)})`); gr.addColorStop(0.4, `rgba(255,140,60,${(0.16 * fl).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,120,50,0)');
+  ctx.fillStyle = gr; ctx.fillRect(lamp.x - 80 * SF, lamp.y - 80 * SF, 160 * SF, 160 * SF);
+  wanderer(t);
+
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch > 32) BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(GL[chb[i]], (i % C) * CW, ((i / C) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

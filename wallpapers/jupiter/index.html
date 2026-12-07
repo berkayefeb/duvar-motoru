@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Jüpiter</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020208; }
+  body { background: radial-gradient(ellipse at 7% 13%, #261c18 0%, #100b12 30%, #05040c 65%, #010103 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #under { right: auto; bottom: auto; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="under"></canvas>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Jupiter in ASCII, ray-shaded per cell: the real sequence of cream zones and brown belts, sheared by
+// alternating zonal jets into waves, streaks and blue-grey festoons; the Great Red Spot swirling in its
+// pale hollow with a turbulent wake, strings of white ovals and dark barges; and the four Galilean moons
+// (Io, Europa, Ganymede, Callisto) gliding along the equatorial plane - when one crosses the disc it drops
+// a round black shadow on the cloud tops, and behind the planet they vanish into its shadow.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow'), ub = document.getElementById('under');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d'), uctx = ub.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, mk, cnt, off, order, uimg, ud;
+let starCh, starPh, starB, nbR, nbG, nbB;
+let UG = 0.5, UGL = 0.3;       // underlay gain, and how much of the underlay feeds the bloom
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:;+*x%#@", s => s.charCodeAt(0)), RL = RAMP.length;
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+// seeded random + 3D value noise (seamless on a sphere when fed unit vectors)
+let seed = 20261125; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const PM = new Uint16Array(512), NV = new Float32Array(256);
+for (let k = 0; k < 256; k++) { PM[k] = k; NV[k] = rnd(); }
+for (let k = 255; k > 0; k--) { const j = (rnd() * (k + 1)) | 0, s = PM[k]; PM[k] = PM[j]; PM[j] = s; }
+for (let k = 0; k < 256; k++) PM[k + 256] = PM[k];
+function n3(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z); let fx = x - xi, fy = y - yi, fz = z - zi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+  const X = xi & 255, Y = yi & 255, Z = zi & 255, A = PM[X] + Y, B = PM[X + 1] + Y;
+  const AA = PM[A] + Z, AB = PM[A + 1] + Z, BA = PM[B] + Z, BB = PM[B + 1] + Z;
+  const a0 = NV[PM[AA]], b0 = NV[PM[BA]], c0 = NV[PM[AB]], d0 = NV[PM[BB]];
+  const a1 = NV[PM[AA + 1]], b1 = NV[PM[BA + 1]], c1 = NV[PM[AB + 1]], d1 = NV[PM[BB + 1]];
+  const p0 = a0 + (b0 - a0) * fx, q0 = c0 + (d0 - c0) * fx, p1 = a1 + (b1 - a1) * fx, q1_ = c1 + (d1 - c1) * fx;
+  const r0 = p0 + (q0 - p0) * fy, r1 = p1 + (q1_ - p1) * fy;
+  return r0 + (r1 - r0) * fz;
+}
+function fbm3(x, y, z, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * n3(x, y, z); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; z = z * 2.03 + 4.3; a *= 0.5; } return s / (1 - 2 * a); }
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  ub.width = COLS; ub.height = ROWS; ub.style.width = COLS * CW + 'px'; ub.style.height = ROWS * CH + 'px';
+  uimg = uctx.createImageData(COLS, ROWS); ud = uimg.data;
+  chb = new Uint8Array(N); cob = new Uint16Array(N); mk = new Uint8Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+// star field with a denser Milky Way band, plus a very dim nebula tint that only the underlay shows
+function initSky(nr, ng, nb, ang) {
+  starCh = new Uint8Array(N); starPh = new Float32Array(N); starB = new Float32Array(N);
+  nbR = new Float32Array(N); nbG = new Float32Array(N); nbB = new Float32Array(N);
+  const ca = Math.cos(ang), sa = Math.sin(ang);
+  for (let k = 0; k < 2600; k++) {
+    const x = Math.random(), y = Math.random(), d = ((x - 0.5) * sa * W - (y - 0.5) * ca * H) / H;
+    if (Math.random() > 0.2 + 0.8 * Math.exp(-d * d / 0.02)) continue;
+    const i = ((y * ROWS) | 0) * COLS + ((x * COLS) | 0), b = Math.pow(Math.random(), 2.4);
+    starCh[i] = (b > 0.75 ? '*' : b > 0.4 ? '+' : b > 0.12 ? '.' : ',').charCodeAt(0); starPh[i] = Math.random() * 6.3; starB[i] = 0.28 + b * 0.72;
+  }
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) {
+    const x = q * CW / H, y = r * CH / H, d = ((q * CW - W / 2) * sa - (r * CH - H / 2) * ca) / H;
+    const n = fbm3(x * 2.2 + 3, y * 2.2 + 7, 0.5, 4), m = fbm3(x * 5 + 40, y * 5, 2.5, 3);
+    const band = Math.exp(-d * d / 0.03) * (0.35 + 0.9 * m), cl = sstep(0.45, 0.8, n) * 0.6 + band * 0.55, i = r * COLS + q;
+    nbR[i] = cl * nr * (0.6 + 0.8 * m); nbG[i] = cl * ng; nbB[i] = cl * nb * (1.4 - 0.8 * m);
+  }
+}
+function drawStars(t) {
+  for (let i = 0; i < N; i++) { if (!starCh[i] || mk[i] || chb[i]) continue;
+    const L = fr[i] + fg[i] + fb[i]; if (L > 0.5) continue;
+    const tw = Math.sin(t * 1.3 + starPh[i] * 5); if (tw < -0.75) continue;
+    const b = starB[i] * (0.75 + 0.25 * tw), p = starPh[i];
+    chb[i] = starCh[i]; cob[i] = ci(b * (p < 1.3 ? 1 : 0.8), b * 0.86, b * (p < 1.3 ? 0.68 : p > 4.6 ? 1 : 0.9)); }
+}
+// latitude colour table for a banded atmosphere, built from [latitudeDeg, r, g, b] stops (north to south)
+function makeLUT(st) { const n = 512, L = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const la = 90 - i * 180 / (n - 1); let k = 0; while (k < st.length - 2 && la < st[k + 1][0]) k++;
+    let f = (st[k][0] - la) / (st[k][0] - st[k + 1][0]); f = f < 0 ? 0 : f > 1 ? 1 : f; f = f * f * (3 - 2 * f);
+    for (let c = 0; c < 3; c++) L[i * 3 + c] = st[k][c + 1] + (st[k + 1][c + 1] - st[k][c + 1]) * f; }
+  return L; }
+function lut(L, lat) { let f = (1.5708 - lat) * 162.66; f = f < 0 ? 0 : f > 510.99 ? 510.99 : f; const i = f | 0, w = f - i, j = i * 3;
+  oR = L[j] + (L[j + 3] - L[j]) * w; oG = L[j + 1] + (L[j + 4] - L[j + 1]) * w; oB = L[j + 2] + (L[j + 5] - L[j + 2]) * w; }
+// zonal jets shear the clouds; two cross-faded time phases keep that shear bounded for ever
+let JW0 = 1, JW1 = 0, JS0 = 0, JS1 = 0;
+function jetPhase(t, T, amp) { const p0 = (t / T) % 1, p1 = (p0 + 0.5) % 1; JW0 = 1 - Math.abs(2 * p0 - 1); JW1 = 1 - JW0; JS0 = (p0 - 0.5) * T * amp; JS1 = (p1 - 0.5) * T * amp; }
+UG = 0.5; UGL = 0.28;
+const CFG = { cx: 0.5, cy: 0.5, R: 0.335, roll: -0.12, pitch: 0.07, spin0: -0.75, spin: 0.035, light: [-0.5, -0.16, 0.85], tw: 0.13, ld: 0.6, amb: 0.02, gain: 1.1,
+  atm: [1, 0.85, 0.65], ah: 0.03, ain: 0.3, aout: 0.35, sun: { x: 0.07, y: 0.13, s: 0.26, c: [1, 0.96, 0.88] },
+  moons: [{ a: 1.42, rr: 0.05, sp: 0.045, ph: 5.6, k: 4, c: [1, 0.88, 0.4], sh: true },
+          { a: 1.78, rr: 0.044, sp: 0.032, ph: 2.5, k: 0, c: [0.96, 0.93, 0.86], sh: true },
+          { a: 2.12, rr: 0.07, sp: 0.0245, ph: 4.2, k: 1, c: [0.82, 0.75, 0.66], sh: true },
+          { a: 2.5, rr: 0.064, sp: 0.019, ph: 0.9, k: 0, c: [0.55, 0.5, 0.45], sh: true }], neb: [0.05, 0.04, 0.06, 0.6] };
+const JL = makeLUT([[90, 0.42, 0.46, 0.56], [68, 0.52, 0.5, 0.5], [54, 0.74, 0.64, 0.54], [45, 0.56, 0.42, 0.32], [38, 0.88, 0.8, 0.68], [30, 0.62, 0.4, 0.27], [23, 0.97, 0.92, 0.8],
+  [15, 0.6, 0.33, 0.18], [8, 0.7, 0.4, 0.22], [4, 0.96, 0.88, 0.72], [-4, 0.97, 0.9, 0.76], [-9, 0.66, 0.4, 0.24], [-14, 0.84, 0.62, 0.42], [-19, 0.6, 0.35, 0.21], [-25, 0.97, 0.93, 0.84],
+  [-31, 0.62, 0.45, 0.33], [-37, 0.9, 0.84, 0.72], [-44, 0.6, 0.47, 0.4], [-53, 0.76, 0.68, 0.6], [-67, 0.5, 0.5, 0.52], [-90, 0.4, 0.45, 0.56]]);
+// storms: lat, lon (rad), rx, ry, colour, swirl
+const STORMS = [{ lat: -0.385, lon: 0, rx: 0.2, ry: 0.105, c: [0.9, 0.34, 0.18], sw: 1 }, { lat: -0.585, lon: 1.25, rx: 0.07, ry: 0.045, c: [0.96, 0.62, 0.42], sw: 1 },
+  { lat: 0.29, lon: 0.9, rx: 0.1, ry: 0.024, c: [0.36, 0.18, 0.1], sw: 0 }, { lat: 0.29, lon: 3.1, rx: 0.08, ry: 0.022, c: [0.36, 0.18, 0.1], sw: 0 }, { lat: 0.29, lon: 4.9, rx: 0.11, ry: 0.024, c: [0.36, 0.18, 0.1], sw: 0 },
+  { lat: 0.42, lon: 2.0, rx: 0.06, ry: 0.035, c: [1, 0.98, 0.92], sw: 1 }, { lat: 0.9, lon: 4.2, rx: 0.07, ry: 0.04, c: [0.95, 0.92, 0.9], sw: 1 }];
+for (let k = 0; k < 7; k++) STORMS.push({ lat: -0.72 + 0.01 * Math.sin(k * 3), lon: 0.3 + k * 0.9, rx: 0.05, ry: 0.034, c: [1, 0.98, 0.93], sw: 1 });
+function pre(t) { jetPhase(t, 520, 0.0015); }
+function surface(x, y, z, lat, lon, t) {
+  const wj = Math.sin(lat * 12) + 0.5 * Math.sin(lat * 5 + 1), a0 = lon + wj * JS0, a1 = lon + wj * JS1, c0 = Math.cos(a0), s0 = Math.sin(a0), c1 = Math.cos(a1), s1 = Math.sin(a1);
+  const tb = JW0 * fbm3(c0 * 2.4, lat * 6, s0 * 2.4, 3) + JW1 * fbm3(c1 * 2.4 + 7, lat * 6, s1 * 2.4, 3);
+  const fn = JW0 * n3(c0 * 8, lat * 44, s0 * 8) + JW1 * n3(c1 * 8 + 3, lat * 44, s1 * 8), fq = JW0 * n3(c0 * 17, lat * 24, s0 * 17) + JW1 * n3(c1 * 17 + 5, lat * 24, s1 * 17);
+  const lq = lat + (tb - 0.5) * 0.045 + 0.01 * Math.sin(lon * 11 + lat * 30 + tb * 9) + (fq - 0.5) * 0.016;
+  lut(JL, lq);
+  // blue-grey festoons hanging from the north belt into the equatorial zone
+  if (lat > -0.03 && lat < 0.17) { const fs = sstep(0.55, 0.78, JW0 * n3(c0 * 5 + lat * 16, 3, s0 * 5 + lat * 16) + JW1 * n3(c1 * 5 + lat * 16, 8, s1 * 5 + lat * 16)) * sstep(-0.03, 0.03, lat) * sstep(0.17, 0.1, lat) * 0.7;
+    oR += (0.5 - oR) * fs; oG += (0.52 - oG) * fs; oB += (0.6 - oB) * fs; }
+  for (let k = 0; k < STORMS.length; k++) { const st = STORMS[k], ey = (lat - st.lat) / st.ry; if (ey > 2.2 || ey < -2.2) continue;
+    let dl = lon - st.lon; dl -= 6.2832 * Math.round(dl / 6.2832); const ex = dl / st.rx;
+    if (k === 0 && ex < -0.8 && ex > -6 && ey > -1.6 && ey < 1.1) {      // turbulent wake trailing the Great Red Spot
+      const wk = sstep(-6, -3, ex) * sstep(-0.8, -1.4, ex) * (1 - Math.abs(ey + 0.25) / 1.35), q = n3(dl * 14 - t * 0.05, lat * 50, 3 + t * 0.02);
+      if (wk > 0) { const p = wk * 0.85, cr = q > 0.5 ? 0.98 : 0.62, cg = q > 0.5 ? 0.93 : 0.4, cb = q > 0.5 ? 0.84 : 0.26; oR += (cr - oR) * p * Math.abs(q - 0.5) * 2; oG += (cg - oG) * p * Math.abs(q - 0.5) * 2; oB += (cb - oB) * p * Math.abs(q - 0.5) * 2; } }
+    const e = ex * ex + ey * ey; if (e > 2.6) continue;
+    if (k === 0 && e > 1) { const p = (2.6 - e) / 1.6 * 0.75; oR += (0.98 - oR) * p; oG += (0.93 - oG) * p; oB += (0.84 - oB) * p; continue; }   // the pale hollow
+    if (e < 1.5) { const sw = st.sw ? 0.5 + 0.5 * Math.sin(Math.atan2(ey, ex) * 2 + e * 7 - t * 0.35) : 1, p = (e < 1 ? 1 : (1.5 - e) / 0.5) * (0.6 + 0.4 * sw), dk = k === 0 ? 0.75 + 0.25 * Math.min(1, e * 2.5) : 1;
+      oR += (st.c[0] * dk - oR) * p; oG += (st.c[1] * dk - oG) * p; oB += (st.c[2] * dk - oB) * p; } }
+  const tex = 0.72 + 0.5 * fn; oR *= tex; oG *= tex; oB *= tex;
+}
+
+// ---- sphere renderer: every cell on the disc is turned into a point on the rotating globe (body frame:
+// y = north pole, lon = atan2(z, x)), surface() gives albedo / normal tilt / emission there, then it is lit.
+const cA = Math.cos(CFG.roll), sA = Math.sin(CFG.roll), sB = Math.sin(CFG.pitch), cB = Math.cos(CFG.pitch), cotB = cB / sB;
+const LL = Math.hypot(CFG.light[0], CFG.light[1], CFG.light[2]), LX = CFG.light[0] / LL, LY = CFG.light[1] / LL, Lz = CFG.light[2] / LL;
+const Lu = LX * cA + LY * sA, Lv = -LX * sA + LY * cA, lA = -Lv * cB + Lz * sB, lF = Lv * sB + Lz * cB;
+const HL = Math.hypot(LX, LY, Lz + 1), Hu = Lu / HL, Hv = Lv / HL, Hz = (Lz + 1) / HL;
+const SELF = !!CFG.self, TW = CFG.tw || 0.06, LD = CFG.ld === undefined ? 0.7 : CFG.ld, AMB = CFG.amb || 0.03, GAIN = CFG.gain || 1.2, GAM = CFG.gam || 0.8;
+const ATM = CFG.atm || null, AH = CFG.ah || 0.06, AIN = CFG.ain || 0, AOUT = CFG.aout || 0, SUN = CFG.sun || null;
+const HAS_RING = typeof ringDens === 'function', HAS_OFF = typeof offLimb === 'function', HAS_PRE = typeof pre === 'function', HAS_EXTRA = typeof extra === 'function';
+const MOONS = CFG.moons || [], SUNR = SUN ? Math.max(1, Math.pow(SUN.s, 0.7)) : 1;
+for (const m of MOONS) { const b = m.b === undefined ? CFG.pitch : m.b; m.sb = Math.sin(b); m.cb = Math.cos(b); m.cr = Math.cos(m.roll || 0); m.sr = Math.sin(m.roll || 0); m.u = m.v = m.z = 0; }
+let oR = 0, oG = 0, oB = 0, oNx = 0, oNy = 0, oNz = 0, eR = 0, eG = 0, eB = 0, oSp = 0, gDif = 0, gNz = 0, rgR = 1, rgG = 1, rgB = 1;
+let rop;
+function init() { initSky(CFG.neb[0], CFG.neb[1], CFG.neb[2], CFG.neb[3]); rop = new Float32Array(N); }
+// texture of a moon at a point of its own little sphere (kinds: 0 rock, 1 our Moon, 2 Earth, 3 hazy, 4 sulphur)
+function moonCol(m, ex, ey, ez, t) {
+  const a = t * (m.rot === undefined ? 0.04 : m.rot) + m.ph, ca = Math.cos(a), sa = Math.sin(a), x = ex * ca + ez * sa, z = -ex * sa + ez * ca, y = ey, s = m.a * 7.3, k = m.k | 0;
+  oR = m.c[0]; oG = m.c[1]; oB = m.c[2];
+  if (k === 0) { const n = 0.62 + 0.76 * fbm3(x * 2.4 + s, y * 2.4, z * 2.4, 3); oR *= n; oG *= n; oB *= n; }
+  else if (k === 1) { const n = fbm3(x * 1.6 + s, y * 1.6, z * 1.6, 3), d = 0.5 + 0.5 * sstep(0.4, 0.55, n), f = d * (0.85 + 0.3 * n3(x * 6, y * 6, z * 6)); oR *= f; oG *= f; oB *= f * (1.06 - 0.06 * d); }
+  else if (k === 2) { const n = fbm3(x * 1.7 + 3, y * 1.7 + 1, z * 1.7, 4), cl = sstep(0.5, 0.7, fbm3(x * 2.6 + 9, y * 4 + t * 0.006, z * 2.6, 3)), ay = y < 0 ? -y : y;
+    if (n > 0.54) { const dr = n3(x * 3 + 5, y * 3, z * 3); oR = 0.25 + 0.5 * dr; oG = 0.5 + 0.1 * dr; oB = 0.18; } else { oR = 0.06; oG = 0.26 + (n - 0.3) * 0.5; oB = 0.8; oSp = 0.7; }
+    if (ay > 0.86) { oR = oG = oB = 0.95; }
+    oR += (1 - oR) * cl; oG += (1 - oG) * cl; oB += (1 - oB) * cl; }
+  else if (k === 3) { const n = 0.9 + 0.2 * n3(x * 1.5 + s, y * 5, z * 1.5), e = 1 - ez; oR *= n + 0.25 * e; oG *= n + 0.15 * e; oB *= n; }
+  else { const n = fbm3(x * 2.2 + s, y * 2.2, z * 2.2, 3), p = sstep(0.55, 0.7, n3(x * 5 + 2, y * 5, z * 5)); oR *= 0.8 + 0.4 * n; oG *= (0.7 + 0.5 * n) * (1 - 0.55 * p); oB *= (0.6 + 0.6 * n) * (1 - 0.6 * p); }
+}
+
+function scene(t) {
+  const R = Math.min(H * CFG.R, W * CFG.R * 0.62), iR = 1 / R, cx = W * CFG.cx, cy = H * CFG.cy;
+  const spin = CFG.spin0 + t * CFG.spin, cs = Math.cos(spin), sn = Math.sin(spin);
+  const Lbx = lF * cs + Lu * sn, Lby = lA, Lbz = Lu * cs - lF * sn;        // sunlight in the body frame
+  const fpk = 9 * iR, sx = SUN ? W * SUN.x : 0, sy = SUN ? H * SUN.y : 0;
+  for (const m of MOONS) {
+    if (m.fix) { const dx = W * m.fix[0] - cx, dy = H * m.fix[1] - cy; m.u = (dx * cA + dy * sA) * iR; m.v = (-dx * sA + dy * cA) * iR; m.z = -60; continue; }
+    const th = m.ph + t * m.sp, w = m.a * Math.sin(th), u0 = m.a * Math.cos(th), v0 = w * m.sb; m.u = u0 * m.cr - v0 * m.sr; m.v = u0 * m.sr + v0 * m.cr; m.z = w * m.cb; }
+  if (HAS_PRE) pre(t, spin);
+  for (let r = 0; r < ROWS; r++) {
+    const py = (r + 0.5) * CH, dy = py - cy;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, px = (q + 0.5) * CW, dx = px - cx;
+      const u = (dx * cA + dy * sA) * iR, v = (-dx * sA + dy * cA) * iR, d2 = u * u + v * v;
+      let Rr = 0, Gg = 0, Bb = 0, solid = 0, nz = 0;
+      if (d2 < 1) {                                     // ---- the globe
+        nz = Math.sqrt(1 - d2); solid = 2;
+        const sl = -v * cB + nz * sB, fz = v * sB + nz * cB, bx = fz * cs + u * sn, bz = u * cs - fz * sn;
+        gDif = u * Lu + v * Lv + nz * Lz; gNz = nz; oNx = oNy = oNz = 0; eR = eG = eB = 0; oSp = 0;
+        surface(bx, sl, bz, Math.asin(sl), Math.atan2(bz, bx), t);
+        if (SELF) { Rr = oR; Gg = oG; Bb = oB; }
+        else {
+          let d = gDif;
+          if (oNx !== 0 || oNy !== 0 || oNz !== 0) { const nx = bx + oNx, ny = sl + oNy, nb = bz + oNz; d = (nx * Lbx + ny * Lby + nb * Lbz) / Math.sqrt(nx * nx + ny * ny + nb * nb); }
+          const gate = sstep(-TW, TW * 1.6, gDif);
+          let lit = d * 1.06 + 0.05; lit = lit < 0 ? 0 : lit > 1.15 ? 1.15 : lit;
+          lit = Math.pow(lit, GAM) * gate * (LD + (1 - LD) * nz) * GAIN;
+          if (HAS_RING) { const s = -sl / lA;               // ring shadow on the cloud tops
+            if (s > 0) { const hx = u + s * Lu, hy = v + s * Lv, hz = nz + s * Lz; lit *= 1 - 0.82 * Math.min(1, ringDens(Math.sqrt(hx * hx + hy * hy + hz * hz), 0.03) * 1.15); } }
+          for (let k = 0; k < MOONS.length; k++) { const m = MOONS[k]; if (!m.sh) continue;          // moon shadows
+            const wx = u - m.u, wy = v - m.v, wz = nz - m.z, al = wx * Lu + wy * Lv + wz * Lz;
+            if (al < 0) { const pp = wx * wx + wy * wy + wz * wz - al * al, rr2 = m.rr * m.rr * 1.5; if (pp < rr2) lit *= 0.08 + 0.92 * (pp / rr2) * (pp / rr2); } }
+          const li = lit + AMB * (0.4 + 0.6 * nz);
+          Rr = oR * li + eR; Gg = oG * li + eG; Bb = oB * li + eB;
+          if (oSp > 0) { const hs = u * Hu + v * Hv + nz * Hz; if (hs > 0.9) { const sp = Math.pow(hs, 70) * oSp * gate; Rr += sp; Gg += sp * 0.95; Bb += sp * 0.82; } }
+          if (ATM) { const f = 1 - nz, rim = f * f * f * AIN * sstep(-0.3, 0.3, gDif); Rr += ATM[0] * rim; Gg += ATM[1] * rim; Bb += ATM[2] * rim; }
+        }
+      } else if (HAS_OFF) { offLimb(u, v, d2, t); Rr = oR; Gg = oG; Bb = oB; if (oR + oG + oB > 0.5) solid = 1; }
+      else if (ATM && d2 < (1 + AH) * (1 + AH)) {       // atmosphere glowing just off the limb
+        const dd = Math.sqrt(d2), e = 1 - (dd - 1) / AH, gl = e * e * AOUT * (0.08 + 0.92 * sstep(-0.35, 0.3, (u * Lu + v * Lv) / dd));
+        Rr = ATM[0] * gl; Gg = ATM[1] * gl; Bb = ATM[2] * gl; if (gl > 0.15) solid = 1;
+      }
+      if (HAS_RING) {                                   // ---- rings in the equatorial plane
+        const pr = Math.sqrt(u * u + v * v / (sB * sB)); let op = 0;
+        if (pr > RING0 && pr < RING1) {
+          const zq = v * cotB;
+          if (!(d2 < 1 && zq < nz)) {
+            const gu = u / pr, gv = v / (sB * sB * pr), dn = ringDens(pr, Math.sqrt(gu * gu + gv * gv) * fpk);
+            if (dn > 0.004) {
+              let lum = (0.15 + 0.85 * dn) * RINGL;
+              const s0 = -(u * Lu + v * Lv + zq * Lz);        // the planet's shadow across the rings
+              if (s0 > 0) { const hx = u + s0 * Lu, hy = v + s0 * Lv, hz = zq + s0 * Lz, h2 = hx * hx + hy * hy + hz * hz; if (h2 < 1) lum *= 0.05; else if (h2 < 1.1) lum *= 0.05 + 0.95 * (h2 - 1) / 0.1; }
+              op = dn * 1.25 > 1 ? 1 : dn * 1.25; const k = lum * (0.3 + 0.7 * op);
+              Rr = Rr * (1 - op) + rgR * k; Gg = Gg * (1 - op) + rgG * k; Bb = Bb * (1 - op) + rgB * k;
+              if (!solid && op > 0.25) solid = 1;
+            }
+          }
+        }
+        rop[i] = op;
+      }
+      if (SUN && solid < 2) {                           // ---- the distant sun: core, turning rays, soft halo
+        const ex = px - sx, ey = py - sy, dd = Math.sqrt(ex * ex + ey * ey) / SUN.s;
+        if (dd < 900) { const an = Math.atan2(ey, ex), c6 = Math.cos(an * 3 + t * 0.04), c4 = Math.cos(an * 2 - t * 0.025 + 0.6);
+          const dr = dd * SUNR, rays = Math.pow(c6 * c6, 40) * Math.exp(-dr / 150) * 1.6 + Math.pow(c4 * c4, 90) * Math.exp(-dr / 260) * 1.6;
+          const sun = 3.4 / (1 + dd * dd / 150) + 0.45 * Math.exp(-dd / 70) + rays * (solid ? 0.4 : 1);
+          if (sun > 0.03) { Rr += sun * SUN.c[0]; Gg += sun * SUN.c[1]; Bb += sun * SUN.c[2]; if (sun > 0.3 && !solid) solid = 1; } }
+      }
+      mk[i] = solid; fr[i] = Rr; fg[i] = Gg; fb[i] = Bb;
+    }
+  }
+  // moons: shaded little spheres with soft edges (positions stay floats, so they glide)
+  for (const m of MOONS) {
+    const mx = cx + (m.u * cA - m.v * sA) * R, my = cy + (m.u * sA + m.v * cA) * R, rad = Math.max(m.rr * R, 3.2), sq = m.sq || 1, hal = m.halo ? 1.35 : 1, ext = rad * hal * sq + 5;
+    if (mx < -ext || my < -ext || mx > W + ext || my > H + ext) continue;
+    let ecl = 1; if (!m.fix) { const s0 = -(m.u * Lu + m.v * Lv + m.z * Lz);
+      if (s0 > 0) { const hx = m.u + s0 * Lu, hy = m.v + s0 * Lv, hz = m.z + s0 * Lz, h2 = hx * hx + hy * hy + hz * hz; ecl = h2 < 1 ? 0.05 : h2 < 1.15 ? 0.05 + 0.95 * (h2 - 1) / 0.15 : 1; } }
+    for (let r = Math.max(0, ((my - ext) / CH) | 0); r <= (my + ext) / CH && r < ROWS; r++) for (let q = Math.max(0, ((mx - ext) / CW) | 0); q <= (mx + ext) / CW && q < COLS; q++) {
+      const i = r * COLS + q;
+      if (m.z < 0 && mk[i] === 2) continue;
+      let ex = ((q + 0.5) * CW - mx) / rad, ey = ((r + 0.5) * CH - my) / rad;
+      if (sq !== 1) { const a = ex * m.qc + ey * m.qs, b = -ex * m.qs + ey * m.qc; ex = a / sq; ey = b * sq; }
+      const e2 = ex * ex + ey * ey, e1 = Math.sqrt(e2); let al = (1 - e1) * rad / 5 + 0.5; al = al < 0 ? 0 : al > 1 ? 1 : al;
+      let vis = 1; if (HAS_RING && rop[i] > 0) { const pxx = (q + 0.5) * CW - cx, pyy = (r + 0.5) * CH - cy, vv = (-pxx * sA + pyy * cA) * iR; if (vv * cotB > m.z) vis = 1 - rop[i]; }
+      if (al <= 0) { if (m.halo && e1 < hal) { const hg = (hal - e1) / (hal - 1), k = hg * hg * 0.5 * vis * Math.max(0.1, (ex * LX + ey * LY) / e1 * 0.8 + 0.4); fr[i] += m.halo[0] * k; fg[i] += m.halo[1] * k; fb[i] += m.halo[2] * k; } continue; }
+      const ez = e2 < 1 ? Math.sqrt(1 - e2) : 0, dif = ex * LX + ey * LY + ez * Lz;
+      oSp = 0; moonCol(m, ex, ey, ez, t);
+      let li = (Math.pow(clamp(dif * 1.1 + 0.08, 0, 1.1), 0.8) * ecl * 1.25 + 0.035) * (0.55 + 0.45 * ez);
+      let R1 = oR * li, G1 = oG * li, B1 = oB * li;
+      if (m.halo) { const f = (1 - ez) * (1 - ez) * 0.6 * sstep(-0.2, 0.3, dif); R1 += m.halo[0] * f; G1 += m.halo[1] * f; B1 += m.halo[2] * f; }
+      al *= vis;
+      fr[i] = fr[i] * (1 - al) + R1 * al; fg[i] = fg[i] * (1 - al) + G1 * al; fb[i] = fb[i] * (1 - al) + B1 * al;
+      if (al > 0.5) mk[i] = 3;
+    }
+  }
+  if (HAS_EXTRA) extra(t, cx, cy, R);
+  drawStars(t);
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); mk.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000 + T0, dt);
+  // resolve the light buffer: the underlay gets the solid colour, brightness picks the ramp character,
+  // hue is kept and overbright drifts to white
+  for (let i = 0, j = 0; i < N; i++, j += 4) {
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (mk[i] >= 2) { ud[j] = R * UG * 255; ud[j + 1] = G * UG * 255; ud[j + 2] = B * UG * 255; ud[j + 3] = 255; }
+    else { const ur = R * UG + nbR[i], ug = G * UG + nbG[i], ubl = B * UG + nbB[i], m = ur > ug ? (ur > ubl ? ur : ubl) : (ug > ubl ? ug : ubl);
+      if (m < 0.004) ud[j + 3] = 0; else { const a = m * 3 > 1 ? 1 : m * 3, k = 255 / a; ud[j] = ur * k; ud[j + 1] = ug * k; ud[j + 2] = ubl * k; ud[j + 3] = a * 255; } }
+    if (chb[i]) continue;
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  uctx.putImageData(uimg, 0, 0);
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.globalCompositeOperation = 'source-over'; gctx.clearRect(0, 0, g.width, g.height);
+  if (UGL > 0) { gctx.globalAlpha = UGL; gctx.drawImage(ub, 0, 0, COLS, ROWS, 0, 0, COLS * CW / 5, ROWS * CH / 5); gctx.globalAlpha = 1; gctx.globalCompositeOperation = 'lighter'; }
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+// ?t=seconds starts the clock later (handy for looking at another moment of the slow rotation)
+const T0 = +(new URLSearchParams(location.search).get('t') || 0);
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

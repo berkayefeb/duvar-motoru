@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Fuji'de Pembe Şafak</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a1038; }
+  body { background: linear-gradient(180deg, #1c1242 0%, #3d1f6e 14%, #7a3590 28%, #c8559a 42%, #f58a96 53%, #ffc09a 60%, #c8607e 64%, #6e3a80 76%, #2c1c56 90%, #150d30 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.45); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Mount Fuji at pink dawn, in ASCII: the solid snow-capped volcano (gullies, snow fingers, sunlit right flank,
+// haze and a sea of mist at its foot) under a violet-to-peach sky with a few glowing cloud banks, the rising
+// sun, a red torii standing in a still lake, fishing boats with lanterns, cranes flying in a V, all mirrored
+// in streaks on the rippling water; sakura boughs frame the top corners and shed petals that land on the lake.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, order, cnt, T = 0;
+const PAL = [], CHS = [];
+for (let i = 0; i < 128; i++) CHS.push(String.fromCharCode(i));
+// every colour is a pair: itself, and a dimmer tinted copy (index + 1) used for water reflections
+let RF = [0.8, 0.8, 0.9, 30, 0.42];
+const pal = (r, g, b, a = 1) => { PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`, `rgba(${r * RF[0] | 0},${g * RF[1] | 0},${Math.min(255, b * RF[2] + RF[3]) | 0},${(a * RF[4]).toFixed(3)})`); return PAL.length - 2; };
+// multi-stop colour ramp -> n palette indices
+const ramp = (st, n) => { const o = []; for (let i = 0; i < n; i++) { const f = (n > 1 ? i / (n - 1) : 0) * (st.length - 1), k = Math.min(st.length - 2, Math.floor(f)), u = f - k, a = st[k], b = st[k + 1], a3 = a[3] === undefined ? 1 : a[3], b3 = b[3] === undefined ? 1 : b[3];
+  o.push(pal(a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, +(a3 + (b3 - a3) * u).toFixed(3))); } return o; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+// RM = reflection mode: objects standing in water are drawn a second time flipped below row RB
+let RM = 0, RB = 0, RS = 0.8;
+const put = (q, r, ch, col) => {
+  if (RM) { const d = RB - r; if (d < 0) return; r = RB + 1 + d * RS; q += Math.sin(r * 0.9 + T * 1.4) * (0.35 + d * 0.07); col |= 1; }
+  q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let x = 0; x < s.length; x++) if (s[x] !== ' ') put(q + x, r, s[x], col); };
+// sprite: rows of text, colour looked up per character
+const sprite = (q, r, rows, cmap, def) => { for (let y = 0; y < rows.length; y++) { const s = rows[y]; for (let x = 0; x < s.length; x++) { const ch = s[x]; if (ch !== ' ') put(q + x, r + y, ch, cmap[ch] === undefined ? def : cmap[ch]); } } };
+// thick poly-line stroke: pts = [[x, y, halfWidth], ...]
+const stroke = (pts, fn) => { for (let k = 0; k < pts.length - 1; k++) { const [x0, y0, w0] = pts[k], [x1, y1, w1] = pts[k + 1], n = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 1.5) || 1;
+  for (let s = 0; s <= n; s++) { const f = s / n, x = x0 + (x1 - x0) * f, y = y0 + (y1 - y0) * f, w = w0 + (w1 - w0) * f; for (let dx = -w; dx <= w; dx += 1) fn(Math.round(x + dx), Math.round(y), dx, w); } } };
+// textured gradient sky with drifting streak clouds
+function skyFill(r0, r1, SKY, CLD, dens, cs, q0, q1) {
+  q0 = Math.max(0, Math.floor(q0 === undefined ? 0 : q0)); q1 = Math.min(COLS, Math.ceil(q1 === undefined ? COLS : q1));
+  for (let r = Math.max(0, r0); r < r1; r++) { const f = (r - r0) / (r1 - r0), ci = Math.min(SKY.length - 1, f * SKY.length | 0), row = r * COLS;
+    for (let q = q0; q < q1; q++) {
+      const n = noise(q * 0.028 + T * cs, r * 0.24) * 0.62 + noise(q * 0.085 - T * cs * 2, r * 0.55 + 7) * 0.38;
+      if (n > 0.62) { chb[row + q] = n > 0.73 ? 61 : n > 0.67 ? 126 : 45; cob[row + q] = CLD[ci]; }
+      else { const h = hash(q, r); if (h < dens) { chb[row + q] = h < dens * 0.5 ? 46 : h < dens * 0.8 ? 45 : 58; cob[row + q] = SKY[ci]; } }
+    } }
+}
+// mirror everything above the waterline wl into the water below it, with a ripple wobble
+function mirror(wl, squash, mask) {
+  const tt = Math.floor(T * 2);
+  for (let r = wl + 1; r < ROWS; r++) {
+    const src = wl - 1 - Math.floor((r - wl - 1) * squash); if (src < 0) break;
+    const amp = 0.3 + (r - wl) * 0.045;
+    for (let q = 0; q < COLS; q++) {
+      if (mask && !mask(q, r)) continue;
+      const sh = Math.round(Math.sin(r * 0.9 + T * 1.2 + q * 0.02) * amp), s = src * COLS + clamp(q + sh, 0, COLS - 1);
+      if (!chb[s]) continue;
+      const i = r * COLS + q; chb[i] = (r * 3 + q + tt) % 11 === 0 ? 126 : chb[s]; cob[i] = cob[s] | 1;
+    }
+  }
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Uint8Array(COLS * ROWS); cob = new Uint16Array(COLS * ROWS); order = new Int32Array(COLS * ROWS); cnt = new Int32Array(PAL.length + 1);
+  init();
+}
+// draw the buffers bucketed by colour (counting sort, no per-frame allocation), then the bloom copy
+function render() {
+  const n = chb.length, np = PAL.length; cnt.fill(0);
+  for (let i = 0; i < n; i++) if (chb[i] > 32) cnt[cob[i] + 1]++;
+  for (let p = 0; p < np; p++) cnt[p + 1] += cnt[p];
+  for (let i = 0; i < n; i++) if (chb[i] > 32) order[cnt[cob[i]]++] = i;
+  ctx.clearRect(0, 0, W, H);
+  let k = 0;
+  for (let p = 0; p < np; p++) { const end = cnt[p]; if (end === k) continue; ctx.fillStyle = PAL[p];
+    for (; k < end; k++) { const i = order[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, (i / COLS | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; T = now / 1000; chb.fill(0); draw(T); render();
+}
+addEventListener('resize', resize);
+// solid underlay: one flat colour per cell on a static canvas beneath the characters, so masses read as solid
+const bgc = document.getElementById('bg'), bctx = bgc.getContext('2d'); let U;
+function underReset() { bgc.width = W * DPR; bgc.height = H * DPR; bctx.setTransform(DPR, 0, 0, DPR, 0, 0); U = new Float32Array(COLS * ROWS * 4); }
+const us = (q, r, R, G, B, A) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = (r * COLS + q) * 4; U[i] = R; U[i + 1] = G; U[i + 2] = B; U[i + 3] = A; };
+// paints the underlay; with a waterline it first adds a dim mirrored copy of everything above it
+function underPaint(wl, squash, k) {
+  if (wl) for (let r = wl + 1; r < ROWS; r++) { const src = wl - 1 - Math.floor((r - wl - 1) * squash); if (src < 0) break;
+    for (let q = 0; q < COLS; q++) { const s = (src * COLS + q) * 4, i = (r * COLS + q) * 4; if (U[s + 3] > 0 && U[i + 3] === 0) { U[i] = U[s] * 0.8; U[i + 1] = U[s + 1] * 0.75; U[i + 2] = U[s + 2] * 0.9 + 14; U[i + 3] = U[s + 3] * k; } } }
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) { const i = (r * COLS + q) * 4; if (U[i + 3] > 0) { bctx.fillStyle = `rgba(${U[i] | 0},${U[i + 1] | 0},${U[i + 2] | 0},${U[i + 3].toFixed(3)})`; bctx.fillRect(q * CW, r * CH, CW, CH); } }
+}
+// calm sky: faint gradient texture plus a few drifting streak clouds; cov(f) = cloud threshold at height fraction f (higher = fewer)
+function sky(r1, SKY, CLD, dens, cs, cov) {
+  for (let r = 0; r < r1; r++) { const f = r / r1, ci = Math.min(SKY.length - 1, f * SKY.length | 0), row = r * COLS, th = cov(f);
+    for (let q = 0; q < COLS; q++) {
+      const n = noise(q * 0.022 + T * cs, r * 0.21) * 0.65 + noise(q * 0.07 - T * cs * 1.7, r * 0.5 + 7) * 0.35;
+      if (n > th) { const e = n - th; chb[row + q] = e > 0.09 ? 61 : e > 0.04 ? 126 : 45; cob[row + q] = CLD[clamp(ci + (e > 0.09 ? -1 : e > 0.04 ? 0 : 1), 0, CLD.length - 1)]; }
+      else { const h = hash(q, r); if (h < dens) { chb[row + q] = h < dens * 0.5 ? 46 : h < dens * 0.8 ? 45 : 58; cob[row + q] = SKY[ci]; } }
+    } }
+}
+// Fuji-like volcano into the static cell list: concave slopes, notched crater rim, gullies shaded by the light side
+// (sgn = +1 light from the right, -1 from the left), snow cap with fingers down the gullies, haze toward the foot
+function buildFuji(add, o) {
+  const fh = o.wl - o.peak, prof = new Float32Array(COLS), mix = (a, b, k) => a + (b - a) * k;
+  for (let q = 0; q < COLS; q++) { const dq = q - o.fq, d = Math.abs(dq) / (dq < 0 ? o.hwL : o.hwR);
+    let h = Math.pow(Math.max(0, 1 - d), o.p) * 1.07; if (dq > 0) h += 0.028 * Math.exp(-Math.pow((d - 0.3) / 0.055, 2));
+    prof[q] = o.wl - Math.min(h, 1 - hash(Math.floor(q / 2), 9) * 0.024 - (Math.abs(dq) < 2 ? 0.02 : 0)) * fh; }
+  for (let q = 0; q < COLS; q++) { const top = Math.ceil(prof[q]); if (top >= o.wl) continue;
+    for (let r = top; r < o.wl; r++) {
+      const hgt = (o.wl - r) / fh, ax = (q - o.fq) / (r - o.peak + 5), h = hash(q, r), h2 = hash(q >> 1, r >> 1);
+      const ridge = Math.cos(ax * 9 + Math.sin(hgt * 4) * 0.5) * 0.6 + Math.cos(ax * 23 + 1.3) * 0.4;
+      const lit = 0.5 + o.sgn * Math.tanh(ax * 2.2) * 0.27 + o.sgn * ridge * 0.19 + (h - 0.5) * 0.13;
+      const fing = Math.pow(0.5 + 0.5 * Math.sin(ax * 15 + Math.sin(ax * 6) * 0.8), 3), fing2 = Math.pow(0.5 + 0.5 * Math.sin(ax * 41 + 2), 4);
+      const snowline = o.snow - 0.2 * fing - 0.07 * fing2 + (h2 - 0.5) * 0.04, haze = clamp(1 - hgt / 0.46, 0, 1), hz = haze * haze, left = q < o.fq;
+      if (hgt > snowline) { const lv = clamp(Math.floor(lit * 6.4 - 0.4), 0, 4), k = lv / 4;
+        us(q, r, mix(o.US0[0], o.US1[0], k), mix(o.US0[1], o.US1[1], k), mix(o.US0[2], o.US1[2], k), 0.9);
+        if (r === top) { const sl = Math.abs(prof[Math.max(0, q - 1)] - prof[Math.min(COLS - 1, q + 1)]) / 2; add(q, r, sl < 0.3 ? '_' : left ? '/' : '\\', o.EDGE); }
+        else add(q, r, hgt - snowline < 0.025 ? (left ? '/' : '\\') : ':+*%#'[lv], o.SNOW[lv]);
+      } else { const k = clamp(lit * 0.75 + 0.1, 0, 1);
+        us(q, r, mix(mix(o.UR0[0], o.UR1[0], k), o.UH[0], hz), mix(mix(o.UR0[1], o.UR1[1], k), o.UH[1], hz), mix(mix(o.UR0[2], o.UR1[2], k), o.UH[2], hz), 0.94 - hz * 0.3);
+        if (r === top) { const sl = Math.abs(prof[Math.max(0, q - 1)] - prof[Math.min(COLS - 1, q + 1)]) / 2; add(q, r, sl < 0.3 ? '_' : left ? '/' : '\\', o.FUJ[5]); }
+        else add(q, r, h < 0.3 ? (left ? '/' : '\\') : h < 0.3 + 0.42 * (1 - haze) ? (o.sgn * ridge > 0.3 ? '%' : '=') : h < 0.85 ? ':' : '.', o.FUJ[clamp(Math.floor(lit * 4.2 + hz * 2.4), 0, 6)]);
+      }
+    } }
+}
+// blossom mass from overlapping blobs -> pushes shaded cells into out = {Q, R, C, K, F}; (lx, ly) = light direction
+function canopyCells(blobs, lx, ly, RAMP, salt, out, grain) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; grain = grain || 1;
+  for (const b of blobs) { x0 = Math.min(x0, b.x - b.rx); x1 = Math.max(x1, b.x + b.rx); y0 = Math.min(y0, b.y - b.ry); y1 = Math.max(y1, b.y + b.ry); }
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, sx = (x1 - x0) / 2 + 1, sy = (y1 - y0) / 2 + 1, n1 = RAMP.length;
+  for (let r = Math.max(0, Math.floor(y0)); r <= Math.min(ROWS - 1, y1); r++) for (let q = Math.max(0, Math.floor(x0)); q <= Math.min(COLS - 1, x1); q++) {
+    let f = 0, top = 0;
+    for (const b of blobs) { const dx = (q - b.x) / b.rx, dy = (r - b.y) / b.ry, v = 1 - dx * dx - dy * dy; if (v > 0) { f += v; top = Math.max(top, v * (b.y - r > 0 ? 1 : 0.3)); } }
+    const n = hash(q * 0.7 + salt * 13, r * 1.3);
+    if (f < 0.25 + n * 0.25) continue;
+    const hole = Math.sin(q * 0.33 * grain + r * 0.2 + Math.sin(r * 0.3) * 2) * Math.sin(r * 0.6 * grain - q * 0.11) + (hash(q >> 1, r + salt) - 0.5) * 0.5, shade = hole > 0.4;
+    if (shade && n > 0.66) continue;
+    const light = f * 0.15 + top * 0.45 + lx * (q - mx) / sx * 0.2 + ly * (r - my) / sy * 0.2 + n * 0.32 - 0.08 - (shade ? 0.5 : 0);
+    out.Q.push(q); out.R.push(r); out.C.push(RAMP[clamp(Math.floor(light * n1), 0, n1 - 1)]);
+    out.K.push((n < 0.2 ? '@' : n < 0.4 ? '&' : n < 0.6 ? '%' : n < 0.8 ? '*' : 'o').charCodeAt(0)); out.F.push((f < 0.6 ? 1 : 0) | (n > 0.965 ? 2 : 0));
+  }
+}
+RF = [0.86, 0.76, 0.95, 26, 0.5];
+const SKY = ramp([[66, 40, 130, .7], [124, 60, 164, .75], [208, 90, 172, .8], [255, 128, 162, .9], [255, 174, 152, .95], [255, 214, 164, 1]], 12);
+const CLD = ramp([[150, 86, 190, .95], [226, 108, 188, 1], [255, 146, 174, 1], [255, 196, 168, 1], [255, 232, 190, 1], [255, 246, 214, 1]], 12);
+const STAR = pal(240, 225, 255, .7);
+const SUN = ramp([[255, 146, 108, .9], [255, 210, 150, 1], [255, 248, 218, 1]], 4), SUNH = pal(255, 176, 136, .45);
+const FUJ = ramp([[78, 52, 152], [108, 62, 172], [150, 76, 184], [200, 98, 190], [240, 136, 196]], 7);
+const SNOW = ramp([[150, 126, 208], [222, 160, 214], [255, 204, 224], [255, 232, 236], [255, 252, 250]], 5), EDGE = pal(255, 222, 232);
+const MIST = [pal(232, 168, 212, .5), pal(255, 198, 222, .65), pal(255, 228, 234, .8)];
+const HILL = [pal(126, 74, 152, .95), pal(96, 58, 132, 1), pal(60, 38, 96, 1), pal(110, 64, 128, 1)];
+const TOR = pal(244, 60, 48), TORD = pal(164, 32, 42), TORK = pal(60, 30, 50), TORL = pal(255, 148, 112);
+const BOAT = pal(92, 56, 84), BOATL = pal(176, 116, 124), MAN = pal(58, 36, 70), HAT = pal(236, 204, 156), LAN = [pal(255, 150, 70), pal(255, 230, 146)], GLIT = [pal(255, 184, 124, .75), pal(255, 238, 186, 1)];
+const CRANE = [pal(255, 244, 246), pal(255, 198, 216)];
+const SAK = ramp([[108, 16, 78], [182, 30, 112], [240, 58, 146], [255, 108, 178], [255, 166, 212], [255, 228, 242]], 6), BARK = [pal(78, 40, 58), pal(160, 96, 110)];
+const PET = [pal(255, 140, 192), pal(255, 198, 226), pal(255, 240, 248)];
+const WAT = ramp([[255, 196, 176, .4], [226, 132, 192, .32], [136, 84, 176, .3], [78, 54, 138, .28]], 6), RIP = pal(255, 224, 238, .65);
+
+let wl, fq, peak, si, sk, sc, sn, snear, bq, br, bc, bk, bf, bn, boats, petals, floats, ripples;
+
+function init() {
+  underReset();
+  wl = Math.floor(ROWS * 0.6); fq = COLS * 0.5; peak = Math.floor(ROWS * 0.13); seed = 5;
+  const I = [], K = [], C = [], add = (q, r, ch, col) => { I.push(r * COLS + q); K.push(ch.charCodeAt(0)); C.push(col); };
+  // --- Fuji, lit by the rising sun on the right
+  buildFuji(add, { fq, peak, wl, hwL: COLS * 0.6, hwR: COLS * 0.57, p: 2.15, sgn: 1, snow: 0.6, FUJ, SNOW, EDGE,
+    UR0: [42, 26, 104], UR1: [156, 70, 160], UH: [196, 96, 164], US0: [120, 98, 184], US1: [250, 214, 228] });
+  // far hills, then (after the mist) the near wooded shores rising toward both edges
+  for (let q = 0; q < COLS; q++) { const hg = 2.5 + 2 * Math.sin(q * 0.03 + 2) + 1.4 * Math.sin(q * 0.083), top = Math.floor(wl - Math.max(1, hg));
+    for (let r = top; r < wl; r++) { add(q, r, r === top ? (hash(q, 2) < 0.5 ? '-' : '.') : hash(q, r) < 0.5 ? ':' : '.', r === top ? HILL[0] : HILL[1]); us(q, r, 92, 52, 128, 0.9); } }
+  snear = I.length;
+  for (let q = 0; q < COLS; q++) { const u = q / COLS, hg = 1.2 + 8 * Math.pow(Math.max(0, 1 - u / 0.3), 1.4) + 6.5 * Math.pow(Math.max(0, (u - 0.72) / 0.28), 1.4) + Math.sin(q * 0.5) * 0.5 + Math.sin(q * 0.17) * 0.7 + hash(q, 77) * 1.8, top = Math.floor(wl - Math.max(1, hg));
+    for (let r = top; r < wl; r++) { add(q, r, r === top ? (hash(q, 4) < 0.3 ? "A" : hash(q, 5) < 0.5 ? "^" : "*") : hash(q, r) < 0.4 ? '#' : hash(q, r) < 0.7 ? '%' : '&', r === top ? HILL[3] : HILL[2]); us(q, r, 38, 24, 70, 1); } }
+  si = Int32Array.from(I); sk = Uint8Array.from(K); sc = Uint16Array.from(C); sn = I.length;
+  underPaint(wl, 1.12, 0.42);
+  // --- sakura boughs framing the top corners: strokes for the wood, blobs of blossom along them
+  const out = { Q: [], R: [], C: [], K: [], F: [] };
+  const boughs = [
+    [[-2, ROWS * 0.05, 2.2], [COLS * 0.14, ROWS * 0.1, 1.6], [COLS * 0.27, ROWS * 0.17, 1], [COLS * 0.35, ROWS * 0.25, 0.4]],
+    [[COLS * 0.1, ROWS * 0.09, 1.2], [COLS * 0.16, ROWS * 0.24, 0.8], [COLS * 0.2, ROWS * 0.36, 0.3]],
+    [[COLS * 0.03, ROWS * 0.07, 1], [COLS * 0.05, ROWS * 0.25, 0.6], [COLS * 0.035, ROWS * 0.4, 0.3]],
+    [[COLS + 2, ROWS * 0.03, 2.2], [COLS * 0.86, ROWS * 0.09, 1.5], [COLS * 0.73, ROWS * 0.13, 0.9], [COLS * 0.64, ROWS * 0.21, 0.4]],
+    [[COLS * 0.9, ROWS * 0.07, 1.1], [COLS * 0.84, ROWS * 0.22, 0.7], [COLS * 0.8, ROWS * 0.33, 0.3]],
+    [[COLS * 0.97, ROWS * 0.06, 1], [COLS * 0.955, ROWS * 0.24, 0.6], [COLS * 0.97, ROWS * 0.37, 0.3]]];
+  for (const b of boughs) stroke(b, (q, r, dx, w) => { if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; out.Q.push(q); out.R.push(r); out.F.push(0); out.K.push((hash(q, r) < 0.5 ? '#' : 'H').charCodeAt(0)); out.C.push(BARK[dx > 0 ? 1 : 0]); });
+  boughs.forEach((b, bi) => { const blobs = [];
+    for (let k = 0; k < b.length - 1; k++) { const n = 4 + (b[k][2] * 3 | 0); for (let j = 0; j < n; j++) { const f = (j + rnd()) / n, tip = (k + f) / (b.length - 1), sz = 0.55 + (1 - tip) * 0.7;
+      blobs.push({ x: b[k][0] + (b[k + 1][0] - b[k][0]) * f + (rnd() - 0.5) * COLS * 0.05, y: b[k][1] + (b[k + 1][1] - b[k][1]) * f + (rnd() - 0.4) * ROWS * 0.06, rx: COLS * (0.028 + rnd() * 0.022) * sz, ry: ROWS * (0.03 + rnd() * 0.025) * sz }); } }
+    if (bi === 0 || bi === 3) for (let k = 0; k < 7; k++) blobs.push({ x: bi ? COLS * (1 - 0.045 * k) : COLS * 0.045 * k, y: ROWS * (0.02 + rnd() * 0.05), rx: COLS * 0.05, ry: ROWS * 0.06 });
+    canopyCells(blobs, bi < 3 ? 0.9 : 0.5, -1, SAK, bi, out); });
+  bq = Int16Array.from(out.Q); br = Int16Array.from(out.R); bc = Uint16Array.from(out.C); bk = Uint8Array.from(out.K); bf = Uint8Array.from(out.F); bn = bq.length;
+  boats = [{ x: COLS * 0.6, y: wl + Math.floor(ROWS * 0.17), big: 1, ph: 0 }, { x: COLS * 0.82, y: wl + 3, big: 0, ph: 2 }, { x: COLS * 0.43, y: wl + 2, big: 0, ph: 4 }];
+  petals = []; floats = []; ripples = [];
+}
+
+const BIG = ['              A              ', '         .   (o)        [#]  ', '        /|   /H\\--.     _|_  ', ' ._____/_|___|H|___\\____|_|_.', '  \\=======================/  ', "   `---------------------'   "];
+const SMALL = ['    |   * ', ' ___|_o_|_', ' \\_______/'];
+function boat(b, t) {
+  const fl = Math.sin(t * 8 + b.ph) + Math.sin(t * 5.1 + b.ph * 3), rows = b.big ? BIG : SMALL, x = Math.round(b.x + Math.sin(t * 0.045 + b.ph) * COLS * 0.035), y = b.y, w = rows[0].length;
+  const cm = { A: HAT, o: b.big ? HAT : MAN, H: MAN, '#': LAN[fl > -0.4 ? 1 : 0], '*': LAN[fl > -0.4 ? 1 : 0], '[': LAN[0], ']': LAN[0], '=': BOATL, '.': BOATL };
+  RM = 1; RB = y; RS = 0.7; sprite(x - (w >> 1), y - rows.length + 1, rows, cm, BOAT); RM = 0;
+  sprite(x - (w >> 1), y - rows.length + 1, rows, cm, BOAT);
+  const lx = x - (w >> 1) + (b.big ? 25 : 8);   // lantern light shimmering down the water
+  for (let k = 1; k < (b.big ? 11 : 5); k++) if (hash(k + b.ph, Math.floor(t * 6)) < 0.75) put(lx + Math.sin(t * 2 + k * 1.3) * (0.6 + k * 0.25), y + k, k % 2 ? '~' : '=', GLIT[k < 4 && fl > 0 ? 1 : 0]);
+}
+function torii(tq, tb, th) {
+  const tt = tb - th, po = Math.round(th * 0.45), e = po + 6;
+  for (const sx of [-1, 1]) { const px = tq + sx * po;
+    for (let r = tt + 2; r <= tb; r++) { put(px - 1, r, '[', TORD); put(px, r, '#', TOR); put(px + 1, r, ']', TORL); }
+    text(px - 2, tb, '[###]', TORK); text(px - 2, tb - 1, '[', TORK); text(px + 2, tb - 1, ']', TORK); }
+  for (let x = -e; x <= e; x++) { const lift = Math.abs(x) > e - 3 ? 1 : 0, end = Math.abs(x) === e;
+    put(tq + x, tt - 1 - lift, '_', TORK); put(tq + x, tt - lift, end ? (x < 0 ? '<' : '>') : '=', x > 0 ? TORL : TOR); put(tq + x, tt + 1 - lift, end ? ' ' : '#', TOR);
+    if (Math.abs(x) < e - 3) put(tq + x, tt + 2, '=', TORD); }
+  for (let x = -po - 3; x <= po + 3; x++) { put(tq + x, tt + 6, '=', TOR); put(tq + x, tt + 7, '-', TORD); }
+  for (let r = tt + 3; r < tt + 6; r++) { put(tq - 1, r, '|', TORK); put(tq, r, '#', TORL); put(tq + 1, r, '|', TORK); }
+}
+const WING = ["`\\_v_/'", "--=v=--", ",/^v^\\."];
+// cloud cover: thin cirrus high up, a glowing bank low over the horizon
+const skyCov = f => 0.77 - 0.17 * Math.exp(-Math.pow((f - 0.7) / 0.16, 2));
+// the reflection breaks into horizontal streaks, more so toward the viewer
+const streak = (q, r) => noise(q * 0.05 + T * 0.1 * (r & 1 ? 1 : -1), r * 0.93) < 0.82 - (r - wl) / (ROWS - wl) * 0.3;
+
+function draw(t) {
+  const wind = 0.5 + 0.4 * Math.sin(t * 0.19) + 0.2 * Math.sin(t * 0.67);
+  sky(wl, SKY, CLD, 0.13, 0.009, skyCov);
+  for (let k = 0; k < 40; k++) { const tw = Math.sin(t * (0.8 + hash(k, 3)) + k); if (tw > 0) put(hash(k, 1) * COLS, hash(k, 2) * ROWS * 0.2, tw > 0.8 && k % 5 === 0 ? '+' : '.', STAR); }
+  // rising sun with a shimmering corona
+  const sx = COLS * 0.845, sy = wl - ROWS * 0.145, SR = ROWS * 0.066, asp = CH / CW;
+  for (let r = Math.floor(sy - SR * 2.3); r <= sy + SR * 2.3; r++) for (let q = Math.floor(sx - SR * 2.3 * asp); q <= sx + SR * 2.3 * asp; q++) {
+    const d = Math.hypot((q - sx) / asp, r - sy) / SR;
+    if (d < 1) put(q, r, d < 0.6 ? '@' : d < 0.88 ? '#' : '%', SUN[d < 0.6 ? 3 : d < 0.88 ? 2 : 1]);
+    else if (d < 2.3 && hash(q, r + Math.floor(t * 2)) < (2.3 - d) * 0.45) put(q, r, d < 1.35 ? '*' : '.', d < 1.35 ? SUN[0] : SUNH);
+  }
+  for (let i = 0; i < snear; i++) { chb[si[i]] = sk[i]; cob[si[i]] = sc[i]; }
+  // a thin cloud band clinging to the slopes, and the sea of mist at the foot
+  const cb = wl - (wl - peak) * 0.36;
+  for (let r = Math.floor(cb - 2); r <= cb + 2; r++) for (let q = Math.floor(COLS * 0.2); q < COLS * 0.8; q++) { const n = noise(q * 0.03 - t * 0.02, r * 0.5 + 9) - Math.abs(r - cb) * 0.07; if (n > 0.66) put(q, r, n > 0.74 ? '=' : n > 0.7 ? '~' : '-', MIST[n > 0.74 ? 2 : 1]); }
+  for (let r = wl - 10; r < wl; r++) { const dens = 0.52 - (wl - r) * 0.035;
+    for (let q = 0; q < COLS; q++) { const n = noise(q * 0.04 + t * 0.035, r * 0.4) * 0.7 + noise(q * 0.12 - t * 0.02, r * 0.9 + 3) * 0.3;
+      if (n > 1 - dens) put(q, r, hash(q, r) < 0.35 ? '~' : hash(q, r) < 0.7 ? '-' : '.', MIST[clamp((n - 1 + dens) * 12 | 0, 0, 2)]); } }
+  for (let i = snear; i < sn; i++) { chb[si[i]] = sk[i]; cob[si[i]] = sc[i]; }
+  // cranes in a V, crossing slowly
+  const lx = ((t * 1.1 + COLS * 0.55) % (COLS + 110)) - 40, ly = ROWS * 0.31 + Math.sin(t * 0.21) * 2.5;
+  for (let i = 0; i < 9; i++) { const arm = (i + 1) >> 1, sd = i % 2 ? 1 : -1, f = Math.sin(t * 4.2 + i * 0.7);
+    text(Math.round(lx - arm * 8.5) - 3, Math.round(ly + sd * arm * 1.8 + Math.sin(t * 0.9 + i) * 0.4), WING[f > 0.35 ? 0 : f > -0.35 ? 1 : 2], CRANE[i % 3 ? 0 : 1]); }
+  // lake: faint base texture, streaked mirror image, waterline, sun glitter path
+  for (let r = wl + 1; r < ROWS; r++) { const ci = WAT[Math.min(5, (r - wl) / (ROWS - wl) * 6 | 0)]; for (let q = 0; q < COLS; q++) if (hash(q + Math.floor(t * 1.5 + r * 0.5) * 3, r) < 0.07) put(q, r, hash(q, r) < 0.5 ? '-' : '~', ci); }
+  mirror(wl, 1.12, streak);
+  for (let q = 0; q < COLS; q++) put(q, wl, hash(q, Math.floor(t * 2)) < 0.5 ? '~' : '-', RIP);
+  for (let r = wl + 1; r < ROWS; r++) { const w = 2.5 + (r - wl) * 0.34; for (let k = 0; k < w; k++) { const h = hash(k * 7 + r, Math.floor(t * 4 + r * 0.3)); if (h < 0.55) put(sx + (hash(r, k + Math.floor(t * 2.5)) - 0.5) * w * 2.4, r, h < 0.2 ? '=' : '~', GLIT[h < 0.25 ? 1 : 0]); } }
+  for (const b of boats) if (!b.big) boat(b, t);
+  // torii standing in the water, with its own reflection
+  const tq = Math.floor(COLS * 0.245), tb = wl + Math.floor(ROWS * 0.1), th = Math.floor(ROWS * 0.25);
+  RM = 1; RB = tb; RS = 0.75; torii(tq, tb, th); RM = 0; torii(tq, tb, th);
+  for (const sxx of [-1, 1]) for (let k = -4; k <= 4; k++) if (hash(k + sxx, Math.floor(t * 3)) < 0.6) put(tq + sxx * Math.round(th * 0.45) + k, tb + 1, '~', RIP);
+  boat(boats[0], t);
+  // rings and floating petals
+  ripples = ripples.filter(rp => (rp.age += 0.4, rp.age < 7));
+  for (const rp of ripples) { const R = rp.age; for (let a = 0; a < 6.28; a += 0.5 / (R + 1)) put(rp.q + Math.cos(a) * R * 1.8, rp.r + Math.sin(a) * R * 0.35, '-', RIP); }
+  floats = floats.filter(f => (f.life++, f.x += 0.02 + wind * 0.02, f.life < 300 && f.x < COLS));
+  for (const f of floats) put(f.x, f.y, f.life % 40 < 20 ? '*' : 'o', PET[f.life < 200 ? 1 : 0]);
+  // foreground boughs, swaying at the rim
+  const sw = Math.sin(t * 0.6) * 0.9 * (0.5 + wind), tw = Math.floor(t * 3);
+  for (let i = 0; i < bn; i++) { const f = bf[i]; let q = bq[i]; if (f & 1) q = Math.round(q + sw + Math.sin(t * 2 + br[i] * 0.4) * 0.45);
+    if (q < 0 || q >= COLS) continue; const j = br[i] * COLS + q; chb[j] = bk[i]; cob[j] = (f & 2) && ((tw + q) & 3) === 0 ? SAK[5] : bc[i]; }
+  // petals: shed by the boughs, carried toward the middle, landing on the lake
+  for (let k = 0; k < 3; k++) if (Math.random() < 0.3 + wind * 0.3 && petals.length < 260) { const i = Math.floor(Math.random() * bn); if (!bf[i]) continue;
+    petals.push({ x: bq[i], y: br[i], dir: bq[i] < COLS / 2 ? 1 : -1, vy: 0.1 + Math.random() * 0.13, ph: Math.random() * 6.3, land: wl + 2 + Math.floor(Math.random() * (ROWS - wl - 3)) }); }
+  petals = petals.filter(p => {
+    p.x += p.dir * wind * 0.34 + Math.sin(p.y * 0.25 + t * 1.3 + p.ph) * 0.36; p.y += p.vy + Math.cos(t * 2 + p.ph) * 0.07;
+    if (p.y >= p.land) { if (floats.length < 110) floats.push({ x: p.x, y: p.land, life: 0 }); if (ripples.length < 26) ripples.push({ q: p.x, r: p.land, age: 0 }); return false; }
+    return p.x > -2 && p.x < COLS + 2; });
+  for (const p of petals) put(p.x, p.y, "*'`,o"[Math.floor(t * 3 + p.ph) % 5], PET[Math.floor(p.ph) % 3]);
+}
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

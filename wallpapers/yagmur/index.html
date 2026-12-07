@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Yağmurlu Pencere</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #06070e; }
+  body { background: linear-gradient(180deg, #070912 0%, #0c1022 35%, #141430 62%, #1a1226 84%, #0c0808 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.5); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A cosy rainy night seen through a window, in ASCII: raindrops swell on the glass, then run down in wobbly
+// trails; beyond them the city is a blur of coloured bokeh lights and passing cars, with distant lightning
+// over the skyline. Inside: a desk lamp's warm glow, a cat on the sill flicking its tail, a steaming mug.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, last = 0;
+const PAL = [], BK = [], GLY = [];
+for (let i = 0; i < 128; i++) GLY.push(String.fromCharCode(i));
+const mix = (a, b, k) => Math.round(a + (b - a) * k);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+// every colour is a triple: normal, lit by lightning (cold; `own` colours ignore it), dimmed (reflections)
+function P(r, g, b, a, own) {
+  PAL.push(`rgba(${r},${g},${b},${a})`);
+  PAL.push(own ? PAL[PAL.length - 1] : `rgba(${mix(r, 215, .45)},${mix(g, 228, .45)},${mix(b, 255, .45)},${Math.min(1, a + .25).toFixed(2)})`);
+  PAL.push(`rgba(${mix(r, 10, .22)},${mix(g, 20, .22)},${mix(b, 40, .22)},${(a * .62).toFixed(2)})`);
+  BK.push([], [], []);
+  return PAL.length - 3;
+}
+const putc = (q, r, code, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = code; cob[i] = col; };
+const put = (q, r, ch, col) => putc(q, r, ch.charCodeAt(0), col);
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+function Pool(n) { this.n = 0; this.a = Array.from({ length: n }, () => ({ x: 0, y: 0, vx: 0, vy: 0, l: 0, k: 0 })); }
+const spawn = (p, x, y, vx, vy, l, k) => { if (p.n >= p.a.length) return; const o = p.a[p.n++]; o.x = x; o.y = y; o.vx = vx; o.vy = vy; o.l = l; o.k = k; };
+const kill = (p, i) => { const o = p.a[i]; p.a[i] = p.a[--p.n]; p.a[p.n] = o; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  init();
+}
+function render(lit, t) {
+  ctx.clearRect(0, 0, W, H);
+  under(lit, t);
+  for (let p = 0; p < BK.length; p++) BK[p].length = 0;
+  for (let i = 0; i < N; i++) { if (chb[i] <= 32) continue; let p = cob[i]; if (lit && p % 3 === 0) p++; BK[p].push(i); }
+  for (let p = 0; p < BK.length; p++) {
+    const b = BK[p], n = b.length; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let j = 0; j < n; j++) { const i = b[j]; ctx.fillText(GLY[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(0);
+  render(scene(t), t);
+}
+
+// lightning: a forked random-walk bolt (stored as q, r, char-code triples) plus a flickering flash counter
+let flash = 0, nextBolt = 2.5, boltX = 0, boltY = 0;
+const bolt = [];
+function grow(x, y, y1, depth) {
+  const drift = (Math.random() - .5) * 1.6;
+  while (y < y1) {
+    const nx = x + drift + (Math.random() - .5) * 2.8, a = Math.round(x), b = Math.round(nx);
+    bolt.push(a, y, b === a ? 124 : b > a ? 92 : 47);
+    if (depth === 0) bolt.push(a + 1, y, b === a ? 124 : b > a ? 92 : 47);
+    for (let k = Math.min(a, b) + 1; k < Math.max(a, b); k++) bolt.push(k, y, 95);
+    x = nx; y++;
+    if (depth < 2 && Math.random() < .1) grow(x, y, y + (y1 - y) * (.25 + Math.random() * .5), depth + 1);
+  }
+}
+function strike(t, xa, xb, ya, yb, gap) {
+  if (flash > 0) flash--;
+  else if (t > nextBolt) {
+    nextBolt = t + gap * (.4 + Math.random() * 1.2); flash = 9 + (Math.random() * 6 | 0); bolt.length = 0;
+    boltX = xa + Math.random() * (xb - xa); boltY = Math.round(ya); grow(boltX, boltY, Math.round(yb), 0);
+  }
+  return flash > 6 || flash === 4 || flash === 3;
+}
+function drawBolt(col) { for (let i = 0; i < bolt.length; i += 3) putc(bolt[i], bolt[i + 1], bolt[i + 2], col); }
+
+const HUES = [[255, 190, 90], [255, 236, 190], [255, 80, 70], [255, 90, 190], [80, 220, 255], [70, 255, 200], [130, 255, 120], [90, 140, 255], [180, 110, 255], [255, 140, 50]];
+const BOK = HUES.map(h => [P(h[0], h[1], h[2], .34), P(h[0], h[1], h[2], .8)]);
+const WL = [P(255, 210, 130, .6), P(190, 220, 255, .5), P(255, 170, 90, .5), P(140, 200, 255, .45)], SKYC = [P(70, 62, 112, .4), P(104, 90, 150, .5)];
+const SKY = P(60, 70, 110, .5), REDL = P(255, 60, 50, 1, 1), BOLT = P(215, 225, 255, .9), RAINC = P(150, 170, 220, .2);
+const GLASS = [P(130, 160, 210, .3, 1), P(170, 195, 235, .45, 1), P(205, 222, 248, .65, 1), P(245, 250, 255, .95, 1)];
+const WALL = [P(44, 34, 48, 1, 1), P(84, 58, 52, 1, 1), P(140, 96, 62, 1, 1)];
+const FRAME = [P(60, 40, 30, 1, 1), P(112, 72, 44, 1, 1), P(176, 118, 64, 1, 1)];
+const SILL = [P(70, 46, 30, 1, 1), P(120, 78, 44, 1, 1), P(186, 128, 70, 1, 1), P(240, 184, 110, 1, 1)];
+const CURT = [P(70, 20, 36, 1, 1), P(116, 32, 52, 1, 1), P(170, 54, 70, 1, 1)];
+const CAT = [P(26, 22, 32, 1, 1), P(255, 170, 84, 1, 1), P(120, 150, 210, .9, 1)];
+const MUG = [P(190, 60, 54, 1, 1), P(240, 226, 204, 1, 1)], STEAM = [P(200, 200, 215, .3, 1), P(225, 225, 235, .55, 1), P(245, 245, 250, .8, 1)];
+const LSH = [P(200, 120, 40, 1, 1), P(255, 176, 70, 1, 1), P(255, 236, 170, 1, 1)], BRASS = P(170, 130, 70, 1, 1);
+
+let gx0, gx1, gy0, gy1, fx0, fx1, fy0, fy1, mq, mr, catQ, lq, sr, mugQ, sch, sco, wet, dmap, drops, runs, bok, bt, bden, orain, steam, mask, lampG, sprites, tail = new Int16Array(120), tailN = 0;
+const SP = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; sch[r * COLS + q] = ch.charCodeAt(0); sco[r * COLS + q] = col; };
+const CS = 1.45;
+function inCat(x, y) {         // sitting cat seen from behind; x in columns from its centre, y in rows above the sill
+  x /= CS; y /= CS;
+  if (y < 0) return false;
+  const e = (cx, cy, rx, ry) => (x - cx) * (x - cx) / (rx * rx) + (y - cy) * (y - cy) / (ry * ry) <= 1;
+  if (e(0, 3.4, 8 - Math.max(0, y - 3.4) * .25, 4.6) || e(.5, 7.8, 5, 2.6) || e(1, 10.5, 4.7, 2.2)) return true;
+  if (y >= 11.4 && y <= 14.3 && (Math.abs(x + 2.6) <= (14.3 - y) * 1.05 || Math.abs(x - 4.6) <= (14.3 - y) * 1.05)) return true;
+  return false;
+}
+function mkSprite(r, g, b) {
+  const s = document.createElement('canvas'); s.width = s.height = 64; const x = s.getContext('2d'), gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, `rgba(${r},${g},${b},.4)`); gr.addColorStop(.7, `rgba(${r},${g},${b},.44)`); gr.addColorStop(.88, `rgba(${r},${g},${b},.68)`); gr.addColorStop(1, `rgba(${r},${g},${b},0)`);
+  x.fillStyle = gr; x.fillRect(0, 0, 64, 64); return s;
+}
+function newDrop(i) { const q = gx0 + Math.floor(Math.random() * (gx1 - gx0)), r = gy0 + Math.floor(Math.random() * (gy1 - gy0)); drops[i] = q; drops[i + 1] = r; drops[i + 2] = 0; drops[i + 3] = .0003 + Math.random() * .0013; dmap[r * COLS + q] = i / 4 + 1; }
+
+function init() {
+  fx0 = Math.floor(COLS * .07); fx1 = Math.floor(COLS * .95); fy0 = Math.floor(ROWS * .07); fy1 = Math.floor(ROWS * .84);
+  gx0 = fx0 + 3; gx1 = fx1 - 3; gy0 = fy0 + 2; gy1 = fy1;
+  mq = Math.floor(COLS * .52); mr = fy0 + Math.floor((fy1 - fy0) * .3);
+  catQ = Math.floor(COLS * .37); mugQ = Math.floor(COLS * .64); lq = Math.floor(COLS * .84); sr = fy1 - 11;
+  const cq1 = Math.floor(COLS * .115);
+  sch = new Uint8Array(N); sco = new Uint16Array(N); wet = new Float32Array(N); dmap = new Uint16Array(N);
+  mask = document.createElement('canvas'); mask.width = W; mask.height = H; const m = mask.getContext('2d');
+  const rect = (q0, r0, q1, r1, col) => { m.fillStyle = col; m.fillRect(q0 * CW, r0 * CH, (q1 - q0) * CW, (r1 - r0) * CH); };
+  const lit = (q, r) => { const d = Math.hypot(q - lq, (r - sr - 2) * ASP); return d < 20 ? 2 : d < 46 ? 1 : 0; };
+  // wall with a faint wallpaper pattern
+  rect(0, 0, COLS, fy0, '#15101a'); rect(0, 0, fx0, ROWS, '#15101a'); rect(fx1, 0, COLS, ROWS, '#15101a');
+  for (let r = 0; r < fy1; r++) for (let q = 0; q < COLS; q++) if (r < fy0 || q < fx0 || q >= fx1) SP(q, r, (q + r * 2) % 10 === 0 ? '+' : (q * 3 + r) % 7 === 0 ? '.' : ' ', WALL[lit(q, r)]);
+  // window frame and mullions
+  const bar = (q0, r0, q1, r1, vert) => { rect(q0, r0, q1, r1, '#1d130e'); for (let r = r0; r < r1; r++) for (let q = q0; q < q1; q++) SP(q, r, vert ? (q === q0 || q === q1 - 1 ? '|' : ':') : (r === r0 ? '=' : '-'), FRAME[Math.min(2, lit(q, r) + (vert ? (q === q1 - 1 ? 0 : 0) : r === r0 ? 0 : 0))]); };
+  bar(fx0, fy0, fx1, fy0 + 2, 0); bar(fx0, fy0, fx0 + 3, fy1, 1); bar(fx1 - 3, fy0, fx1, fy1, 1); bar(mq - 1, fy0, mq + 2, fy1, 1); bar(fx0, mr, fx1, mr + 1, 0);
+  // sill and desk
+  rect(0, fy1, COLS, fy1 + 3, '#2a1b12'); rect(0, fy1 + 3, COLS, ROWS, '#190f0b');
+  for (let r = fy1; r < ROWS; r++) for (let q = 0; q < COLS; q++) { const h = hash(q, r), L = lit(q, r - 6);
+    if (r === fy1) SP(q, r, '=', SILL[1 + L]); else if (r < fy1 + 3) SP(q, r, r === fy1 + 2 ? '_' : h < .3 ? '-' : ' ', SILL[L]); else SP(q, r, h < .1 ? '~' : h < .3 ? '-' : h < .36 ? '=' : ' ', SILL[Math.max(0, L - 1)]); }
+  // curtain with a brass rod
+  rect(0, 2, cq1 + 1, fy1, '#2c0e1a');
+  for (let r = 3; r < fy1; r++) for (let q = 0; q <= cq1 + Math.round(Math.sin(r * .13) * 1.3); q++) { const f = Math.sin(q * 1.25 + Math.sin(r * .07) * 1.2); if (q > cq1) rect(q, r, q + 1, r + 1, '#2c0e1a');
+    SP(q, r, f > .5 ? '|' : f > 0 ? ')' : f > -.5 ? ':' : '.', CURT[f > .5 ? 2 : f > -.2 ? 1 : 0]); }
+  for (let q = 0; q < fx1 + 4; q++) SP(q, 2, q % 4 === 1 && q < cq1 ? 'o' : '=', BRASS);
+  // cat silhouette, rim-lit warm by the lamp on one side and cool by the city on the other
+  for (let y = 0; y < 23; y++) for (let x = -14; x <= 14; x++) { if (!inCat(x, y)) continue; const q = catQ + x, r = fy1 - 1 - y;
+    rect(q, r, q + 1, r + 1, '#07060b');
+    if (!inCat(x + 1, y)) SP(q, r, ')', CAT[1]); else if (!inCat(x - 1, y)) SP(q, r, '(', CAT[2]); else if (!inCat(x, y + 1)) SP(q, r, x > 1 ? '^' : '~', CAT[x > 1 ? 1 : 2]); else SP(q, r, hash(x, y) < .5 ? '#' : '%', CAT[0]); }
+  // mug
+  const mg = ["  .--------.   ", "  |::::::::|-. ", "  |::<3::::| | ", "  |::::::::|-' ", "  '--------'   "];
+  for (let y = 0; y < 5; y++) for (let x = 0; x < 15; x++) { const ch = mg[y][x]; if (ch === " ") continue; const q = mugQ + x, r = fy1 - 5 + y;
+    if (x < 12) rect(q, r, q + 1, r + 1, "#5a1c1a"); SP(q, r, ch, ch === ":" ? MUG[0] : MUG[1]); }
+  // desk lamp: glowing shade, bulb, stem and base
+  for (let y = 0; y < 6; y++) { const half = Math.round(3 + y * 1.3), r = sr - 5 + y; rect(lq - half, r, lq + half + 1, r + 1, '#8a5218');
+    for (let x = -half; x <= half; x++) SP(lq + x, r, x === -half ? '/' : x === half ? '\\' : y === 5 ? '=' : (x + y) & 1 ? '#' : '%', LSH[y === 5 ? 2 : Math.abs(x) < half * .5 ? 2 : 1]); }
+  for (let x = -2; x <= 2; x++) SP(lq + x, sr + 1, Math.abs(x) === 2 ? "'" : '@', LSH[2]);
+  for (let r = sr + 2; r < fy1 - 1; r++) { rect(lq, r, lq + 2, r + 1, '#3a2a14'); SP(lq, r, '|', BRASS); SP(lq + 1, r, '|', BRASS); }
+  for (let x = -4; x <= 5; x++) { rect(lq + x, fy1 - 1, lq + x + 1, fy1, '#3a2a14'); SP(lq + x, fy1 - 1, x === -4 ? '/' : x === 5 ? '\\' : '=', BRASS); }
+  // lamp glow sprite
+  lampG = document.createElement('canvas'); lampG.width = lampG.height = 256; { const x = lampG.getContext('2d'), gr = x.createRadialGradient(128, 128, 0, 128, 128, 128);
+    gr.addColorStop(0, 'rgba(255,180,90,.55)'); gr.addColorStop(.35, 'rgba(255,150,70,.22)'); gr.addColorStop(1, 'rgba(255,130,60,0)'); x.fillStyle = gr; x.fillRect(0, 0, 256, 256); }
+  if (!sprites) sprites = HUES.map(h => mkSprite(h[0], h[1], h[2]));
+  // blurred skyline: building tops per column
+  bt = new Int16Array(COLS); bden = new Float32Array(COLS); const gh = gy1 - gy0;
+  for (let q = 0; q < COLS;) { const w = 6 + Math.floor(Math.random() * 11), top = gy0 + Math.floor(gh * (.3 + Math.random() * .42)), dn = .12 + Math.random() * .5; for (let k = 0; k < w && q < COLS; k++, q++) { bt[q] = top; bden[q] = k === 0 || k === w - 1 ? 0 : dn; } }
+  // bokeh lights: x, y, radius (px), hue, phase, drift
+  bok = [];
+  for (let i = 0; i < 84; i++) { const car = i < 10, y = car ? gy0 + gh * (.8 + Math.random() * .12) : gy0 + gh * (.22 + Math.pow(Math.random(), .7) * .7);
+    bok.push({ x: gx0 + Math.random() * (gx1 - gx0), y, R: car ? 14 + Math.random() * 10 : 12 + Math.random() * Math.random() * 44, h: car ? (i & 1 ? 2 : 1) : Math.floor(Math.random() * HUES.length), ph: Math.random() * 6.28, v: car ? (i & 1 ? .35 + Math.random() * .3 : -.35 - Math.random() * .3) : 0 }); }
+  bok.sort((a, b) => b.R - a.R);
+  drops = new Float32Array(460 * 4); for (let i = 0; i < drops.length; i += 4) { newDrop(i); drops[i + 2] = Math.random(); }
+  runs = new Pool(80); steam = new Pool(50);
+  orain = new Float32Array(260 * 2); for (let i = 0; i < orain.length; i += 2) { orain[i] = gx0 + Math.random() * (gx1 - gx0); orain[i + 1] = gy0 + Math.random() * gh; }
+}
+
+function scene(t) {
+  const lit = strike(t, gx0 + 10, gx1 - 10, gy0, gy0 + (gy1 - gy0) * .3, 9), tk = Math.floor(t * .7);
+  // skyline window lights and rooftop beacons
+  for (let q = gx0; q < gx1; q++) { const top = bt[q];
+    if (lit) put(q, top, '_', SKY);
+    if (q & 1) continue;
+    for (let r = top + 1 + (q % 3 === 0 ? 1 : 0); r < gy1; r += 2) { const h = hash(q * 1.3, r * 2.1 + (hash(q, r) < .04 ? tk : 0)); if (h < bden[q]) put(q, r, h < .06 ? "=" : ":", WL[Math.floor(h * 37) & 3]); }
+    if (q % 34 === 6 && Math.sin(t * 2 + q) > 0) put(q, top - 1, 'o', REDL); }
+  // low clouds lit from below by the city
+  for (let q = gx0; q < gx1; q++) for (let r = gy0; r < bt[q]; r++) { const v = Math.sin(q * .06 + t * .05 + Math.sin(r * .3) * 1.2) + Math.sin(q * .021 - r * .25 - t * .03); if (v > .9 && ((q + r) & 1)) put(q, r, v > 1.4 ? ":" : ".", SKYC[v > 1.4 ? 1 : 0]); }
+  if (flash > 2) drawBolt(BOLT);
+  // bokeh discs: soft inside, brighter ring
+  for (let b = 0; b < bok.length; b++) { const o = bok[b];
+    if (o.v) { o.x += o.v; if (o.x > gx1 + 6) o.x = gx0 - 6; else if (o.x < gx0 - 6) o.x = gx1 + 6; }
+    const rc = o.R / CW, rr = o.R / CH, pul = .5 + .5 * Math.sin(t * .8 + o.ph), q0 = Math.max(gx0, Math.floor(o.x - rc)), q1 = Math.min(gx1 - 1, Math.ceil(o.x + rc)), r0 = Math.max(gy0, Math.floor(o.y - rr)), r1 = Math.min(gy1 - 1, Math.ceil(o.y + rr));
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const d = Math.hypot((q - o.x) / rc, (r - o.y) / rr); if (d > 1) continue;
+      const i = r * COLS + q;
+      if (d > .72) { chb[i] = rc < 3 ? 42 : 111; cob[i] = BOK[o.h][pul > .25 ? 1 : 0]; }
+      else if (((q + r) & 1) === 0) { chb[i] = d < .3 && pul > .6 ? 43 : 58; cob[i] = BOK[o.h][0]; } } }
+  // rain falling outside
+  for (let i = 0; i < orain.length; i += 2) { orain[i + 1] += 2.2 + (i % 7) * .25; orain[i] -= .5; if (orain[i + 1] >= gy1) { orain[i + 1] = gy0; orain[i] = gx0 + Math.random() * (gx1 - gx0 + 20); }
+    const q = Math.floor(orain[i]), r = Math.floor(orain[i + 1]); if (q >= gx0 && q < gx1 && r >= gy0) put(q, r, '/', RAINC); }
+  // drops on the glass: wet trails fade, beads swell until they break loose and run, swallowing beads below
+  for (let r = gy0; r < gy1; r++) for (let q = gx0, i = r * COLS + gx0; q < gx1; q++, i++) { const w = wet[i]; if (w < .06) continue; wet[i] = w * .945;
+    const under = chb[i] > 32 && cob[i] < GLASS[0] ? cob[i] - cob[i] % 3 : -1;
+    chb[i] = w > .7 ? 124 : w > .4 ? 33 : w > .2 ? 58 : 46; cob[i] = under >= 0 && w > .3 ? under + 1 : GLASS[w > .6 ? 2 : w > .3 ? 1 : 0]; }
+  for (let i = 0; i < drops.length; i += 4) { const q = drops[i], r = drops[i + 1], s = drops[i + 2] += drops[i + 3] * (lit ? 1 : 1), j = r * COLS + q;
+    if (s >= 1) { dmap[j] = 0; spawn(runs, q, r, .2, 0, 1, r); newDrop(i); continue; }
+    const und = chb[j] > 32 && cob[j] < GLASS[0];
+    chb[j] = s < .35 ? 39 : s < .65 ? 46 : s < .88 ? 58 : 111; cob[j] = und ? cob[j] - cob[j] % 3 + 1 : GLASS[s < .65 ? 0 : s < .88 ? 1 : 2]; }
+  if (Math.random() < .03) spawn(runs, gx0 + Math.floor(Math.random() * (gx1 - gx0)), gy0, .5, 0, 1, gy0);
+  for (let i = runs.n - 1; i >= 0; i--) { const o = runs.a[i];
+    o.l += (Math.random() < .04 ? -o.l * .8 : .05); if (o.l > 1.5) o.l = 1.5; if (o.l < .08) o.l = .08;      // stall and surge
+    o.vx += (o.l - o.vx) * .15; o.y += o.vx;
+    while (o.k < Math.floor(o.y)) { o.k++; if (Math.random() < .24) o.x = clamp(o.x + (Math.random() < .5 ? -1 : 1), gx0, gx1 - 1);
+      const j = o.k * COLS + o.x; if (o.k < gy1) { wet[j] = 1; if (dmap[j]) { const d = (dmap[j] - 1) * 4; dmap[j] = 0; newDrop(d); o.l = 1.5; } } }
+    if (o.k >= gy1 - 1) { kill(runs, i); continue; }
+    put(o.x, o.k, o.l > .6 ? 'O' : 'o', GLASS[3]); put(o.x, o.k - 1, '|', GLASS[2]); }
+  // interior
+  for (let i = 0; i < N; i++) if (sch[i]) { chb[i] = sch[i]; cob[i] = sco[i]; }
+  // tail lying along the sill, the tip curling up and flicking
+  { const fl = Math.sin(t * 1.3) * .25 + Math.pow(Math.max(0, Math.sin(t * .41)), 6) * Math.sin(t * 8) * .9; let x = catQ - 11, y = fy1 - 1; tailN = 0;
+    for (let k = 0; k < 26; k++) { if (k < 9) x -= 1; else { const a = (k - 8) / 17 * (1.9 + fl * 1.6); x -= Math.cos(a) * 1.05; y -= Math.sin(a) * .72; }
+      const q = Math.round(x), r = Math.round(y); tail[tailN++] = q; tail[tailN++] = r; put(q, r, k > 23 ? "~" : "#", CAT[k > 22 ? 2 : 0]); if (k < 25) { tail[tailN++] = q; tail[tailN++] = r - 1; put(q, r - 1, k < 9 ? "=" : "%", CAT[2]); } } }
+  // ear twitch
+  if (Math.sin(t * .9) > .985) put(catQ + Math.round(4.3 * CS), fy1 - 1 - Math.round(13.6 * CS), "'", CAT[1]);
+  // steam curling off the mug
+  if (Math.random() < .45) spawn(steam, mugQ + 3 + Math.random() * 8, fy1 - 6, 0, -(.12 + Math.random() * .12), 40 + Math.random() * 25, Math.random() * 6);
+  for (let i = steam.n - 1; i >= 0; i--) { const o = steam.a[i]; o.y += o.vy; o.x += Math.sin(t * 1.6 + o.k + o.y * .5) * .16;
+    if (--o.l <= 0) { kill(steam, i); continue; }
+    put(Math.round(o.x), Math.round(o.y), o.l > 40 ? "$" : o.l > 24 ? (Math.sin(o.y + o.k) > 0 ? ')' : '(') : o.l > 10 ? '~' : "'", STEAM[o.l > 36 ? 2 : o.l > 16 ? 1 : 0]); }
+  return lit;
+}
+function under(lit, t) {
+  if (lit) { ctx.fillStyle = 'rgba(150,170,235,.2)'; for (let q = gx0; q < gx1; q++) ctx.fillRect(q * CW, gy0 * CH, CW, (bt[q] - gy0) * CH); ctx.fillStyle = 'rgba(150,170,235,.05)'; ctx.fillRect(0, 0, W, H); }
+  for (let b = 0; b < bok.length; b++) { const o = bok[b]; ctx.globalAlpha = .55 + .35 * Math.sin(t * .8 + o.ph); ctx.drawImage(sprites[o.h], o.x * CW - o.R, o.y * CH - o.R, o.R * 2, o.R * 2); }
+  ctx.globalAlpha = 1;
+  ctx.drawImage(mask, 0, 0);
+  ctx.fillStyle = '#07060b'; for (let i = 0; i < tailN; i += 2) ctx.fillRect(tail[i] * CW, tail[i + 1] * CH, CW, CH);
+  ctx.globalCompositeOperation = 'lighter'; const R = H * .62; ctx.drawImage(lampG, lq * CW - R, (sr + 2) * CH - R, R * 2, R * 2); ctx.globalCompositeOperation = 'source-over';
+}
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

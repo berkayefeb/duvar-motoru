@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Hayalet Gemi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02060c; }
+  body { background: linear-gradient(180deg, #03060e 0%, #071020 26%, #0c1c30 46%, #14303f 59.5%, #0a2030 60.5%, #061624 76%, #020a12 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.85) saturate(1.45); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A ghost ship on a moonlit, foggy sea, in ASCII. A spectral three-master rides a slow rolling swell: its
+// hull is a see-through lattice of ribs and planks with glowing ports, its tattered sails shimmer pale
+// green and let the huge full moon show through their holes, green lanterns swing at bow, stern and
+// masthead. Fog banks drift past in front of and behind the ship, gulls wheel in the moonlight and the
+// moon lays a glittering path on the water.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, order, cnt, last = 0;
+const PAL = [], CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+const rgb = (r, gg, b, a) => (PAL.push('rgba(' + (r | 0) + ',' + (gg | 0) + ',' + (b | 0) + ',' + (a === undefined ? 1 : a) + ')'), PAL.length - 1);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const vn = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const putc = (q, r, code, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = code; cob[i] = col; };
+const put = (q, r, ch, col) => putc(Math.round(q), Math.round(r), ch.charCodeAt(0), col);
+
+const STAR = [rgb(120, 140, 170, .5), rgb(190, 205, 225, .8), rgb(245, 250, 255, 1)];
+const MOON = [rgb(150, 164, 150), rgb(198, 206, 182), rgb(232, 234, 206), rgb(252, 250, 230)];
+const SEA = [rgb(14, 50, 66, .7), rgb(22, 72, 88, .8), rgb(36, 100, 112, .9), rgb(66, 140, 146, .95), rgb(128, 190, 186, 1)];
+const MPATH = [rgb(170, 196, 170, .7), rgb(240, 246, 214, 1)];
+const HULLG = [rgb(52, 150, 130, .85), rgb(84, 196, 164, .95), rgb(170, 248, 216, 1)];
+const MASTG = [rgb(60, 150, 130, .9), rgb(140, 226, 196, 1)], ROPEG = rgb(70, 150, 136, .55);
+const SAILC = [rgb(70, 150, 132, .8), rgb(120, 204, 178, .95), rgb(176, 238, 212, 1), rgb(226, 255, 240, 1)];
+const GLAN = [rgb(40, 200, 100, .6), rgb(90, 255, 150, 1), rgb(220, 255, 228, 1)];
+const FLAG = rgb(120, 220, 180, .9);
+const FOG = [rgb(120, 150, 160, .22), rgb(150, 180, 188, .34), rgb(185, 210, 214, .48), rgb(215, 232, 232, .62)];
+const GULL = [rgb(160, 176, 180, .9), rgb(232, 240, 238, 1)];
+const FOAM = [rgb(150, 210, 200, .7), rgb(226, 250, 240, 1)];
+
+// ---- the ship: painted once into a class map, then sampled with a gentle roll ----
+const SW = 100, SH = 56, OX = 58, OY = 7, SC = 1.16, spr = new Uint8Array(SW * SH), aux = new Uint8Array(SW * SH);
+const S = (x, y, k, a) => { x = Math.round(x) + OX; y = Math.round(y) + OY; if (x < 0 || y < 0 || x >= SW || y >= SH) return; spr[y * SW + x] = k; aux[y * SW + x] = a || 0; };
+function rope(x0, y0, x1, y1) { const dx = x1 - x0, dy = y1 - y0, n = Math.max(Math.abs(dx), Math.abs(dy)), k = Math.abs(dy) < Math.abs(dx) * .45 ? 11 : dx * dy > 0 ? 9 : 10;
+  for (let i = 0; i <= n; i++) { const x = Math.round(x0 + dx * i / n) + OX, y = Math.round(y0 + dy * i / n) + OY; if (x >= 0 && y >= 0 && x < SW && y < SH && !spr[y * SW + x]) spr[y * SW + x] = k; } }
+function sail(mx, y0, y1, hw0, hw1) {   // y1 is the yard (top), y0 the foot; aux = how far down (1..201)
+  for (let x = -hw1 - 1; x <= hw1 + 1; x++) S(mx + x, y1 + 1, 6);
+  for (let y = y0; y <= y1; y++) { const f = (y1 - y) / (y1 - y0), hw = Math.round(hw1 + (hw0 - hw1) * f), bl = Math.round(-2.2 * Math.sin(f * 3.1416));
+    for (let x = -hw; x <= hw; x++) S(mx + x + bl, y, Math.abs(x) === hw ? 8 : 7, 1 + f * 200); }
+}
+function buildShip() {
+  for (let y = -4; y <= 5; y++) { const xl = Math.round(-30 - (y + 4) * .95 - (y > 2 ? (y - 2) * .9 : 0)), xr = Math.round(27 + (y + 4) * .4);
+    for (let x = xl; x <= xr; x++) { let k = 0;
+      if (y === -4) k = 12; else if (x === xl || x === xr || y === 5) k = 3;
+      else if (y === 2 && (x + 60) % 7 === 0 && x > -27 && x < 25) k = 4;
+      else if ((x + 60) % 5 === 0) k = 2; else if (hash(x, y) > .14) k = (y & 1) ? 16 : 1;
+      if (k) S(x, y, k); } }
+  for (let y = 6; y <= 12; y++) for (let x = 14; x <= 31; x++) { let k = 0;
+    if (y === 12 || x === 14 || x === 31) k = 3; else if (y === 9 && (x === 18 || x === 22 || x === 26)) k = 13; else if ((x + 60) % 4 === 0) k = 2; else if (hash(x, y) > .14) k = (y & 1) ? 16 : 1;
+    if (k) S(x, y, k); }
+  for (let y = 6; y <= 8; y++) for (let x = -37; x <= -25; x++) { if (y === 8 || x === -25) S(x, y, 3); else if ((x + 60) % 4 === 0) S(x, y, 2); }
+  for (let i = 0; i <= 18; i++) S(-37 - i, 7 + i * .36, 15);
+  S(32, 13, 5); S(32, 14, 5); S(32, 15, 5);
+  for (const [x, top, y0] of [[-18, 38, 6], [2, 45, 6], [20, 35, 13]]) for (let y = y0; y <= top; y++) S(x, y, 5);
+  for (let x = 0; x <= 4; x++) S(x, 33, 3);
+  sail(-18, 10, 19, 10, 9); sail(-18, 22, 30, 8, 7); sail(-18, 32, 36, 5, 4);
+  sail(2, 10, 20, 11, 10); sail(2, 23, 31, 9, 8); sail(2, 35, 41, 6, 5);
+  sail(20, 16, 23, 7, 6); sail(20, 26, 31, 5, 4);
+  // one big ragged jib between bowsprit and foremast
+  for (let y = 12; y <= 35; y++) { const f = (35 - y) / 23, xr = -21 + f * .5, xl = -21 - f * f * 31 - f * 1; for (let x = Math.round(xl); x <= xr; x++) if (!spr[(Math.round(y) + OY) * SW + Math.round(x) + OX]) S(x, y, x === Math.round(xl) ? 8 : 7, 1 + f * 200); }
+  rope(-18, 38, 2, 45); rope(2, 45, 20, 35); rope(20, 35, 32, 15); rope(-18, 38, -55, 14);
+  for (const [x, top] of [[-18, 38], [2, 45], [20, 35]]) { rope(x, top * .7, x - 6, 6); rope(x, top * .7, x + 6, 6); }
+}
+buildShip();
+
+let hz, waves, stars, gulls, fogs, mq, mr, MR, shx = 0, shy = 0, shc = 1, shs = 0, shAng = 0;
+const SL = 3, lan = new Float32Array(6);
+const wq = (x, y) => shx + SC * (x * CW * shc - y * CH * shs) / CW, wr = (x, y) => shy - SC * (x * CW * shs + y * CH * shc) / CH;
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); order = new Int32Array(N); cnt = new Int32Array(PAL.length + 1);
+  hz = Math.floor(ROWS * .6); mq = COLS * .61; mr = ROWS * .27; MR = ROWS * .15 * ASP;
+  waves = [];
+  for (let i = 0; i < 7; i++) { const p = (i + 1) / 7; waves.push({ base: hz + 1 + Math.pow(p, 1.3) * (ROWS - hz + 1), A: .35 + p * 3, k: .05 / (.3 + p * 1.4), w: .32 + p * .34, ph: i * 2.3, lv: i < 2 ? 0 : i < 4 ? 1 : 2, d: ROWS }); }
+  waves[SL].A = 2.1; waves[SL].k = .034; waves[SL].w = .55;
+  for (let i = 0; i < 6; i++) waves[i].d = Math.ceil(waves[i + 1].base - waves[i].base + waves[i + 1].A + waves[i].A + 3);
+  stars = Array.from({ length: 90 }, () => ({ q: (Math.random() * COLS) | 0, r: (Math.random() * hz * .8) | 0, z: Math.random(), ph: Math.random() * 6.3 }));
+  gulls = Array.from({ length: 5 }, (_, i) => ({ cx: COLS * (.1 + i * .2 + Math.random() * .06), cy: ROWS * (.14 + Math.random() * .22), rx: COLS * (.07 + Math.random() * .07), ry: ROWS * (.03 + Math.random() * .04), sp: .1 + Math.random() * .08, ph: Math.random() * 6.3 }));
+  fogs = Array.from({ length: 7 }, (_, i) => ({ x: Math.random() * (W + 800) - 400, y: H * (.5 + (i % 4) * .075 + Math.random() * .04), r: 90 + Math.random() * 70, v: 5 + Math.random() * 9, sx: 3 + Math.random() * 2 }));
+}
+
+function surf(w, q, t) { const a = q * w.k + t * w.w + w.ph; return w.base - w.A * (Math.sin(a) * .7 + Math.sin(a * 2.3 + 1.3) * .18 + Math.sin(a * .41 + w.ph * 2 - t * .15) * .3); }
+function drawWave(w, t, tk) {
+  const fade = 2.4 / (w.A * 1.5 + 2);
+  for (let q = 0; q < COLS; q++) { const s = surf(w, q, t), top = Math.floor(s), cr = (w.base - s) / w.A, r1 = Math.min(ROWS, top + w.d), dm = Math.abs(q + .5 - mq);
+    for (let r = Math.max(0, top); r < r1; r++) { const d = r - top; let ch, col;
+      if (d === 0) { ch = cr > .55 ? 126 : cr > -.2 ? 45 : 95; col = SEA[Math.min(4, w.lv + (cr > .55 ? 2 : 1))]; }
+      else { const n = Math.sin(q * .2 + d * 1.1 + t * 1.1 + w.ph * 3) + Math.sin(q * .083 - t * .6 + d * .4);
+        ch = n > 1.15 ? 126 : n > .35 ? 45 : n > -.4 ? 46 : 32; col = SEA[clamp(Math.round(w.lv + .6 + cr * .8 - d * fade + (n > 1.15 ? .8 : 0)), 0, 4)]; }
+      const hw = 2.5 + (r - hz) * .8; if (dm < hw) { const I = 1 - dm / hw; if (hash(q + tk * 17, r) < I * (d === 0 ? .95 : .5)) { ch = d === 0 ? 61 : 126; col = MPATH[I > .45 ? 1 : 0]; } }
+      const i = r * COLS + q; chb[i] = ch; cob[i] = col; } }
+}
+function fog(t, r0, r1, sp, seed, thr) {
+  for (let r = Math.max(0, r0); r < Math.min(ROWS, r1); r++) { const env = Math.sin(3.1416 * (r - r0) / (r1 - r0)), w1 = Math.sin(r * .2 + seed) * 1.2;
+    for (let q = 0; q < COLS; q++) { const b = Math.sin(q * .027 - t * sp + seed + w1) * .6 + Math.sin(q * .011 + t * sp * .4 + r * .19 + seed * 2) * .5 + Math.sin(q * .09 + r * .37 - t * sp * 2) * .18, d = b * .6 + env * .9 - thr;
+      if (d > 0) { const i = r * COLS + q; chb[i] = d > .5 ? 61 : d > .34 ? 126 : d > .2 ? 45 : d > .09 ? 58 : 46; cob[i] = FOG[Math.min(3, Math.floor(d * 5))]; } } }
+}
+
+function drawShip(t) {
+  const w = waves[SL], cx = COLS * (.42 + .012 * Math.sin(t * .05));
+  const yl = surf(w, cx - 20, t), ym = surf(w, cx, t), yr = surf(w, cx + 20, t);
+  shx = cx; shy = (yl + ym + yr) / 3 - 2.4; shAng = Math.atan2((yl - yr) * CH, 40 * CW) * .8 + Math.sin(t * .5) * .02; shc = Math.cos(shAng); shs = Math.sin(shAng);
+  // underlay: spectral glow, and a faint solid hull so the lattice reads as a body
+  const px = shx * CW, py = shy * CH;
+  let gg = ctx.createRadialGradient(px, py - 220, 0, px, py - 220, 430); gg.addColorStop(0, 'rgba(60,220,170,.17)'); gg.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = gg; ctx.fillRect(px - 430, py - 650, 860, 860);
+  ctx.save(); ctx.translate(px, py); ctx.rotate(-shAng); ctx.scale(SC * CW, -SC * CH); ctx.fillStyle = 'rgba(40,150,125,.3)';
+  ctx.beginPath(); ctx.moveTo(-32, -2.4); ctx.lineTo(-40.5, 5.5); ctx.lineTo(-37, 8.5); ctx.lineTo(-25, 8.5); ctx.lineTo(-25, 5.5); ctx.lineTo(14, 5.5); ctx.lineTo(14, 12.5); ctx.lineTo(31.5, 12.5); ctx.lineTo(30.6, 5); ctx.lineTo(27.6, -2.4); ctx.fill(); ctx.restore();
+  const mast = shAng > .08 ? 92 : shAng < -.08 ? 47 : 124, r0 = Math.max(0, Math.floor(shy) - 60), r1 = Math.min(ROWS - 1, Math.floor(shy) + 8), q0 = Math.max(0, Math.floor(cx - 72)), q1 = Math.min(COLS - 1, Math.ceil(cx + 48)), tk = Math.floor(t * 3);
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) {
+    const dx = (q + .5 - cx) * CW, dy = (shy - r - .5) * CH;
+    const sx = Math.round((dx * shc + dy * shs) / (CW * SC)), sy = Math.round((-dx * shs + dy * shc) / (CH * SC)), ix = sx + OX, iy = sy + OY;
+    if (ix < 0 || iy < 0 || ix >= SW || iy >= SH) continue;
+    const k = spr[iy * SW + ix]; if (!k) continue;
+    let ch, col;
+    switch (k) {
+      case 1: ch = 61; col = HULLG[0]; break;
+      case 2: ch = 124; col = HULLG[1]; break;
+      case 16: ch = 45; col = HULLG[0]; break;
+      case 3: ch = 61; col = HULLG[2]; break;
+      case 12: ch = 61; col = HULLG[1]; break;
+      case 4: ch = 111; col = GLAN[hash(sx, tk) > .25 ? 1 : 0]; break;
+      case 13: ch = 79; col = GLAN[hash(sx, tk) > .3 ? 2 : 1]; break;
+      case 5: ch = mast; col = MASTG[0]; break;
+      case 6: ch = 61; col = MASTG[1]; break;
+      case 15: ch = 61; col = MASTG[1]; break;
+      case 7: case 8: { const f = (aux[iy * SW + ix] - 1) / 200, thr = .13 + f * f * .27 + .03 * Math.sin(t * 1.1 + sx * .5 + sy * .4);
+        const n = vn(sx * .3 + 7, sy * .42 + 3) * .75 + vn(sx * .9, sy * 1.1 + 5) * .25;
+        if (n < thr) continue;
+        const rip = Math.sin(sx * .4 + sy * .3 - t * 1.6) * .5 + .5, seam = (sy % 3 + 3) % 3 === 0, lv = n < thr + .04 ? 0 : seam ? 1 : rip > .55 ? 3 : 2;
+        ch = lv <= 0 ? 59 : k === 8 ? 124 : seam ? 61 : lv === 3 ? 35 : 37; col = SAILC[Math.max(0, lv)]; break; }
+      case 9: ch = 47; col = ROPEG; break;
+      case 10: ch = 92; col = ROPEG; break;
+      default: ch = 45; col = ROPEG;
+    }
+    putc(q, r, ch, col);
+  }
+  // ragged pennant streaming ahead from the main top
+  for (let i = 1; i <= 9; i++) { const y = 46 + Math.sin(i * .8 - t * 5) * 1 * i / 9; if (hash(i, 3) > .2) put(wq(2 - i, y), wr(2 - i, y), i % 2 ? '~' : '=', FLAG); }
+  // green lanterns: bow, stern, masthead
+  const L = [[-44, 8, 0], [32, 17, 1.7], [2, 46.6, 3.1]];
+  for (let i = 0; i < 3; i++) { const sw = Math.sin(t * 1.6 + L[i][2]) * .9 - shAng * 6, lx = wq(L[i][0], L[i][1]) + (i < 2 ? sw : 0), ly = wr(L[i][0], L[i][1]) + (i === 0 ? 1.2 : 0), fl = .82 + .18 * Math.sin(t * 7 + i * 2) * Math.sin(t * 2.3 + i);
+    lan[i * 2] = lx; lan[i * 2 + 1] = ly;
+    if (i === 0) put(wq(-44, 8) + sw * .5, wr(-44, 8), sw > .4 ? '\\' : sw < -.4 ? '/' : '|', ROPEG);
+    const x = (lx + .5) * CW, y = (ly + .5) * CH; gg = ctx.createRadialGradient(x, y, 0, x, y, 105); gg.addColorStop(0, 'rgba(70,255,140,' + (.5 * fl).toFixed(3) + ')'); gg.addColorStop(1, 'rgba(0,0,0,0)'); ctx.fillStyle = gg; ctx.fillRect(x - 105, y - 105, 210, 210);
+    for (let yy = -3; yy <= 3; yy++) for (let xx = -6; xx <= 6; xx++) { const d = Math.hypot(xx, yy * ASP) / 6.5; if (d < 1 && d > .25 && hash(xx + Math.floor(t * 6) * 3, yy + i) < (1 - d) * .4) put(lx + xx, ly + yy, d < .5 ? '*' : '.', GLAN[d < .5 ? 1 : 0]); }
+    put(lx - 1, ly, '(', GLAN[1]); put(lx + 1, ly, ')', GLAN[1]); put(lx, ly, '@', GLAN[2]); }
+}
+
+const GF = [["\\   /", " \\v/ "], ["     ", "--v--"], [" /v\\ ", "/   \\"]];
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(.1, (now - last) / 1000); last = now;
+  const t = now / 1000, tk = Math.floor(t * 4); let i, q, r;
+  chb.fill(0); ctx.clearRect(0, 0, W, H);
+
+  // moon: painted disc and halo under a cratered character face
+  const mx = mq * CW, my = mr * CH, mrad = MR * CW;
+  let gg = ctx.createRadialGradient(mx, my, mrad * .6, mx, my, mrad * 3.6); gg.addColorStop(0, 'rgba(190,225,200,.3)'); gg.addColorStop(.3, 'rgba(120,180,170,.12)'); gg.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gg; ctx.fillRect(mx - mrad * 3.6, my - mrad * 3.6, mrad * 7.2, mrad * 7.2);
+  ctx.fillStyle = 'rgba(214,222,196,.2)'; ctx.beginPath(); ctx.arc(mx, my, mrad, 0, 6.2832); ctx.fill();
+  for (const s of stars) { const v = Math.sin(t * 1.3 + s.ph); if (v > -.4) putc(s.q, s.r, s.z > .85 && v > .6 ? 43 : 46, STAR[s.z > .85 ? 2 : s.z > .5 ? 1 : 0]); }
+  for (r = Math.floor(mr - MR / ASP) - 1; r <= mr + MR / ASP + 1; r++) for (q = Math.floor(mq - MR) - 1; q <= mq + MR + 1; q++) { const dx = q + .5 - mq, dy = (r + .5 - mr) * ASP, d = Math.hypot(dx, dy) / MR; if (d > 1) continue;
+    const n = vn(q * .11 + 3, r * .17) * .7 + vn(q * .3, r * .47 + 9) * .3, li = n * 1.25 + .1 - d * d * .28;
+    putc(q, r, li > .72 ? 64 : li > .55 ? 35 : li > .42 ? 37 : 61, MOON[li > .72 ? 3 : li > .55 ? 2 : li > .42 ? 1 : 0]); }
+  // high wisps and the fog bank along the horizon (behind the ship)
+  fog(t, Math.round(ROWS * .05), Math.round(ROWS * .3), .02, 1.3, 1.22);
+  fog(t, hz - 10, hz + 4, .035, 4.1, .98);
+  // gulls
+  for (const b of gulls) { const a = t * b.sp + b.ph, x = b.cx + b.rx * Math.sin(a), y = b.cy + b.ry * Math.sin(a * 2 + b.ph), glide = Math.sin(t * .37 + b.ph * 2) > .35, f = glide ? 0 : Math.sin(t * 5 + b.ph * 3), F = GF[f > .45 ? 0 : f < -.45 ? 2 : 1], top = f > .45 ? -1 : 0;
+    for (let j = 0; j < 2; j++) for (i = 0; i < 5; i++) { const ch = F[j][i]; if (ch !== ' ') put(x - 2 + i, y + top + j - (f > .45 ? 0 : 1) + 1, ch, GULL[ch === 'v' ? 1 : 0]); } }
+
+  for (i = 0; i < SL; i++) drawWave(waves[i], t, tk);
+  drawShip(t);
+  for (i = SL; i < 7; i++) drawWave(waves[i], t, tk);
+  // foam where the hull meets the swell, and the green lights smeared on the water
+  const w = waves[SL];
+  for (q = Math.floor(shx - 44); q <= shx + 40; q++) { const s = surf(w, q, t), h = hash(q + tk * 7, 5), bow = q < shx - 30; if (h < (bow ? .7 : .28)) put(q, s - (bow && h < .3 ? 1 : 0), bow ? (h < .3 ? '*' : '%') : '~', FOAM[h < .15 ? 1 : 0]); }
+  for (i = 0; i < 2; i++) for (r = 1; r < 11; r++) for (q = -3; q <= 3; q++) if (hash(q + Math.floor(t * 5) * 7, r + i * 31) < (1 - r / 11) * (1 - Math.abs(q) / 4) * .8) put(lan[i * 2] + q + Math.sin(r * .9 + t * 1.8) * 1.3, shy + 4 + r, r < 4 ? '=' : '~', GLAN[r < 5 ? 1 : 0]);
+  for (r = 1; r < 9; r++) for (q = Math.floor(shx - 36); q <= shx + 32; q++) if (hash(q * 1.7 + Math.floor(t * 3), r) < .16 * (1 - r / 9)) put(q + Math.sin(r + t) * 1.2, shy + 4 + r, '~', HULLG[r < 4 ? 1 : 0]);
+  // near fog bank rolling across the hull and the water
+  fog(t, Math.round(shy) + 1, Math.round(shy) + 12, .06, 7.7, 1.1);
+  fog(t, Math.round(ROWS * .82), ROWS + 6, .09, 2.2, .95);
+  // soft painted fog drifting through
+  for (const f of fogs) { f.x += f.v * dt; if (f.x - f.r * f.sx > W) f.x = -f.r * f.sx; ctx.save(); ctx.translate(f.x, f.y); ctx.scale(f.sx, 1); gg = ctx.createRadialGradient(0, 0, 0, 0, 0, f.r); gg.addColorStop(0, 'rgba(170,205,205,.13)'); gg.addColorStop(1, 'rgba(170,205,205,0)'); ctx.fillStyle = gg; ctx.fillRect(-f.r, -f.r, f.r * 2, f.r * 2); ctx.restore(); }
+
+  const n = PAL.length; cnt.fill(0);
+  for (i = 0; i < N; i++) if (chb[i] > 32) cnt[cob[i] + 1]++;
+  for (i = 0; i < n; i++) cnt[i + 1] += cnt[i];
+  for (i = 0; i < N; i++) if (chb[i] > 32) order[cnt[cob[i]]++] = i;
+  let k2 = 0;
+  for (let p = 0; p < n; p++) { const e = cnt[p]; if (e > k2) { ctx.fillStyle = PAL[p]; for (; k2 < e; k2++) { i = order[k2]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

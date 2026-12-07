@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Leviathan</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03030a; }
+  body { background: linear-gradient(180deg, #04070e 0%, #0a121f 30%, #152233 54%, #0b1622 60%, #050b12 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Leviathan in ASCII: a colossal sea serpent arches out of a stormy sea around a tiny striped lighthouse.
+// Its scaled coils rise and sink one after another with waterfalls pouring off their undersides, while the
+// horned head sways on a long neck and turns its glowing eyes toward the sweeping lighthouse beam.
+// Layered swells roll past, rain slants down and the moon breaks through drifting storm clouds.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, mask, prevD, BK = null;
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const ease = x => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const putp = (x, y, ch, col) => put(Math.floor(x / CW), Math.floor(y / CH), ch, col);
+function coreResize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); mask = new Uint8Array(N); prevD = new Float32Array(COLS);
+  if (!BK) BK = PAL.map(() => []);
+}
+const baseCopy = () => { for (let i = 0; i < N; i++) chb[i] = sch[i]; cob.set(sco); };
+// --- cell-mask rasterisers: shapes are stamped into `mask`, then painted (solid underlay) and textured with characters
+let bq0, bq1, br0, br1;
+const boxReset = () => { bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1; };
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+}
+const px_ = new Float32Array(24), py_ = new Float32Array(24);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+}
+function paintMask(id, style) { if (bq1 < 0) return; ctx.fillStyle = style; ctx.beginPath();
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) if (mask[r * COLS + q] === id) ctx.rect(q * CW, r * CH, CW, CH);
+  ctx.fill(); }
+const clearMask = () => { for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * COLS + q] = 0; };
+function line(x1, y1, x2, y2, col, fix) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = fix || (a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '-' : sl ? '/' : '\\');
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+// drifting cloud band (rows r0..r1): layered sine noise, lit upper rims; `ramp` is 5 palette indices dark -> bright
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp) {
+  prevD.fill(0);
+  const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15);
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = ramp[Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0))];
+    } }
+}
+function flush() {
+  const C = COLS;
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) { const b = BK[p]; if (!b.length) continue; ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0, SPD = +(location.search.match(/spd=([\d.]+)/) || [])[1] || 1;   // optional preview controls: ?t=seconds offset, &spd=time scale
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; const t = now / 1000 * SPD + T0, dt = Math.min(0.1, Math.max(0.001, t - tPrev)); tPrev = t;
+  frame(t, dt); flush();
+}
+addEventListener('resize', () => resize());
+const mix = (a, b, k, al) => P(Math.round(a[0] + (b[0] - a[0]) * k), Math.round(a[1] + (b[1] - a[1]) * k), Math.round(a[2] + (b[2] - a[2]) * k), al);
+const MOON = [P(250, 250, 236), P(226, 230, 222), P(190, 200, 210), P(150, 166, 196)];
+const CL = [P(20, 28, 46, .8), P(32, 44, 68, .88), P(50, 66, 96, .94), P(78, 98, 134), P(120, 144, 182)];
+const CLM = [P(44, 58, 90, .85), P(70, 90, 130, .92), P(110, 134, 176), P(166, 188, 222), P(232, 240, 252)];
+const SEA = [], FOAM = [P(236, 246, 250), P(170, 206, 220), P(120, 160, 184)], GLIT = [P(214, 232, 240), P(255, 255, 246)];
+for (let i = 0; i < 5; i++) { const k = i / 4; SEA.push([mix([40, 60, 86], [16, 52, 72], k), mix([62, 92, 122], [32, 92, 116], k), mix([104, 142, 168], [80, 156, 176], k)]); }
+const SEABG = ['#0e1c2b', '#0c1926', '#0a1622', '#08131e', '#061019'];
+const SB = [[P(30, 60, 72), P(44, 84, 94), P(70, 116, 124), P(120, 160, 168), P(92, 124, 112), P(126, 156, 140)],       // far (hazy): dark, scale, light, rim, belly, belly lit
+            [P(16, 70, 74), P(26, 116, 112), P(64, 176, 160), P(196, 244, 230), P(150, 190, 130), P(226, 238, 170)]];
+const BODYBG = ['#102630', '#062a2e'], BELBG = ['#22382f', '#27402a'];
+const FIN = [P(70, 48, 124), P(126, 86, 190), P(196, 156, 244)], HORN = [P(120, 110, 96), P(226, 214, 186), P(255, 250, 230)];
+const EYE = [P(255, 214, 70), P(255, 252, 214)], TOOTH = P(240, 244, 236);
+const WF = [P(110, 160, 190, .75), P(170, 210, 232), P(240, 250, 255)];
+const LH = [P(236, 232, 220), P(150, 150, 160), P(214, 60, 60), P(130, 34, 44), P(255, 240, 150), P(60, 62, 76)];
+const ISL = [P(28, 34, 44), P(52, 60, 74), P(96, 108, 126)];
+const RAIN = [P(70, 96, 124, .6), P(110, 140, 170, .8), P(170, 200, 226)];
+const WB = [0, 0.05, 0.11, 0.19, 0.28], WA = [4, 8, 13, 19, 26], WK = [0.03, 0.022, 0.016, 0.012, 0.009], WS = [0.7, 0.85, 1, 1.2, 1.45];
+let K, HRY, moonX, moonY, MRp, drops, LX, LY, look = 0;
+const ridge = (i, x, t) => HRY + WB[i] * H + WA[i] * (Math.sin(x * WK[i] + t * WS[i] + i * 2) + 0.5 * Math.sin(x * WK[i] * 2.7 - t * WS[i] * 1.4 + i) + 0.25 * Math.sin(x * WK[i] * 6.1 + t * WS[i] * 2.3));
+
+function resize() {
+  coreResize(); const C = COLS; seed = 9;
+  K = Math.min(H / 982, W / 1512 * 1.1); HRY = Math.round(ROWS * 0.55) * CH; moonX = W * 0.16; moonY = H * 0.17; MRp = H * 0.082;
+  const mq = Math.round(moonX / CW), mr = Math.round(moonY / CH), R = MRp / CW;
+  for (let y = -Math.ceil(R / ASP); y <= R / ASP; y++) for (let x = -Math.ceil(R); x <= R; x++) { const d = Math.hypot(x, y * ASP) / R; if (d > 1) continue; const q = mq + x, r = mr + y; if (q < 0 || q >= C || r < 0) continue;
+    const n = Math.sin(x * 0.5 + y * 0.8 + 1) + Math.sin(x * 0.21 - y * 1.1 + 2), cr = n > 1 ? 2 : n > 0.3 ? 1 : 0; sch[r * C + q] = d > 0.93 ? '*' : cr === 2 ? 'o' : cr === 1 ? '%' : '@'; sco[r * C + q] = MOON[Math.min(3, cr + (d > 0.8 ? 1 : 0))]; }
+  LX = Math.round(C * 0.665) * CW; LY = HRY + H * 0.085;
+  drops = Array.from({ length: 170 }, () => ({ x: rnd() * W * 1.3, y: rnd() * H, v: 520 + rnd() * 300, z: rnd() }));
+}
+
+// storm clouds with a ragged opening around the moon; rims near it are moonlit
+function cloudsM(r0, r1, t, v, kx, th, maxLv) {
+  prevD.fill(0); const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.2) * Math.PI * 0.82 + 0.3), y = (r + 0.5) * CH;
+    for (let q = 0; q < C; q++) { const x = (q + 0.5) * CW, md = Math.hypot(x - moonX, (y - moonY) * 1.3) / MRp;
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th - 0.5 * Math.exp(-md * md / 6), pd = prevD[q]; prevD[q] = d; if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.7), lit = md < 5.5;
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-';
+      cob[i] = (lit ? CLM : CL)[Math.min(lit ? 4 : maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0) + (md < 3 && k < 0.3 ? 1 : 0))]; } }
+}
+function wave(i, t) {
+  const C = COLS, S = SEA[i], rEnd = i < 4 ? Math.min(ROWS, Math.floor((HRY + WB[i + 1] * H + WA[i + 1] * 1.9) / CH) + 1) : ROWS;
+  ctx.fillStyle = SEABG[i]; ctx.beginPath(); ctx.moveTo(0, H);
+  for (let q = 0; q <= C; q++) ctx.lineTo(q * CW, Math.floor(ridge(i, (q + 0.5) * CW, t) / CH) * CH);
+  ctx.lineTo(W, H); ctx.fill();
+  for (let q = 0; q < C; q++) { const x = (q + 0.5) * CW, y = ridge(i, x, t), r0 = Math.floor(y / CH), sl = ridge(i, x + CW, t) - ridge(i, x - CW, t), gl = Math.abs(x - moonX) < W * (0.035 + i * 0.012);
+    for (let r = Math.max(0, r0); r < rEnd; r++) { const d = r - r0, j = r * C + q;
+      if (d === 0) { const f = Math.sin(q * 0.9 + t * 2.2 * WS[i] + i * 3) + Math.sin(q * 0.23 - t * 1.1 + i); chb[j] = i > 1 && sl < -2.4 ? '/' : i > 1 && sl > 2.4 ? '\\' : f > 0.9 ? '^' : '~'; cob[j] = gl ? GLIT[1] : f > 0.5 ? FOAM[0] : FOAM[i < 2 ? 2 : 1]; }
+      else { const n = Math.sin(q * (0.2 - i * 0.022) + t * 1.1 * WS[i] + r * 1.1 + Math.sin(q * 0.05 + r * 0.6 + i) * 1.6) * 0.7 + Math.sin(q * 0.07 - r * 0.8 - t * 0.6 * WS[i] + i * 2) * 0.45;
+        if (d === 1) { chb[j] = n > 0 ? '~' : '='; cob[j] = gl ? GLIT[0] : S[2]; continue; }
+        if (d > 2 && Math.sin(q * 0.11 + t * 0.9 * WS[i] + r * 2.4 + i) > 0.93) { chb[j] = '~'; cob[j] = FOAM[2]; continue; }
+        if (n < -0.78) { chb[j] = ' '; continue; }
+        chb[j] = n > 0.6 ? '~' : n > 0.2 ? '=' : n > -0.25 ? '-' : '.'; cob[j] = gl && n > 0.2 ? GLIT[0] : S[d < 4 && n > 0.2 ? 2 : n > 0.2 ? 1 : 0]; } } }
+}
+
+// one coil: an elliptical arch of scaled body whose height breathes with phase k; water pours off its underside
+function coil(k, cx, wy, RX, HG, TK, t, sh, dir) {
+  const C = COLS, ph = t * 0.42 - k * 1.5, up = 0.56 + 0.44 * Math.sin(ph), rising = Math.max(0, Math.cos(ph)), hg = HG * up, rx = RX * (0.84 + 0.16 * up), rxi = rx - TK, hi = hg - TK, hole = rxi > 8 && hi > 8, E = SB[sh];
+  const q0 = Math.max(0, Math.floor((cx - rx - 12) / CW)), q1 = Math.min(C - 1, Math.floor((cx + rx + 12) / CW)), r0 = Math.max(0, Math.floor((wy - hg - 16) / CH)), r1 = Math.min(ROWS - 1, Math.floor((wy + CH * 2) / CH)), mn = Math.min(rx, hg), slide = dir * t * 1.5;
+  for (let pass = 0; pass < 2; pass++) { ctx.fillStyle = pass ? BELBG[sh] : BODYBG[sh]; ctx.beginPath();
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const dx = (q + 0.5) * CW - cx, dy = Math.max(0, wy - (r + 0.5) * CH), eo = Math.hypot(dx / rx, dy / hg), ei = hole ? Math.hypot(dx / rxi, dy / hi) : 9;
+      if (eo >= 1) { if (pass === 0 && dy > 6 && Math.hypot(dx / (rx + 9), dy / (hg + 14)) < 1) { const s = Math.atan2(dy / hg, dx / rx) * (rx + hg) / 22 + slide * 0.45; if (s - Math.floor(s) < 0.5) { const j = r * C + q; chb[j] = dx / rx < -0.45 ? '/' : dx / rx > 0.45 ? '\\' : 'A'; cob[j] = FIN[sh ? 2 : 1]; } } continue; }
+      if (ei < 1) continue;
+      const po = (1 - eo) * mn, pi = hole ? (ei - 1) * Math.min(rxi, hi) : TK * 1.6 - po, wn = po / (po + Math.max(0.01, pi)), belly = wn > 0.72;
+      if (pass === 1) { if (belly) ctx.rect(q * CW, r * CH, CW, CH); continue; }
+      ctx.rect(q * CW, r * CH, CW, CH);
+      const s = Math.atan2(dy / hg, dx / rx) * (rx + hg) / 20 + slide, si = Math.floor(s), band = Math.floor(wn * TK / 10), j = r * C + q;
+      if (wn < 0.14) { chb[j] = (si & 1) ? '#' : '%'; cob[j] = E[dx < rx * 0.35 ? 3 : 2]; }
+      else if (belly) { chb[j] = ((si % 3) + 3) % 3 === 0 ? '|' : '='; cob[j] = E[wn > 0.86 ? 4 : 5]; }
+      else { const o = (si + band) & 1; chb[j] = o ? (dir > 0 ? ')' : '(') : (dir > 0 ? '>' : '<'); cob[j] = E[(((si + band * 2) % 3) + 3) % 3 === 0 ? 2 : wn < 0.36 ? 1 : 0]; } }
+    ctx.fill(); }
+  // waterfalls from the belly down to the sea
+  if (hole) for (let q = q0; q <= q1; q++) { const dx = (q + 0.5) * CW - cx; if (Math.abs(dx) > rxi - 3) continue; const hq = hash(q, k * 7 + 1); if (hq > 0.22 + 0.5 * rising) continue;
+    const yb = wy - hi * Math.sqrt(1 - dx * dx / (rxi * rxi)), ra = Math.floor(yb / CH), rb = Math.floor(wy / CH), sp = 12 + hq * 30;
+    for (let r = ra; r <= rb; r++) { const f = ((r - Math.floor(t * sp + hq * 40)) % 5 + 5) % 5; if (f === 4) continue; put(q, r, f < 2 ? '|' : f === 2 ? ':' : '.', WF[r - ra < 2 ? 2 : sh ? 1 : 0]); } }
+  // churned foam where the body meets the water
+  for (let f = 0; f < 4; f++) { if (f > 1 && !hole) break; const fx = cx + (f % 2 ? 1 : -1) * (f > 1 ? rxi : rx); for (let m = 0; m < 9; m++) { const h1 = hash(m + f * 9, Math.floor(t * 6) + k), h2 = hash(m, f + k); putp(fx + (h2 - 0.5) * (40 + 30 * sh) * (0.6 + rising), wy - h1 * (8 + 16 * rising) * (0.5 + sh), h1 > 0.6 ? '*' : h1 > 0.3 ? 'o' : '~', FOAM[h1 > 0.5 ? 0 : 1]); } }
+}
+
+function lighthouse(t) {
+  const C = COLS, bq = Math.round(LX / CW), br = Math.round(LY / CH);
+  // rock islet
+  ctx.fillStyle = '#080b12'; ctx.beginPath();
+  for (let x = -15; x <= 15; x++) { const hgt = Math.round(5.5 * Math.pow(Math.max(0, 1 - x * x / 240), 0.6) + hash(x, 3) * 1.4); for (let y = 0; y < hgt; y++) { const h = hash(x, y + 9); ctx.rect((bq + x) * CW, (br - y) * CH, CW, CH); put(bq + x, br - y, y === hgt - 1 ? (h < 0.5 ? '^' : '_') : h < 0.3 ? '/' : h < 0.6 ? '#' : ':', ISL[y === hgt - 1 ? 2 : x < 0 && h < 0.5 ? 1 : 0]); } }
+  ctx.fill();
+  // striped tower, gallery, lantern room, roof
+  const tb = br - 6, TH_ = 16; ctx.fillStyle = '#1b1c24'; ctx.beginPath();
+  for (let y = 0; y < TH_; y++) { const w = y < 1 ? 4 : y < 9 ? 3 : 2.5, red = Math.floor(y / 3) % 2 === 1; for (let x = -Math.ceil(w); x <= Math.ceil(w); x++) { if (Math.abs(x) > w + 0.4) continue; ctx.rect((bq + x) * CW, (tb - y) * CH, CW, CH); const edge = Math.abs(x) >= Math.floor(w + 0.4);
+      put(bq + x, tb - y, y === 1 && x === 0 ? 'n' : edge ? (x < 0 ? '[' : ']') : red ? '=' : '#', red ? LH[x <= 0 ? 2 : 3] : LH[x <= 0 ? 0 : 1]); } }
+  for (let x = -4; x <= 4; x++) { ctx.rect((bq + x) * CW, (tb - TH_) * CH, CW, CH); put(bq + x, tb - TH_, x === -4 || x === 4 ? '+' : '=', LH[1]); }
+  ctx.fill();
+  const a = t * 0.85, cs = Math.cos(a), sn = Math.sin(a), lyp = (tb - TH_ - 1.5) * CH + CH, flash = sn > 0 ? Math.pow(Math.max(0, 1 - Math.abs(cs) * 2.2), 2) : 0;
+  for (let y = 1; y <= 2; y++) for (let x = -2; x <= 2; x++) put(bq + x, tb - TH_ - y, Math.abs(x) === 2 ? '|' : '@', Math.abs(x) === 2 ? LH[5] : LH[4]);
+  put(bq - 2, tb - TH_ - 3, '/', LH[1]); put(bq - 1, tb - TH_ - 3, '=', LH[2]); put(bq, tb - TH_ - 3, '^', LH[2]); put(bq + 1, tb - TH_ - 3, '=', LH[3]); put(bq + 2, tb - TH_ - 3, '\\', LH[1]); put(bq, tb - TH_ - 4, '|', LH[1]);
+  // sweeping beam: a wedge whose reach follows the projected rotation, with a flare when it points at us
+  const L = cs * W * 0.6, sp = 14 + Math.abs(L) * 0.11, al = 0.1 + 0.2 * Math.abs(cs), lxp = (bq + 0.5) * CW;
+  let gr = ctx.createLinearGradient(lxp, 0, lxp + L, 0); gr.addColorStop(0, `rgba(255,240,170,${(al * 1.6).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,236,160,0)');
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(lxp, lyp - 5); ctx.lineTo(lxp + L, lyp - sp + L * L / W * 0.05); ctx.lineTo(lxp + L, lyp + sp + L * L / W * 0.05); ctx.lineTo(lxp, lyp + 5); ctx.fill();
+  gr = ctx.createRadialGradient(lxp, lyp, 0, lxp, lyp, 60 + 170 * flash); gr.addColorStop(0, `rgba(255,246,190,${(0.55 + 0.4 * flash).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,220,120,0)'); ctx.fillStyle = gr; ctx.fillRect(lxp - 240, lyp - 240, 480, 480);
+  return lyp;
+}
+
+function head(t, lyp) {
+  const C = COLS, wy = HRY + H * 0.115, bx = W * 0.35, NH = H * 0.385, KH = K * 1.5, sway = 0.28 * Math.sin(t * 0.37), n = 11; let hx = 0, hy = 0, pxp = 0, pyp = 0;
+  boxReset();
+  for (let j = 0; j < n; j++) { const s = j / (n - 1), x = bx + Math.sin(s * 2.5 + 0.2 + sway) * 96 * K * (1 - s * 0.25) + s * s * (120 + 50 * look) * K, y = wy + 30 - s * NH + Math.sin(t * 0.5 + s * 2) * 6 * K * s;
+    if (j) capsule(pxp, pyp, x, y, (94 - 34 * (j - 1) / (n - 1)) * K, (94 - 34 * s) * K, 1); pxp = x; pyp = y; hx = x; hy = y; }
+  // head: turns between scanning the sea and staring down at the lighthouse lantern
+  const tgt = Math.atan2(lyp - hy, LX - hx), ha = tgt * look + (-0.22 + 0.2 * Math.sin(t * 0.53)) * (1 - look), fx = Math.cos(ha), fy = Math.sin(ha), nx = fy, ny = -fx, jaw = 0.35 + 0.3 * Math.sin(t * 0.8);
+  const PX = (f, u) => hx + fx * f * KH + nx * u * KH, PY = (f, u) => hy + fy * f * KH + ny * u * KH;
+  // back frill (fin), horns, skull, snout, lower jaw
+  for (let f = 0; f < 3; f++) { const w = Math.sin(t * 1.6 + f) * 8; px_[0] = PX(-10, 30 - f * 28); py_[0] = PY(-10, 30 - f * 28); px_[1] = PX(-118 + f * 14, 58 - f * 52 + w); py_[1] = PY(-118 + f * 14, 58 - f * 52 + w); px_[2] = PX(-20, -2 - f * 26); py_[2] = PY(-20, -2 - f * 26); poly(3, 2); }
+  capsule(PX(0, 0), PY(0, 0), PX(74, 4), PY(74, 4), 47 * KH, 33 * KH, 1); capsule(PX(64, 6), PY(64, 6), PX(158, -2), PY(158, -2), 31 * KH, 17 * KH, 1);
+  capsule(PX(14, -30), PY(14, -30), PX(140, -30 - jaw * 34), PY(140, -30 - jaw * 34), 17 * KH, 9 * KH, 1);
+  capsule(PX(-6, 34), PY(-6, 34), PX(-70, 84), PY(-70, 84), 13 * KH, 8 * KH, 3); capsule(PX(-70, 84), PY(-70, 84), PX(-150, 104), PY(-150, 104), 8 * KH, 3 * KH, 3);
+  capsule(PX(26, 38), PY(26, 38), PX(-14, 92), PY(-14, 92), 10 * KH, 6 * KH, 3); capsule(PX(-14, 92), PY(-14, 92), PX(-72, 132), PY(-72, 132), 6 * KH, 2.5 * KH, 3);
+  paintMask(2, 'rgba(34,20,66,.95)'); paintMask(1, BODYBG[1]); paintMask(3, '#2c2a26');
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) { const i = r * C + q, id = mask[i]; if (!id) continue;
+    const mu = r > 0 ? mask[i - C] : 0, md = r < ROWS - 1 ? mask[i + C] : 0, ml = q > 0 ? mask[i - 1] : 0, mr = q < C - 1 ? mask[i + 1] : 0, h = hash(q * 0.7, r * 1.3);
+    if (id === 1) { const up = mu !== 1, dn = md !== 1, lf = ml !== 1, rt = mr !== 1, rt3 = rt || mask[i + 2] !== 1 || mask[i + 3] !== 1 || mask[i + 4] !== 1 || mask[i + 5] !== 1 || mask[i + 6] !== 1, dn2 = dn || mask[Math.min(N - 1, i + 2 * C)] !== 1, bel = (rt3 || dn2) && !up && !lf;
+      if (bel) { chb[i] = rt || dn ? (r % 2 ? '=' : '-') : (r % 3 === 0 ? '|' : '='); cob[i] = SB[1][rt || dn ? 4 : 5]; ctx.fillStyle = BELBG[1]; ctx.fillRect(q * CW, r * CH, CW, CH); }
+      else if (up || lf) { chb[i] = up && lf ? '/' : up ? (q % 2 ? '^' : 'n') : '{'; cob[i] = SB[1][3]; if (lf && !ml && r % 2 === 0) { put(q - 1, r, '<', FIN[2]); put(q - 2, r, '-', FIN[1]); } }
+      else { const o = (q + r * 2 + Math.floor(r / 2)) & 1; chb[i] = o ? '(' : '<'; cob[i] = SB[1][(q + r * 3) % 4 === 0 ? 2 : ml === 1 && mask[i - 3] !== 1 ? 2 : h < 0.55 ? 1 : 0]; } }
+    else if (id === 2) { const edge = mu !== 2 || md !== 2 || ml !== 2 || mr !== 2; chb[i] = edge ? (mu !== 2 ? '~' : ml !== 2 ? '(' : 'v') : (q + r) % 3 === 0 ? '/' : ':'; cob[i] = FIN[edge ? 2 : h < 0.5 ? 1 : 0]; }
+    else { const up = mu !== 3, lf = ml !== 3; chb[i] = up ? '=' : lf ? '(' : '#'; cob[i] = HORN[up ? 2 : lf ? 1 : h < 0.5 ? 1 : 0]; } }
+  clearMask();
+  // teeth along the mouth, nostril, glowing eye, water streaming from the chin
+  for (let f = 44; f < 150; f += 6) { putp(PX(f, -12 - (f / 150) * 3), PY(f, -12 - (f / 150) * 3), 'V', TOOTH); if (f % 18 < 9) putp(PX(f + 3, -22 - jaw * 34 * (f / 140)), PY(f + 3, -22 - jaw * 34 * (f / 140)), 'A', TOOTH); }
+  putp(PX(160, 6), PY(160, 6), 'o', SB[1][0]);
+  const ex = PX(58, 22), ey = PY(58, 22), eg = 0.55 + 0.45 * look + 0.1 * Math.sin(t * 3); let gr = ctx.createRadialGradient(ex, ey, 0, ex, ey, 100 * K); gr.addColorStop(0, `rgba(255,220,90,${(0.75 * eg).toFixed(3)})`); gr.addColorStop(0.3, `rgba(255,170,40,${(0.3 * eg).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,150,30,0)'); ctx.fillStyle = gr; ctx.fillRect(ex - 100 * K, ey - 100 * K, 200 * K, 200 * K);
+  const eq = Math.floor(ex / CW), er = Math.floor(ey / CH); put(eq - 2, er, '<', EYE[0]); put(eq - 1, er, '@', EYE[1]); put(eq, er, '0', EYE[1]); put(eq + 1, er, '@', EYE[1]); put(eq + 2, er, '>', EYE[0]); put(eq - 1, er + 1, "'", EYE[0]); put(eq, er + 1, '-', EYE[0]); put(eq + 1, er + 1, "'", EYE[0]); for (let m = -2; m <= 3; m++) put(eq + m, er - 1, m === 3 ? '\\' : '=', SB[1][0]);
+  for (let s = 0; s < 7; s++) { const f = 22 + s * 17, x0 = PX(f, -46 - jaw * 26 * (f / 140)), y0 = PY(f, -46 - jaw * 26 * (f / 140)), q = Math.floor(x0 / CW), ra = Math.floor(y0 / CH), len = 10 + hash(s, 2) * 26, sp = 14 + hash(s, 5) * 12;
+    for (let r = 0; r < len; r++) { const g = ((r - Math.floor(t * sp + s * 3)) % 6 + 6) % 6; if (g > 3) continue; put(q, ra + r, g < 2 ? '|' : ':', WF[r < 2 ? 2 : r > len * 0.6 ? 0 : 1]); } }
+  // foam ring around the neck
+  for (let m = 0; m < 26; m++) { const h1 = hash(m, Math.floor(t * 6)), h2 = hash(m, 4); putp(bx + 20 * K + (h2 - 0.5) * 330 * K, wy + 4 - h1 * 16, h1 > 0.6 ? '*' : h1 > 0.3 ? 'o' : '~', FOAM[h1 > 0.5 ? 0 : 1]); }
+}
+
+function frame(t, dt) {
+  const C = COLS;
+  baseCopy();
+  ctx.clearRect(0, 0, W, H);
+  let gr = ctx.createRadialGradient(moonX, moonY, MRp * 0.5, moonX, moonY, MRp * 5); gr.addColorStop(0, 'rgba(190,210,240,.42)'); gr.addColorStop(0.4, 'rgba(120,150,200,.14)'); gr.addColorStop(1, 'rgba(90,120,180,0)'); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H * 0.7);
+  ctx.fillStyle = 'rgba(210,216,224,.5)'; ctx.beginPath(); ctx.arc(moonX, moonY, MRp, 0, 6.2832); ctx.fill();
+  cloudsM(-4, Math.round(ROWS * 0.3), t, 0.07, 0.027, 0.36, 3); cloudsM(Math.round(ROWS * 0.16), Math.round(ROWS * 0.5), t, -0.1, 0.04, 0.5, 4);
+  // moon path on the water
+  gr = ctx.createLinearGradient(0, HRY, 0, H); gr.addColorStop(0, 'rgba(150,180,210,.22)'); gr.addColorStop(1, 'rgba(120,150,190,0)'); ctx.fillStyle = gr; ctx.fillRect(0, HRY - 30, W, 80);
+  look += ((0.5 + 0.5 * Math.sin(t * 0.21 - 1) > 0.42 ? 1 : 0) - look) * Math.min(1, dt * 0.9);
+
+  wave(0, t);
+  coil(0, W * 0.7, HRY + H * 0.05, 150 * K, 250 * K, 64 * K, t, 0, -1);
+  wave(1, t);
+  const lyp = lighthouse(t);
+  head(t, lyp);
+  wave(2, t);
+  coil(1, W * 0.17, HRY + H * 0.2, 250 * K, 430 * K, 112 * K, t, 1, 1);
+  wave(3, t);
+  coil(2, W * 0.9, HRY + H * 0.3, 290 * K, 340 * K, 132 * K, t, 1, -1);
+  wave(4, t);
+
+  for (const d of drops) { d.y += d.v * dt; d.x -= d.v * 0.34 * dt; if (d.y > H) { d.y = -20; d.x = Math.random() * W * 1.3; }
+    const q = Math.floor(d.x / CW), r = Math.floor(d.y / CH), col = RAIN[d.z > 0.7 ? 2 : d.z > 0.3 ? 1 : 0]; put(q, r, '/', col); if (d.z > 0.3) put(q + 1, r - 1, '/', col); if (d.z > 0.7) put(q + 2, r - 2, "'", col); }
+}
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

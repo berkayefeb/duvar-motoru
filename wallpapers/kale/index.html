@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Fırtınada Kale</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #04040a; }
+  body { background: linear-gradient(180deg, #05050d 0%, #0c0d1e 30%, #15172c 52%, #0c1224 72%, #04060e 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A gothic castle on a sea cliff in a thunderstorm, in ASCII: spired towers with a few lit windows and gate
+// torches, a huge moon sliding behind fast clouds, forked lightning, bats circling the keep, slanting rain,
+// swells bursting against the cliff foot, and a lone rider with a lantern climbing the winding path.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, last = 0;
+const PAL = [], BK = [], GLY = [];
+for (let i = 0; i < 128; i++) GLY.push(String.fromCharCode(i));
+const mix = (a, b, k) => Math.round(a + (b - a) * k);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+// every colour is a triple: normal, lit by lightning (cold; `own` colours ignore it), dimmed (reflections)
+function P(r, g, b, a, own) {
+  PAL.push(`rgba(${r},${g},${b},${a})`);
+  PAL.push(own ? PAL[PAL.length - 1] : `rgba(${mix(r, 215, .45)},${mix(g, 228, .45)},${mix(b, 255, .45)},${Math.min(1, a + .25).toFixed(2)})`);
+  PAL.push(`rgba(${mix(r, 10, .22)},${mix(g, 20, .22)},${mix(b, 40, .22)},${(a * .62).toFixed(2)})`);
+  BK.push([], [], []);
+  return PAL.length - 3;
+}
+const putc = (q, r, code, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = code; cob[i] = col; };
+const put = (q, r, ch, col) => putc(q, r, ch.charCodeAt(0), col);
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+function Pool(n) { this.n = 0; this.a = Array.from({ length: n }, () => ({ x: 0, y: 0, vx: 0, vy: 0, l: 0, k: 0 })); }
+const spawn = (p, x, y, vx, vy, l, k) => { if (p.n >= p.a.length) return; const o = p.a[p.n++]; o.x = x; o.y = y; o.vx = vx; o.vy = vy; o.l = l; o.k = k; };
+const kill = (p, i) => { const o = p.a[i]; p.a[i] = p.a[--p.n]; p.a[p.n] = o; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  init();
+}
+function render(lit, t) {
+  ctx.clearRect(0, 0, W, H);
+  under(lit, t);
+  for (let p = 0; p < BK.length; p++) BK[p].length = 0;
+  for (let i = 0; i < N; i++) { if (chb[i] <= 32) continue; let p = cob[i]; if (lit && p % 3 === 0) p++; BK[p].push(i); }
+  for (let p = 0; p < BK.length; p++) {
+    const b = BK[p], n = b.length; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let j = 0; j < n; j++) { const i = b[j]; ctx.fillText(GLY[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(0);
+  render(scene(t), t);
+}
+
+// lightning: a forked random-walk bolt (stored as q, r, char-code triples) plus a flickering flash counter
+let flash = 0, nextBolt = 2.5, boltX = 0, boltY = 0;
+const bolt = [];
+function grow(x, y, y1, depth) {
+  const drift = (Math.random() - .5) * 1.6;
+  while (y < y1) {
+    const nx = x + drift + (Math.random() - .5) * 2.8, a = Math.round(x), b = Math.round(nx);
+    bolt.push(a, y, b === a ? 124 : b > a ? 92 : 47);
+    if (depth === 0) bolt.push(a + 1, y, b === a ? 124 : b > a ? 92 : 47);
+    for (let k = Math.min(a, b) + 1; k < Math.max(a, b); k++) bolt.push(k, y, 95);
+    x = nx; y++;
+    if (depth < 2 && Math.random() < .1) grow(x, y, y + (y1 - y) * (.25 + Math.random() * .5), depth + 1);
+  }
+}
+function strike(t, xa, xb, ya, yb, gap) {
+  if (flash > 0) flash--;
+  else if (t > nextBolt) {
+    nextBolt = t + gap * (.4 + Math.random() * 1.2); flash = 9 + (Math.random() * 6 | 0); bolt.length = 0;
+    boltX = xa + Math.random() * (xb - xa); boltY = Math.round(ya); grow(boltX, boltY, Math.round(yb), 0);
+  }
+  return flash > 6 || flash === 4 || flash === 3;
+}
+function drawBolt(col) { for (let i = 0; i < bolt.length; i += 3) putc(bolt[i], bolt[i + 1], bolt[i + 2], col); }
+
+// wind-slanted rain streaks at three depths
+let rain;
+function initRain(n) { rain = new Float32Array(n * 3); for (let i = 0; i < n * 3; i += 3) { rain[i] = Math.random() * (COLS + 40); rain[i + 1] = Math.random() * ROWS; rain[i + 2] = Math.random(); } }
+function drawRain(RAIN, slant) {
+  for (let i = 0; i < rain.length; i += 3) {
+    const z = rain[i + 2], sp = 1.3 + z * 1.7;
+    rain[i + 1] += sp; rain[i] -= sp * slant;
+    if (rain[i + 1] >= ROWS) { rain[i + 1] = -Math.random() * 6; rain[i] = Math.random() * (COLS + 40); }
+    if (rain[i] < 0) rain[i] += COLS + 40;
+    const q = Math.floor(rain[i]), r = Math.floor(rain[i + 1]), lv = z < .45 ? 0 : z < .8 ? 1 : 2;
+    putc(q, r, 47, RAIN[lv]);
+    if (lv === 2) putc(Math.floor(rain[i] + slant), r - 1, 47, RAIN[1]);
+  }
+}
+
+// one rolling swell: surface height per column, then a body shaded from bright crest to dark trough, with foam
+function surf(w, q, t) { const a = q * w.k + t * w.w + w.ph; return w.base - w.A * (Math.sin(a) * .62 + Math.sin(a * 2.17 + 1.3) * .2 + Math.sin(a * .43 + w.ph * 2 - t * .2) * .3); }
+function drawWave(w, t, q0, q1, SEA, FOAM) {
+  const tk = Math.floor(t * 7), fade = 3 / (w.A * 1.5 + 2);
+  for (let q = q0; q < q1; q++) {
+    const s = surf(w, q, t), top = Math.floor(s), cr = (w.base - s) / w.A, steep = surf(w, q + 1, t) - s;
+    const r1 = Math.min(ROWS, top + w.d);
+    for (let r = Math.max(0, top); r < r1; r++) {
+      const d = r - top; let ch, col;
+      if (d === 0) {
+        if (cr > .55) { ch = hash(q, tk) > .5 ? 37 : 35; col = FOAM[1]; }
+        else if (cr > .2) { ch = 126; col = FOAM[0]; }
+        else { ch = steep > .3 ? 92 : steep < -.3 ? 47 : 126; col = SEA[Math.min(4, w.lv + 2)]; }
+      } else if (cr > .45 && d < 1.5 + cr * 3 && hash(q * 1.7 + tk, d + w.ph) < .5) { ch = d < 2 ? 42 : hash(q, d) < .5 ? 58 : 39; col = FOAM[0]; }
+      else {
+        const n = Math.sin(q * .31 + d * 1.1 + t * 1.7 + w.ph * 3) + Math.sin(q * .13 - t * .9 + d * .4);
+        ch = n > 1 ? 126 : n > .2 ? 61 : n > -.6 ? 45 : n > -1.3 ? 58 : 46;
+        col = SEA[clamp(Math.round(w.lv + 1.9 + cr * .9 - d * fade + (n > 1.1 ? .8 : 0)), 0, 4)];
+      }
+      const i = r * COLS + q; chb[i] = ch; cob[i] = col;
+    }
+  }
+}
+
+const RAMP = ' .:-=+*#%';
+const CLOUD = [P(44, 48, 74, .45), P(58, 62, 92, .6), P(76, 80, 114, .78), P(100, 104, 142, .9)];
+const CLM = [P(120, 124, 162, .8), P(162, 166, 198, .9), P(206, 210, 232, 1)];
+const MOON = [P(150, 148, 132, 1), P(190, 186, 162, 1), P(226, 222, 190, 1), P(252, 248, 222, 1)];
+const STONE = [P(24, 24, 36, 1), P(46, 46, 64, 1), P(70, 72, 94, 1), P(104, 106, 132, 1)];
+const ROOF = [P(48, 34, 72, 1), P(84, 60, 116, 1)];
+const WIN = P(255, 200, 96, 1, 1), WIN2 = P(255, 146, 54, 1, 1), GATE = P(150, 74, 34, 1, 1);
+const TORCH = [P(255, 96, 32, 1, 1), P(255, 176, 64, 1, 1), P(255, 240, 164, 1, 1)];
+const ROCK = [P(20, 22, 32, 1), P(34, 36, 50, 1), P(52, 56, 72, 1), P(78, 82, 102, 1)];
+const GRASS = P(40, 70, 60, 1), PATH = [P(150, 130, 100, 1), P(204, 180, 134, 1)];
+const SEA = [P(14, 34, 70, .6), P(20, 50, 94, .75), P(30, 72, 122, .85), P(50, 102, 156, .95), P(92, 150, 200, 1)];
+const FOAM = [P(180, 206, 232, .8), P(238, 246, 255, 1)];
+const RAINC = [P(130, 140, 190, .2), P(150, 160, 210, .34), P(185, 195, 235, .5)];
+const BOLT = P(228, 232, 255, 1), BAT = [P(14, 10, 22, 1, 1), P(120, 104, 152, .95)], FLAGC = P(190, 34, 56, 1);
+const HORSE = P(190, 182, 170, 1), CLOAK = P(170, 40, 50, 1), LAMP = P(255, 238, 160, 1, 1);
+
+let sl, gh, sch, sco, cq, cb, mx, my, MR, waves, spray, path, wins, flags, torches, x0c, mask, prevCr = [0, 0], rq = -99, rr = 0;
+const SP = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; sch[r * COLS + q] = ch.charCodeAt(0); sco[r * COLS + q] = col; };
+
+function block(xa, xb, h, base) {
+  for (let y = 0; y < h; y++) for (let x = xa; x <= xb; x++) {
+    const f = (x - xa) / Math.max(1, xb - xa), brick = ((x + ((y >> 1) & 1) * 2) & 3) === 0 ? '|' : (y & 1) ? '_' : hash(x, y) < .22 ? '.' : ' ';
+    SP(cq + x, base - 1 - y, x === xa ? '[' : x === xb ? ']' : brick, STONE[f < .3 ? 3 : f < .72 ? 2 : 1]);
+  }
+}
+function tower(xc, hw, h, roofH) {
+  block(xc - hw, xc + hw, h, cb);
+  for (let x = -hw - 1; x <= hw + 1; x++) { SP(cq + xc + x, cb - 1 - h, '=', STONE[3]); if ((x + hw) % 2 === 1 || !roofH) SP(cq + xc + x, cb - 2 - h, (x + hw) % 2 ? '#' : ' ', STONE[x < 0 ? 3 : 2]); }
+  for (let k = 4; k < h - 3; k += 6) SP(cq + xc, cb - 1 - k, 'I', STONE[0]);
+  if (!roofH) return;
+  for (let y = 0; y < roofH; y++) { const half = Math.round((hw + 1) * (1 - y / roofH)), r = cb - 2 - h - y;
+    for (let x = -half; x <= half; x++) SP(cq + xc + x, r, half === 0 ? 'A' : x === -half ? '/' : x === half ? '\\' : x < 0 ? ':' : '.', ROOF[x <= 0 ? 1 : 0]); }
+  SP(cq + xc, cb - 2 - h - roofH, '|', STONE[3]); SP(cq + xc, cb - 3 - h - roofH, '|', STONE[3]);
+  flags.push(cq + xc, cb - 3 - h - roofH);
+}
+function init() {
+  sl = Math.floor(ROWS * .69); cq = Math.floor(COLS * .72); cb = Math.round(ROWS * .5);
+  mx = Math.floor(COLS * .27); my = Math.floor(ROWS * .27); MR = Math.round(ROWS * .15);
+  x0c = Math.floor(COLS * .36); const x1 = Math.floor(COLS * .47), pt = cb + 5;
+  gh = new Int16Array(COLS); sch = new Uint8Array(N); sco = new Uint16Array(N);
+  for (let q = 0; q < COLS; q++) {
+    const n = Math.sin(q * .9) * .8 + Math.sin(q * .31 + 1) * 1.2 + Math.sin(q * 2.3) * .5;
+    if (q >= cq - 34) gh[q] = cb + Math.round(Math.max(0, q - cq - 34) * .14);
+    else if (q >= x1) gh[q] = Math.round(pt - (q - x1) / (cq - 34 - x1) * (pt - cb) + n * .5);
+    else if (q >= x0c) { const f = (q - x0c) / (x1 - x0c); gh[q] = Math.round(ROWS + 2 - (ROWS + 2 - pt) * Math.pow(f, .28) + n * 1.3 * (1 - f)); }
+    else if (q >= x0c - 9) gh[q] = Math.round(sl + 4 + (x0c - q) * 2.4 + Math.sin(q * 1.3) * 2);
+    else gh[q] = ROWS + 5;
+  }
+  // far headland on the horizon, then the cliff: moonlit strata on the sea face, darker rock inland
+  for (let q = 0; q < COLS; q++) for (let r = Math.max(0, gh[q]); r < ROWS; r++) {
+    const d = r - gh[q], h = hash(q, r), face = q < x1 + 6, crack = hash(q, 77) < .13;
+    let ch, col;
+    if (d === 0) { ch = face && q < x1 ? '/' : h < .4 ? '"' : h < .7 ? ',' : '_'; col = face && q < x1 ? ROCK[3] : GRASS; }
+    else if (Math.floor(r + q * .45) % 5 === 0 && h < .75) { ch = h < .4 ? '_' : '-'; col = ROCK[face ? 3 : 2]; }
+    else if (crack && h < .7) { ch = '|'; col = ROCK[0]; }
+    else { ch = h < .08 ? "/" : h < .16 ? "\\" : h < .34 ? ":" : h < .56 ? "." : h < .6 ? "'" : " "; col = ROCK[face ? (d < 4 ? 3 : d < 10 ? 2 : 1) : d > 16 ? (h > .5 ? 1 : 0) : (h > .5 ? 2 : 1)]; }
+    SP(q, r, ch, col);
+  }
+  // graveyard crosses and a dead tree on the cliff edge
+  for (const f of [.50, .515, .535]) { const q = Math.floor(COLS * f); SP(q, gh[q] - 1, '|', STONE[2]); SP(q, gh[q] - 2, '+', STONE[3]); }
+  { const q = x1 + 2, b = gh[q]; for (let y = 1; y <= 6; y++) SP(q, b - y, y > 4 ? 'Y' : '|', ROCK[1]);
+    for (const [x, y, ch] of [[-1, 4, '\\'], [-2, 5, '\\'], [-3, 6, '_'], [1, 3, '/'], [2, 4, '/'], [3, 5, '_'], [-1, 7, '\\'], [1, 7, '/'], [2, 8, '/'], [-2, 8, '~']]) SP(q + x, b - y, ch, ROCK[1]); }
+  // castle, back to front
+  wins = []; flags = []; torches = [];
+  tower(10, 4, 26, 7); tower(21, 3, 22, 6); block(4, 25, 19, cb);
+  for (let x = 4; x <= 25; x++) { SP(cq + x, cb - 20, '=', STONE[3]); if ((x & 1) === 0) SP(cq + x, cb - 21, '#', STONE[2]); }
+  tower(-17, 3, 12, 5);
+  block(-30, 30, 9, cb); for (let x = -30; x <= 30; x++) { SP(cq + x, cb - 10, '=', STONE[3]); if (x % 3) SP(cq + x, cb - 11, '#', STONE[x < 0 ? 3 : 2]); }
+  tower(-28, 4, 15, 6); tower(29, 4, 14, 6);
+  tower(-4, 6, 12, 0);
+  for (let y = 0; y < 7; y++) for (let x = -7; x <= -1; x++) if (y < 5 || Math.abs(x + 4) <= 6 - y) SP(cq + x, cb - 1 - y, (x + y) & 1 ? '#' : '+', GATE);
+  wins.push(cq + 10, cb - 22, cq + 10, cb - 14, cq + 16, cb - 13, cq + 21, cb - 18, cq - 28, cb - 11, cq + 7, cb - 6, cq + 29, cb - 9, cq - 17, cb - 9);
+  torches.push(cq - 9, cb - 6, cq + 1, cb - 6);
+  // winding path (Catmull-Rom through switchbacks) from the foot of the hill to the gate
+  const pts = [[.585, 1.1], [.56, 1.02], [.52, .9], [.7, .8], [.58, .71], [.74, .63], [.63, .56], [.70, .505], [.70, .47]];
+  path = [];
+  for (let s = 1; s < pts.length - 2; s++) for (let u = 0; u < 1; u += .012) {
+    const a = pts[s - 1], b = pts[s], c2 = pts[s + 1], d = pts[s + 2], u2 = u * u, u3 = u2 * u;
+    const f = k => .5 * (2 * b[k] + (c2[k] - a[k]) * u + (2 * a[k] - 5 * b[k] + 4 * c2[k] - d[k]) * u2 + (3 * b[k] - a[k] - 3 * c2[k] + d[k]) * u3);
+    path.push(f(0) * COLS, f(1) * ROWS);
+  }
+  for (let i = 0; i < path.length; i += 2) { const q = Math.round(path[i]), r = Math.round(path[i + 1]), wd = r > ROWS * .72 ? 4 : 3;
+    if (r <= gh[clamp(q, 0, COLS - 1)]) continue;
+    for (let k = 0; k < wd; k++) SP(q + k, r, hash(q + k, r) < .4 ? "=" : hash(q, r + k) < .6 ? ":" : ".", PATH[hash(q + k, r) < .35 ? 1 : 0]); }
+  // solid silhouette of everything static, painted under the characters
+  mask = document.createElement('canvas'); mask.width = W; mask.height = H;
+  const m = mask.getContext('2d'); m.fillStyle = '#07080f';
+  for (let i = 0; i < N; i++) if (sch[i]) m.fillRect((i % COLS) * CW, ((i / COLS) | 0) * CH, CW, CH);
+  for (let q = 0; q < x0c - 4; q++) { const h = Math.round(2.5 + Math.sin(q * .09 + 2) * 1.6 + Math.sin(q * .37) * .6); for (let r = sl - h; r <= sl; r++) SP(q, r, r === sl - h ? "^" : hash(q, r) < .4 ? ":" : ".", ROCK[r === sl - h ? 2 : 1]); }
+  waves = [];
+  for (let i = 0; i < 6; i++) { const p = (i + 1) / 6; waves.push({ base: sl + 1 + Math.pow(p, 1.2) * (ROWS - sl + 1), A: .5 + p * 3, k: .1 / (.3 + p), w: -(.9 + p * .6), ph: i * 2.1, lv: i < 2 ? 0 : i < 4 ? 1 : 2, d: ROWS }); }
+  for (let i = 0; i < 5; i++) waves[i].d = Math.ceil(waves[i + 1].base - waves[i].base + waves[i + 1].A + waves[i].A + 3);
+  spray = new Pool(260); initRain(520);
+}
+function bat(x, y, ph, t) {
+  const q = Math.round(x), r = Math.round(y), f = Math.floor(t * 9 + ph) & 3, on = Math.hypot(q - mx, (r - my) * ASP) < MR * ASP - 1, col = BAT[on ? 0 : 1];
+  put(q - 1, r, f === 0 ? '^' : f === 2 ? '\\' : '-', col); put(q, r, 'v', col); put(q + 1, r, f === 0 ? '^' : f === 2 ? '/' : '-', col);
+}
+
+function scene(t) {
+  const lit = strike(t, COLS * .42, COLS * .98, 1, cb - 6, 7), R = MR * ASP;
+  // the moon: a big cratered disc
+  for (let y = -MR; y <= MR; y++) for (let x = -Math.ceil(R); x <= R; x++) {
+    const d = Math.hypot(x, y * ASP) / R; if (d > 1) continue;
+    const n = Math.sin(x * .33 + 1) * Math.sin(y * .6 + 2) + Math.sin(x * .15 - y * .25) * .6 + Math.sin(x * .8 + y * 1.1) * .2;
+    const lv = clamp((n > .45 ? 1 : n > -.25 ? 2 : 3) - (d > .9 ? 1 : 0), 0, 3);
+    put(mx + x, my + y, lv === 3 ? '@' : lv === 2 ? '#' : lv === 1 ? '%' : '*', MOON[lv]);
+  }
+  // fast clouds: thick parts hide the moon, thin parts glow silver around it
+  const cr = Math.floor(ROWS * .56);
+  for (let r = 0; r < cr; r++) {
+    const fall = 1 - r / cr, w2 = Math.sin(r * .17 - t * .1) * 1.8, my2 = (r - my) * ASP;
+    for (let q = 0; q < COLS; q++) {
+      const b = Math.sin(q * .034 + t * .5 + w2) * .6 + Math.sin(q * .013 + r * .2 + t * .21) * .55 + Math.sin(q * .13 + r * .37 + t * .9) * .22 + fall * .7 - .42;
+      if (b < .05) continue;
+      const md = Math.sqrt((q - mx) * (q - mx) + my2 * my2) / R, i = r * COLS + q;
+      if (md < 1 && b < .42) continue;
+      const lvl = Math.min(3, Math.floor(b * 3));
+      chb[i] = RAMP.charCodeAt(Math.min(8, 1 + Math.floor(b * 5)));
+      cob[i] = md < 1.15 ? CLM[Math.max(0, 2 - lvl)] : md < 1.9 ? CLM[Math.max(0, 1 - (lvl >> 1))] : CLOUD[lvl];
+    }
+  }
+  if (flash > 2) drawBolt(BOLT);
+  // sea with a glittering moon path, then cliff and castle on top
+  for (let i = 0; i < 6; i++) drawWave(waves[i], t, 0, Math.min(COLS, x0c + 14), SEA, FOAM);
+  const tk = Math.floor(t * 5);
+  for (let r = sl + 1; r < ROWS; r++) { const hw = 4 + (r - sl) * .9; for (let q = Math.floor(mx - hw); q <= mx + hw; q++) if (hash(q + tk * 7, r) < .3 * (1 - Math.abs(q - mx) / (hw + 1))) put(q, r, hash(q, r + tk) < .5 ? '~' : '=', MOON[hash(r, q + tk) < .4 ? 3 : 2]); }
+  for (let i = 0; i < N; i++) if (sch[i]) { chb[i] = sch[i]; cob[i] = sco[i]; }
+  // lit windows, torches, pennants
+  for (let i = 0; i < wins.length; i += 2) { const col = hash(i, Math.floor(t * 3)) < .12 ? WIN2 : WIN; put(wins[i], wins[i + 1], '#', col); put(wins[i], wins[i + 1] - 1, 'A', col); }
+  for (let i = 0; i < torches.length; i += 2) { const k = hash(i + 1, Math.floor(t * 12)), q = torches[i], r = torches[i + 1];
+    put(q, r + 1, '|', STONE[0]); put(q, r, k < .5 ? '*' : '#', TORCH[1]); put(q, r - 1, k < .33 ? '^' : k < .66 ? "'" : ',', TORCH[2]); if (k > .6) put(q + (k > .8 ? -1 : 1), r - 2, '.', TORCH[0]); }
+  for (let i = 0; i < flags.length; i += 2) for (let k = 1; k <= 4; k++) put(flags[i] - k, flags[i + 1] + Math.round(Math.sin(k * 1.1 - t * 9 + i) * .6 * k / 4), k & 1 ? '~' : '=', FLAGC);
+  // the rider: a pale horse, a red cloak and a lantern, climbing the path again and again
+  { const u = (t / 80 + .28) % 1, n = path.length / 2, k = Math.min(n - 2, Math.floor(u * n)) * 2;
+    const q = Math.round(path[k]), r = Math.round(path[k + 1]), dir = path[Math.min(path.length - 2, k + 24)] >= path[k] ? 1 : -1, leg = Math.floor(t * 5) & 1;
+    rq = q + dir * 4; rr = r - 3;
+    if (u < .97) {
+      put(q - dir * 2, r - 1, '~', HORSE); put(q - dir, r - 1, 'H', HORSE); put(q, r - 1, 'H', CLOAK); put(q + dir, r - 1, dir > 0 ? '/' : '\\', HORSE); put(q + dir * 2, r - 2, dir > 0 ? "'" : '`', HORSE); put(q + dir * 2, r - 1, '"', HORSE);
+      put(q, r - 2, '&', CLOAK); put(q, r - 3, 'o', HORSE); put(q + dir, r - 3, '-', HORSE); put(q + dir * 2, r - 3, '-', HORSE); put(q + dir * 3, r - 3, dir > 0 ? ',' : '.', HORSE);
+      put(q - dir, r, leg ? '/' : '|', HORSE); put(q + dir, r, leg ? '\\' : '|', HORSE); put(q - dir * 2, r, leg ? ' ' : '/', HORSE); put(q + dir * 2, r, leg ? ' ' : '\\', HORSE);
+      put(rq, rr, '@', LAMP); put(rq, rr + 1, "'", TORCH[1]);
+      for (let y = -2; y <= 2; y++) for (let x = -4; x <= 4; x++) if ((x || y) && hash(x + Math.floor(t * 8), y) < .22) put(rq + x, rr + y, '.', TORCH[1]);
+    } else rq = -99;
+  }
+  // bats: a colony wheeling round the tall tower, a few stragglers crossing the moon
+  for (let i = 0; i < 11; i++) { const a = t * (.5 + (i % 4) * .17) * (i & 1 ? 1 : -1) + i * 1.7; bat(cq + 10 + Math.cos(a) * (12 + i * 2.6), cb - 27 + Math.sin(a * 1.3 + i) * (3 + i % 4) + Math.sin(a * 2.3) * 1.5, i * 1.3, t); }
+  for (let i = 0; i < 5; i++) { const x = ((t * (7 + i) + i * 53) % (COLS * .8)) - 10; bat(x, my - 6 + i * 3 + Math.sin(t * 1.4 + i * 2) * 3, i * 2.1, t); }
+  // swells bursting on the cliff foot
+  for (let k = 0; k < 2; k++) { const w = waves[2 + k * 2], fq = x0c - 3 + k * 5, s = surf(w, fq, t), c2 = (w.base - s) / w.A;
+    if (c2 > .5 && prevCr[k] <= .5) for (let i = 0; i < 34; i++) spawn(spray, fq + Math.random() * 6, s, -(Math.random() * 1.4) + .5, -(.8 + Math.random() * 2.6), 12 + Math.random() * 14, 0);
+    prevCr[k] = c2;
+    for (let x = -4; x < 6; x++) if (hash(x + tk, k) < .6) put(fq + x, Math.round(s) + (x & 1), hash(x, tk) < .5 ? '%' : '*', FOAM[1]); }
+  for (let i = spray.n - 1; i >= 0; i--) { const o = spray.a[i]; o.x += o.vx; o.y += o.vy; o.vy += .12;
+    if (--o.l <= 0) { kill(spray, i); continue; }
+    put(Math.round(o.x), Math.round(o.y), o.l > 12 ? '*' : o.l > 6 ? "'" : '.', FOAM[o.l > 8 ? 1 : 0]); }
+  drawRain(RAINC, .4);
+  return lit;
+}
+function halo(x, y, R, col, a) { const gr = ctx.createRadialGradient(x, y, 0, x, y, R); gr.addColorStop(0, `rgba(${col},${a})`); gr.addColorStop(1, `rgba(${col},0)`); ctx.fillStyle = gr; ctx.fillRect(x - R, y - R, R * 2, R * 2); }
+function under(lit, t) {
+  if (lit) { ctx.fillStyle = 'rgba(175,185,240,.13)'; ctx.fillRect(0, 0, W, H); }
+  halo(mx * CW, my * CH, MR * CH * 2.6, '200,205,255', .26);
+  ctx.drawImage(mask, 0, 0);
+  for (let i = 0; i < torches.length; i += 2) halo(torches[i] * CW + 3, torches[i + 1] * CH, 70 + Math.sin(t * 11 + i) * 6, '255,150,60', .4);
+  if (rq > -50) halo(rq * CW + 3, rr * CH + 5, 60, '255,190,90', .45);
+}
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

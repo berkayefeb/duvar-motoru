@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Sakura Yolu</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #140a22; }
+  body { background: radial-gradient(ellipse 46% 60% at 50% 46%, #f08a9a 0%, #b4507e 22%, #5c2a66 48%, #2a1440 72%, #130920 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.45); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="bg"></canvas>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Sakura path at dusk, in ASCII: a paved stone path runs through a tunnel of blossoming cherry trees
+// (seven depth layers, misty pink far away, deep magenta up close) toward a five-storey pagoda under a
+// pale moon. Paper lanterns glow along the path, fog drifts at the far end, a kimono-clad couple walks
+// toward the pagoda under one red paper umbrella, and gusts drive a storm of petals that curls around moving whirls.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, order, cnt, T = 0;
+const PAL = [], CHS = [];
+for (let i = 0; i < 128; i++) CHS.push(String.fromCharCode(i));
+// every colour is a pair: itself, and a dimmer tinted copy (index + 1) used for water reflections
+let RF = [0.8, 0.8, 0.9, 30, 0.42];
+const pal = (r, g, b, a = 1) => { PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`, `rgba(${r * RF[0] | 0},${g * RF[1] | 0},${Math.min(255, b * RF[2] + RF[3]) | 0},${(a * RF[4]).toFixed(3)})`); return PAL.length - 2; };
+// multi-stop colour ramp -> n palette indices
+const ramp = (st, n) => { const o = []; for (let i = 0; i < n; i++) { const f = (n > 1 ? i / (n - 1) : 0) * (st.length - 1), k = Math.min(st.length - 2, Math.floor(f)), u = f - k, a = st[k], b = st[k + 1], a3 = a[3] === undefined ? 1 : a[3], b3 = b[3] === undefined ? 1 : b[3];
+  o.push(pal(a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, +(a3 + (b3 - a3) * u).toFixed(3))); } return o; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const noise = (x, y) => { const xi = Math.floor(x), yi = Math.floor(y), fx = x - xi, fy = y - yi, u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+  const a = hash(xi, yi), b = hash(xi + 1, yi), d = hash(xi, yi + 1), e = hash(xi + 1, yi + 1); return a + (b - a) * u + (d - a) * v + (a - b - d + e) * u * v; };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+// RM = reflection mode: objects standing in water are drawn a second time flipped below row RB
+let RM = 0, RB = 0, RS = 0.8;
+const put = (q, r, ch, col) => {
+  if (RM) { const d = RB - r; if (d < 0) return; r = RB + 1 + d * RS; q += Math.sin(r * 0.9 + T * 1.4) * (0.35 + d * 0.07); col |= 1; }
+  q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let x = 0; x < s.length; x++) if (s[x] !== ' ') put(q + x, r, s[x], col); };
+// sprite: rows of text, colour looked up per character
+const sprite = (q, r, rows, cmap, def) => { for (let y = 0; y < rows.length; y++) { const s = rows[y]; for (let x = 0; x < s.length; x++) { const ch = s[x]; if (ch !== ' ') put(q + x, r + y, ch, cmap[ch] === undefined ? def : cmap[ch]); } } };
+// thick poly-line stroke: pts = [[x, y, halfWidth], ...]
+const stroke = (pts, fn) => { for (let k = 0; k < pts.length - 1; k++) { const [x0, y0, w0] = pts[k], [x1, y1, w1] = pts[k + 1], n = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0)) * 1.5) || 1;
+  for (let s = 0; s <= n; s++) { const f = s / n, x = x0 + (x1 - x0) * f, y = y0 + (y1 - y0) * f, w = w0 + (w1 - w0) * f; for (let dx = -w; dx <= w; dx += 1) fn(Math.round(x + dx), Math.round(y), dx, w); } } };
+// textured gradient sky with drifting streak clouds
+function skyFill(r0, r1, SKY, CLD, dens, cs, q0, q1) {
+  q0 = Math.max(0, Math.floor(q0 === undefined ? 0 : q0)); q1 = Math.min(COLS, Math.ceil(q1 === undefined ? COLS : q1));
+  for (let r = Math.max(0, r0); r < r1; r++) { const f = (r - r0) / (r1 - r0), ci = Math.min(SKY.length - 1, f * SKY.length | 0), row = r * COLS;
+    for (let q = q0; q < q1; q++) {
+      const n = noise(q * 0.028 + T * cs, r * 0.24) * 0.62 + noise(q * 0.085 - T * cs * 2, r * 0.55 + 7) * 0.38;
+      if (n > 0.62) { chb[row + q] = n > 0.73 ? 61 : n > 0.67 ? 126 : 45; cob[row + q] = CLD[ci]; }
+      else { const h = hash(q, r); if (h < dens) { chb[row + q] = h < dens * 0.5 ? 46 : h < dens * 0.8 ? 45 : 58; cob[row + q] = SKY[ci]; } }
+    } }
+}
+// mirror everything above the waterline wl into the water below it, with a ripple wobble
+function mirror(wl, squash, mask) {
+  const tt = Math.floor(T * 2);
+  for (let r = wl + 1; r < ROWS; r++) {
+    const src = wl - 1 - Math.floor((r - wl - 1) * squash); if (src < 0) break;
+    const amp = 0.3 + (r - wl) * 0.045;
+    for (let q = 0; q < COLS; q++) {
+      if (mask && !mask(q, r)) continue;
+      const sh = Math.round(Math.sin(r * 0.9 + T * 1.2 + q * 0.02) * amp), s = src * COLS + clamp(q + sh, 0, COLS - 1);
+      if (!chb[s]) continue;
+      const i = r * COLS + q; chb[i] = (r * 3 + q + tt) % 11 === 0 ? 126 : chb[s]; cob[i] = cob[s] | 1;
+    }
+  }
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Uint8Array(COLS * ROWS); cob = new Uint16Array(COLS * ROWS); order = new Int32Array(COLS * ROWS); cnt = new Int32Array(PAL.length + 1);
+  init();
+}
+// draw the buffers bucketed by colour (counting sort, no per-frame allocation), then the bloom copy
+function render() {
+  const n = chb.length, np = PAL.length; cnt.fill(0);
+  for (let i = 0; i < n; i++) if (chb[i] > 32) cnt[cob[i] + 1]++;
+  for (let p = 0; p < np; p++) cnt[p + 1] += cnt[p];
+  for (let i = 0; i < n; i++) if (chb[i] > 32) order[cnt[cob[i]]++] = i;
+  ctx.clearRect(0, 0, W, H);
+  let k = 0;
+  for (let p = 0; p < np; p++) { const end = cnt[p]; if (end === k) continue; ctx.fillStyle = PAL[p];
+    for (; k < end; k++) { const i = order[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, (i / COLS | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; T = now / 1000; chb.fill(0); draw(T); render();
+}
+addEventListener('resize', resize);
+// blossom mass from overlapping blobs -> pushes shaded cells into out = {Q, R, C, K, F}; (lx, ly) = light direction
+function canopyCells(blobs, lx, ly, RAMP, salt, out, grain) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; grain = grain || 1;
+  for (const b of blobs) { x0 = Math.min(x0, b.x - b.rx); x1 = Math.max(x1, b.x + b.rx); y0 = Math.min(y0, b.y - b.ry); y1 = Math.max(y1, b.y + b.ry); }
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2, sx = (x1 - x0) / 2 + 1, sy = (y1 - y0) / 2 + 1, n1 = RAMP.length;
+  for (let r = Math.max(0, Math.floor(y0)); r <= Math.min(ROWS - 1, y1); r++) for (let q = Math.max(0, Math.floor(x0)); q <= Math.min(COLS - 1, x1); q++) {
+    let f = 0, top = 0;
+    for (const b of blobs) { const dx = (q - b.x) / b.rx, dy = (r - b.y) / b.ry, v = 1 - dx * dx - dy * dy; if (v > 0) { f += v; top = Math.max(top, v * (b.y - r > 0 ? 1 : 0.3)); } }
+    const n = hash(q * 0.7 + salt * 13, r * 1.3);
+    if (f < 0.25 + n * 0.25) continue;
+    const hole = Math.sin(q * 0.33 * grain + r * 0.2 + Math.sin(r * 0.3) * 2) * Math.sin(r * 0.6 * grain - q * 0.11) + (hash(q >> 1, r + salt) - 0.5) * 0.5, shade = hole > 0.4;
+    if (shade && n > 0.66) continue;
+    const light = f * 0.15 + top * 0.45 + lx * (q - mx) / sx * 0.2 + ly * (r - my) / sy * 0.2 + n * 0.32 - 0.08 - (shade ? 0.5 : 0);
+    out.Q.push(q); out.R.push(r); out.C.push(RAMP[clamp(Math.floor(light * n1), 0, n1 - 1)]);
+    out.K.push((n < 0.2 ? '@' : n < 0.4 ? '&' : n < 0.6 ? '%' : n < 0.8 ? '*' : 'o').charCodeAt(0)); out.F.push((f < 0.6 ? 1 : 0) | (n > 0.965 ? 2 : 0));
+  }
+}
+const SKY = ramp([[52, 28, 96, .85], [108, 48, 130, .9], [186, 78, 146, .9], [244, 132, 154, .95], [255, 188, 160, 1]], 10);
+const CLD = ramp([[136, 78, 162, .9], [226, 112, 172, 1], [255, 168, 172, 1], [255, 208, 178, 1]], 10);
+const MOON = ramp([[255, 196, 214, .75], [255, 244, 238, 1]], 4), HALO = pal(255, 190, 215, .3), STAR = pal(255, 225, 240, .7);
+const FARH = pal(126, 72, 146, .9), FARH2 = pal(96, 54, 124, 1);
+const LAYERS = 7, SH = 6, SCL = [0.2, 0.27, 0.36, 0.48, 0.64, 0.85, 1.15];
+const SAKB = [[98, 14, 72], [170, 28, 106], [234, 54, 140], [255, 102, 172], [255, 160, 208], [255, 224, 240]], FOG = [226, 142, 190];
+const SAK = [], BARK = [];
+for (let l = 0; l < LAYERS; l++) { const m = 0.52 * Math.pow(1 - l / (LAYERS - 1), 1.3), mx = cc => pal(cc[0] + (FOG[0] - cc[0]) * m, cc[1] + (FOG[1] - cc[1]) * m, cc[2] + (FOG[2] - cc[2]) * m, 1);
+  SAK.push(SAKB.map(mx)); BARK.push([[62, 30, 52], [150, 86, 104]].map(mx)); }
+const ROOF = pal(74, 44, 96), ROOFL = pal(244, 132, 172), WALL = pal(214, 56, 56), WALLD = pal(132, 34, 54), WIN = [pal(255, 176, 84), pal(255, 232, 150)], SPIRE = pal(255, 208, 136);
+const STONE = ramp([[88, 60, 108], [156, 116, 160], [228, 190, 216]], 5), WARM = ramp([[214, 120, 84], [255, 220, 150]], 3);
+const GRASS = [pal(50, 44, 70), pal(84, 70, 96)], CARPET = [pal(176, 70, 124, .95), pal(244, 130, 180), pal(255, 205, 228)];
+const LANT = [pal(206, 44, 48), pal(255, 112, 58), pal(255, 190, 92), pal(255, 240, 184)], POST = pal(86, 52, 70), GLOW = pal(255, 170, 96, .7);
+const FOGC = [pal(226, 164, 204, .4), pal(244, 192, 220, .55), pal(255, 222, 236, .7)];
+const KW = ramp([[150, 96, 150], [226, 170, 200], [255, 232, 232]], 4), KM = ramp([[40, 36, 96], [66, 70, 146], [124, 136, 208]], 4);
+const OBIW = pal(226, 48, 62), OBIG = pal(255, 206, 120), OBIM = pal(150, 150, 176), SKIN = pal(244, 206, 196), HAIR = pal(40, 22, 44), HAIRL = pal(104, 66, 104);
+const UMB = ramp([[136, 22, 48], [216, 42, 58], [255, 112, 98]], 4), UMBR = pal(255, 200, 156), POLE = pal(128, 84, 74), TABI = pal(250, 240, 240), FLW = pal(255, 130, 176);
+const PET = [pal(196, 86, 148, .85), pal(255, 138, 190), pal(255, 190, 221), pal(255, 236, 246)];
+
+let cx, hr, lq, lr, lc, lk, lf, lstart, gi, gk, gc, gn, props, petals, vort, cpi, cpk, cpc;
+const gy = s => hr + (ROWS - hr) * s, pathW = s => COLS * 0.3 * s + 2.5;
+
+// the couple under one paper umbrella, seen from behind as they walk toward the pagoda: built once from simple
+// solids (dome with ribs, heads, shoulders, hanging sleeves, obi, long robes) with a painted backing so they read solid
+const bgc = document.getElementById('bg'), bctx = bgc.getContext('2d');
+const URGB = ['rgb(70,10,28)', 'rgb(112,18,34)', 'rgb(152,30,40)', 'rgb(184,52,50)'], WRGB = ['rgb(104,64,106)', 'rgb(138,96,128)', 'rgb(170,128,146)', 'rgb(198,160,168)'], MRGB = ['rgb(16,14,44)', 'rgb(24,26,66)', 'rgb(36,40,92)', 'rgb(52,58,118)'];
+function buildCouple() {
+  bgc.width = W * DPR; bgc.height = H * DPR; bctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const P = Math.max(14, Math.round(ROWS * 0.245)), X0 = Math.round(cx - COLS * 0.085), base = Math.round(gy(0.72)), ar = CW / CH;
+  const Q = [], R = [], K = [], C = [];
+  const cell = (dq, dr, ch, col, rgb) => { const q = X0 + dq, r = base + dr; if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; Q.push(r * COLS + q); K.push(ch.charCodeAt(0)); C.push(col); bctx.fillStyle = rgb; bctx.fillRect(q * CW, r * CH, CW, CH); };
+  const a = 0.5 * P, b = 0.36 * P, Yr = 1.1 * P, wq = Math.ceil(a / ar) + 1;
+  bctx.fillStyle = 'rgba(22,8,32,.55)'; bctx.fillRect((X0 - wq + 3) * CW, (base + 1) * CH, (wq * 2 - 5) * CW, CH);   // soft shadow on the paving
+  for (let dr = -Math.ceil(1.56 * P); dr <= 0; dr++) for (let dq = -wq; dq <= wq; dq++) {
+    const X = dq * ar, Y = -dr;
+    if (Y >= Yr) {   // umbrella dome
+      const ex = X / a, ey = (Y - Yr) / b, d = ex * ex + ey * ey;
+      if (d <= 1) { const th = Math.atan2(ex, ey + 0.3), rib = Math.abs(Math.sin(th * 4.2)) < 0.15, low = ey < 1.2 / b, lv = clamp(Math.floor(1.5 + ex * 1.4 + ey * 0.9 + (rib ? 0.6 : 0)), 0, 3);
+        cell(dq, dr, low ? (rib ? 'V' : 'v') : rib ? (Math.abs(th) < 0.2 ? '|' : th > 0 ? '\\' : '/') : d > 0.8 ? '=' : '%', rib || low ? UMBR : UMB[lv], URGB[lv]); }
+      else if (dq === 0 && Y - Yr < b + 1.6) cell(dq, dr, 'A', UMBR, 'rgb(90,44,40)');
+      continue; }
+    let hit = 0;
+    for (let p = 0; p < 2 && !hit; p++) {
+      const wom = p === 0, Hh = wom ? P * 0.92 : P, x = (X - (wom ? -0.2 : 0.2) * P) / Hh, y = Y / Hh, axn = Math.abs(x), RA = wom ? KW : KM, UR = wom ? WRGB : MRGB;
+      if (y > 1.06) continue;
+      const hx = x / 0.082, hy = (y - 0.895) / 0.09;
+      if (hx * hx + hy * hy <= 1) { cell(dq, dr, hx < -0.35 ? '(' : hx > 0.35 ? ')' : '@', hx > 0.2 ? HAIRL : HAIR, 'rgb(24,12,28)'); hit = 1; }
+      else if (wom && Math.hypot(x / 0.046, (y - 1.0) / 0.045) <= 1) { cell(dq, dr, x > 0.012 ? '*' : 'o', x > 0.012 ? OBIG : HAIR, 'rgb(24,12,28)'); hit = 1; }
+      else if (y >= 0.79 && y < 0.835 && axn < 0.04) { cell(dq, dr, '|', SKIN, 'rgb(150,110,110)'); hit = 1; }
+      else if (y < 0.04) { if (axn < 0.09) { cell(dq, dr, '=', TABI, 'rgb(120,104,120)'); hit = 1; } }
+      else if (y < 0.8) {
+        const ob0 = wom ? 0.5 : 0.52, ob1 = wom ? 0.64 : 0.59;
+        const wb = y < ob0 ? 0.108 + 0.024 * Math.pow(1 - y / ob0, 2) : y < 0.74 ? 0.125 : 0.125 * Math.sqrt(Math.max(0, 1 - Math.pow((y - 0.74) / 0.066, 2)));
+        const ws = y > 0.4 && y < 0.77 ? 0.19 - (y < 0.46 ? (0.46 - y) * 0.7 : 0) - (y > 0.7 ? (y - 0.7) * 0.6 : 0) : 0;   // hanging sleeves
+        const w = Math.max(wb, ws); if (axn > w) continue;
+        const s = x / w, sleeve = axn > wb, obi = !sleeve && y >= ob0 && y < ob1, h = hash(dq * 3.1 + p, dr * 1.7);
+        const lv = clamp(Math.floor(1.3 + s * 1.1 + (Math.abs(s) > 0.75 ? 0.9 : 0) + (sleeve ? 0.4 : 0) + (h - 0.5) * 0.7), 0, 3);
+        if (obi) { const bow = wom && axn < 0.075 && y > 0.52; cell(dq, dr, bow ? '#' : '=', wom ? (bow ? OBIG : OBIW) : OBIM, wom ? (bow ? 'rgb(150,110,50)' : 'rgb(120,20,34)') : 'rgb(70,70,92)'); }
+        else { const fl = wom && h > 0.87 && Math.abs(s) < 0.75;
+          cell(dq, dr, Math.abs(s) > 0.78 ? (s < 0 ? '(' : ')') : !sleeve && axn < 0.018 && y < ob0 ? '|' : sleeve && axn - wb < 0.03 ? (x < 0 ? ')' : '(') : fl ? '*' : wom ? 'W' : h < 0.5 ? 'H' : '#', fl ? FLW : RA[lv], UR[lv]); }
+        hit = 1; }
+    }
+    if (!hit && dq === 0 && Y > 0.6 * P) cell(dq, dr, '|', POLE, 'rgb(60,36,36)');
+  }
+  cpi = Int32Array.from(Q); cpk = Uint8Array.from(K); cpc = Uint16Array.from(C);
+}
+
+function init() {
+  cx = COLS * 0.5; hr = Math.floor(ROWS * 0.57); seed = 11;
+  // --- trees: per depth layer a trunk and a canopy made of overlapping blobs, on both sides of the path
+  const Q = [], R = [], C = [], K = [], F = []; lstart = [];
+  for (let l = 0; l < LAYERS; l++) {
+    lstart.push(Q.length); const s = SCL[l];
+    for (const side of [-1, 1]) {
+      const tx = cx + side * COLS * (0.5 * s + 0.035), by = gy(s * 0.97), ccx = tx - side * COLS * 0.07 * s, ccy = hr - ROWS * 0.4 * s, RX = COLS * 0.215 * s, RY = ROWS * 0.3 * s, blobs = [];
+      for (let k = 0; k < 10; k++) { const a = rnd() * 6.3, d = Math.sqrt(rnd()); blobs.push({ x: ccx + Math.cos(a) * d * RX * 0.85, y: ccy + Math.sin(a) * d * RY * 0.75, rx: RX * (0.3 + rnd() * 0.25), ry: RY * (0.32 + rnd() * 0.25) }); }
+      blobs.push({ x: ccx, y: ccy, rx: RX * 0.65, ry: RY * 0.6 });
+      if (l === LAYERS - 1) for (let k = 0; k < 4; k++) blobs.push({ x: cx + side * COLS * (0.25 - 0.045 * k), y: ROWS * (0.035 + 0.012 * k + rnd() * 0.02), rx: COLS * 0.05, ry: ROWS * 0.04 });
+      const mid = [tx - side * COLS * 0.02 * s, by - (by - ccy) * 0.5];
+      const bark = (q, r, dx, w) => { if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; Q.push(q); R.push(r); F.push(0);
+        K.push((Math.abs(dx) > w - 1 ? (dx < 0 ? '(' : ')') : hash(q, r) < 0.5 ? '#' : 'H').charCodeAt(0)); C.push(BARK[l][dx * side < -w * 0.2 ? 1 : 0]); };
+      stroke([[tx, by, 3.4 * s + 0.3], [mid[0], mid[1], 2.2 * s], [ccx, ccy + RY * 0.2, 1.1 * s]], bark);
+      stroke([[mid[0], mid[1], 1.3 * s], [ccx + side * RX * 0.55, ccy + RY * 0.1, 0.5 * s]], bark);
+      stroke([[mid[0], mid[1] + 2 * s, 1.3 * s], [ccx - side * RX * 0.65, ccy + RY * 0.3, 0.5 * s]], bark);
+      let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+      for (const b of blobs) { x0 = Math.min(x0, b.x - b.rx); x1 = Math.max(x1, b.x + b.rx); y0 = Math.min(y0, b.y - b.ry); y1 = Math.max(y1, b.y + b.ry); }
+      for (let r = Math.max(0, Math.floor(y0)); r <= Math.min(ROWS - 1, y1); r++) for (let q = Math.max(0, Math.floor(x0)); q <= Math.min(COLS - 1, x1); q++) {
+        let f = 0, top = 0;
+        for (const b of blobs) { const dx = (q - b.x) / b.rx, dy = (r - b.y) / b.ry, v = 1 - dx * dx - dy * dy; if (v > 0) { f += v; top = Math.max(top, v * (b.y - r > 0 ? 1 : 0.3)); } }
+        const n = hash(q * 0.7 + l * 13, r * 1.3);
+        if (f < 0.25 + n * 0.25) continue;
+        const hole = Math.sin(q * 0.33 / s * 0.6 + r * 0.2 + Math.sin(r * 0.3) * 2) * Math.sin(r * 0.6 / s * 0.6 - q * 0.11) + (hash(q >> 1, r + l) - 0.5) * 0.5;
+        const shade = hole > 0.4; if (shade && n > 0.62 && l < LAYERS - 1) continue;
+        const light = f * 0.15 + top * 0.5 + side * (ccx - q) / RX * 0.16 + (ccy - r) / RY * 0.2 + n * 0.32 - 0.1 - (shade ? 0.55 : 0);
+        Q.push(q); R.push(r); C.push(SAK[l][clamp(Math.floor(light * SH), 0, SH - 1)]);
+        K.push((n < 0.2 ? '@' : n < 0.4 ? '&' : n < 0.6 ? '%' : n < 0.8 ? '*' : 'o').charCodeAt(0)); F.push((f < 0.6 ? 1 : 0) | (n > 0.965 ? 2 : 0));
+      }
+    }
+  }
+  lstart.push(Q.length);
+  lq = Int16Array.from(Q); lr = Int16Array.from(R); lc = Uint16Array.from(C); lk = Uint8Array.from(K); lf = Uint8Array.from(F);
+  // --- props between the tree layers: paper lanterns on posts, and the couple
+  props = [];
+  for (const s of [0.225, 0.3, 0.4, 0.53, 0.7, 0.92]) for (const side of [-1, 1]) props.push({ s, x: Math.round(cx + side * (pathW(s) + 2 + 3 * s)), y: Math.round(gy(s)), kind: 0, ph: rnd() * 9 });
+  props.push({ s: 0.72, kind: 1 }); buildCouple();
+  // --- ground: perspective paving lit by the lanterns, stone curbs, mossy verges under a carpet of petals
+  const GI = [], GK = [], GC = [];
+  for (let r = hr; r < ROWS; r++) {
+    const s = (r - hr + 0.5) / (ROWS - hr), pw = pathW(s), course = Math.floor(3.4 / (s + 0.05)), next = Math.floor(3.4 / (s + 0.05 + 1 / (ROWS - hr)));
+    for (let q = 0; q < COLS; q++) {
+      const dx = q - cx, ad = Math.abs(dx), h = hash(q, r), h2 = hash(r, q + 5); let L = 0, ch, col;
+      for (const p of props) if (!p.kind) { const a = (q - p.x) / (15 * p.s + 2), b = (r - p.y) / (4.5 * p.s + 1); L += Math.exp(-a * a - b * b); }
+      if (ad < pw) {
+        const u = dx / pw, uu = u * 2.5 + (course & 1) * 0.5, fr = uu - Math.floor(uu);
+        if (course !== next) ch = '_'; else if (fr < 1.6 / pw) ch = u < -0.12 ? '/' : u > 0.12 ? '\\' : '|';
+        else if (h < 0.07) { ch = h2 < 0.5 ? '*' : ','; col = CARPET[1 + (h2 * 7 & 1)]; }
+        else if (h < 0.62) ch = h2 < 0.5 ? '.' : h2 < 0.8 ? ':' : '-'; else continue;
+        if (col === undefined) col = L > 0.45 ? WARM[Math.min(2, (L - 0.45) * 5 | 0)] : STONE[clamp(Math.floor(0.6 + L * 3.4 + (0.5 - s) * 1.6 + h2 * 1.2 + (ch === '_' || ch === '/' || ch === '\\' || ch === '|' ? -0.9 : 0)), 0, 4)];
+      } else if (ad < pw + 1.5 + s * 2) { ch = h < 0.5 ? '=' : '#'; col = L > 0.8 ? WARM[1] : STONE[clamp(3 + (L * 2 | 0) - (h2 < 0.3 ? 1 : 0), 0, 4)]; }
+      else {
+        const d = (ad - pw) / (COLS * 0.12 * s + 3), drift = 0.62 - d * 0.22 + Math.sin(q * 0.13 / (s + 0.2) + r * 0.7) * 0.2;
+        if (h < drift) { ch = h2 < 0.3 ? '*' : h2 < 0.55 ? ',' : h2 < 0.8 ? '.' : "'"; col = L > 0.6 ? CARPET[2] : CARPET[clamp(Math.floor(h2 * 1.6 + L * 2 + (1 - d) * 0.9), 0, 2)]; }
+        else if (h < drift + 0.25) { ch = h2 < 0.5 ? '"' : ';'; col = GRASS[L > 0.35 ? 1 : 0]; } else continue;
+      }
+      GI.push(r * COLS + q); GK.push(ch.charCodeAt(0)); GC.push(col);
+    }
+  }
+  gi = Int32Array.from(GI); gk = Uint8Array.from(GK); gc = Uint16Array.from(GC); gn = GI.length;
+  petals = Array.from({ length: Math.round(COLS * ROWS / 40) }, () => ({ x: rnd() * COLS, y: rnd() * ROWS, z: rnd(), ph: rnd() * 6.3 }));
+  vort = [0, 1, 2].map(k => ({ k, x: 0, y: 0, r2: 0, w: 0 }));
+}
+
+const L_BIG = ['  __|__  ', ' /=====\\ ', '(|#####|)', '(|#####|)', '(|#####|)', ' \\=====/ ', '    !    ', '    !    ', '    !    ', '    !    ', '   _!_   '];
+const L_MED = [' _|_ ', '(###)', '(###)', ' \\_/ ', '  !  ', '  !  ', '  !  '];
+const L_SML = [' _ ', '(#)', ' ! ', ' ! '];
+function prop(p, t) {
+  if (p.kind === 1) { for (let i = 0; i < cpi.length; i++) { chb[cpi[i]] = cpk[i]; cob[cpi[i]] = cpc[i]; } return; }
+  const fl = Math.sin(t * 9 + p.ph) * 0.5 + Math.sin(t * 5.3 + p.ph * 2) * 0.5, cm = { '#': LANT[fl > 0.25 ? 3 : 2], '!': POST, '=': LANT[1], '|': LANT[1] };
+  if (p.s < 0.28) { put(p.x, p.y - 2, 'o', LANT[fl > 0 ? 3 : 2]); put(p.x, p.y - 1, '!', POST); return; }
+  const rows = p.s < 0.5 ? L_SML : p.s < 0.8 ? L_MED : L_BIG, w = rows[0].length >> 1, top = p.y - rows.length + 1;
+  sprite(p.x - w, top, rows, cm, LANT[0]);
+  const gr = 2 + p.s * 7;   // sparkle halo
+  for (let k = 0; k < 4 + p.s * 14; k++) { const a = k * 2.4 + t * 0.5 + p.ph, d = 0.55 + 0.45 * hash(k, p.ph); if (hash(k + p.ph, Math.floor(t * 5)) < 0.5 + fl * 0.25) put(p.x + Math.cos(a) * gr * d * 1.7, top + rows.length * 0.25 + Math.sin(a) * gr * d * 0.6, '.', GLOW); }
+}
+
+function pagoda(t) {
+  const base = hr - 1, top = Math.floor(ROWS * 0.115), hh = Math.max(4, Math.floor((base - top - 6) / 5)), w0 = Math.floor(COLS * 0.055), X = Math.round(cx);
+  for (let x = -w0 - 4; x <= w0 + 4; x++) { put(X + x, base, '=', STONE[4]); if (Math.abs(x) < w0 + 2) put(X + x, base + 1, '=', STONE[3]); }
+  let y = base - 1;
+  for (let i = 0; i < 5; i++) {
+    const w = Math.round(w0 * (1 - i * 0.13)), wt = y - (hh - 3);
+    for (let r = wt; r <= y; r++) for (let x = -w; x <= w; x++) {
+      if (r === y) { put(X + x, r, (x + w) % 2 ? '=' : '#', WALLD); continue; }
+      if (Math.abs(x) === w || (x + w) % 4 === 0) { put(X + x, r, '|', WALL); continue; }
+      const cell = (x + w) >> 2, lit = hash(i * 7 + cell, 3) < 0.78, fl = Math.sin(t * (1.3 + cell * 0.4) + i * 2 + cell) > -0.85;
+      put(X + x, r, lit ? '#' : ':', lit ? WIN[fl ? 1 : 0] : WALLD);
+    }
+    const ry = wt - 1, e = w + 4;
+    for (let x = -e; x <= e; x++) put(X + x, ry, Math.abs(x) === e ? '-' : '=', ROOFL);
+    put(X - e - 1, ry - 1, '`', ROOFL); put(X + e + 1, ry - 1, "'", ROOFL); put(X - e - 1, ry, '.', ROOFL); put(X + e + 1, ry, '.', ROOFL);
+    for (let x = -w - 1; x <= w + 1; x++) put(X + x, ry - 1, x === -w - 1 ? '/' : x === w + 1 ? '\\' : hash(x, i) < 0.3 ? '^' : '%', x < -w * 0.2 ? ROOFL : ROOF);
+    y = ry - 2;
+  }
+  for (let k = 0; y - k > top - 1 && k < 7; k++) put(X, y - k, k === 0 ? 'A' : k % 2 ? 'o' : '|', SPIRE);
+}
+
+function draw(t) {
+  skyFill(0, hr, SKY, CLD, 0.3, 0.012, cx - COLS * 0.33, cx + COLS * 0.33);
+  for (let k = 0; k < 40; k++) { const q = cx + (hash(k, 1) - 0.5) * COLS * 0.6, r = hash(k, 2) * ROWS * 0.3; if (Math.sin(t * (1 + hash(k, 3)) + k) > 0) put(q, r, hash(k, 4) < 0.25 ? '+' : '.', STAR); }
+  // moon behind the pagoda
+  const mq = cx + COLS * 0.095, mr = ROWS * 0.21, MR = ROWS * 0.125, asp = CH / CW;
+  for (let r = Math.floor(mr - MR * 1.5); r <= mr + MR * 1.5; r++) for (let q = Math.floor(mq - MR * 1.5 * asp); q <= mq + MR * 1.5 * asp; q++) {
+    const d = Math.hypot((q - mq) / asp, r - mr) / MR;
+    if (d < 1) { const m = hash(Math.floor(q / 3), Math.floor(r / 2)) * 0.4 + Math.sin(q * 0.3 + r * 0.5) * 0.15, lv = clamp(Math.floor((1.15 - d * 0.5 - m) * 3), 0, 3); put(q, r, lv > 2 ? '@' : lv > 1 ? '#' : lv ? '%' : '+', MOON[lv]); }
+    else if (d < 1.5 && hash(q, r + Math.floor(t * 0.5)) < (1.5 - d) * 0.7) put(q, r, '.', HALO);
+  }
+  // distant hills on the horizon
+  for (let q = Math.floor(cx - COLS * 0.3); q < cx + COLS * 0.3; q++) { const hgt = 3 + Math.sin(q * 0.05 + 1) * 2 + Math.sin(q * 0.13) * 1.2 + Math.abs(q - cx) * 0.03;
+    for (let r = Math.floor(hr - hgt); r < hr; r++) put(q, r, r === Math.floor(hr - hgt) ? '^' : hash(q, r) < 0.5 ? ':' : '.', r < hr - hgt + 2 ? FARH : FARH2); }
+  pagoda(t);
+  for (let i = 0; i < gn; i++) { chb[gi[i]] = gk[i]; cob[gi[i]] = gc[i]; }
+  for (let x = -5; x <= 5; x++) for (let k = 0; k < 2; k++) put(cx + x, hr + 1 + k, '=', STONE[4 - k]);   // steps up to the pagoda
+  // tree layers far -> near, with the props that stand between them
+  const gust = 0.5 + 0.5 * Math.sin(t * 0.23) + 0.3 * Math.sin(t * 0.71);
+  for (let l = 0; l < LAYERS; l++) {
+    const s = SCL[l], sw = Math.sin(t * 0.55 + l * 0.8) * (0.5 + gust * 0.6) * (0.4 + s), tw = Math.floor(t * 3);
+    for (let i = lstart[l], e = lstart[l + 1]; i < e; i++) {
+      const f = lf[i]; let q = lq[i]; if (f & 1) q = Math.round(q + sw + Math.sin(t * 2 + lr[i] * 0.4) * 0.45);
+      if (q < 0 || q >= COLS) continue; const j = lr[i] * COLS + q; chb[j] = lk[i]; cob[j] = (f & 2) && ((tw + q) & 3) === 0 ? SAK[l][SH - 1] : lc[i];
+    }
+    for (const p of props) if (p.s >= s && p.s < SCL[l + 1]) prop(p, t);
+    if (l === 2) for (let r = hr - 9; r < hr + 7; r++) { const dens = 0.44 - Math.abs(r - hr + 1) * 0.03;   // fog bank at the far end
+      for (let q = 0; q < COLS; q++) { const n = noise(q * 0.045 + t * 0.05, r * 0.33 - t * 0.012) * 0.7 + noise(q * 0.13 - t * 0.03, r * 0.8) * 0.3;
+        if (n > 1 - dens && Math.abs(q - cx) > 3 + (hr - r) * 0.9) put(q, r, hash(q, r) < 0.3 ? "~" : hash(q, r) < 0.6 ? "-" : ".", FOGC[clamp(((n - 1 + dens) * 14) | 0, 0, 2)]); } }
+  }
+  // petal storm: steady wind, a travelling gust front and three wandering whirls
+  const front = COLS * 1.25 - ((t * 0.11) % 1) * COLS * 1.7;
+  for (const v of vort) { v.x = COLS * (0.5 + 0.38 * Math.sin(t * 0.11 + v.k * 2.1)); v.y = ROWS * (0.45 + 0.27 * Math.sin(t * 0.17 + v.k * 1.3)); const rr = 15 + v.k * 4; v.r2 = rr * rr; v.w = 0.05 * (v.k % 2 ? -1 : 1); }
+  for (const p of petals) {
+    const sp = 0.35 + p.z * 0.9; let vx = -(0.22 + gust * 0.75) * sp + Math.sin(p.y * 0.22 + t * 1.2 + p.ph) * 0.3, vy = 0.1 + 0.16 * p.z + Math.sin(t * 1.7 + p.ph) * 0.07;
+    const df = p.x - front; if (df > -20 && df < 20) { const k = 1 - Math.abs(df) / 20; vx -= 1.4 * k * sp; vy -= 0.3 * k; }
+    for (const v of vort) { const dx = p.x - v.x, dy = (p.y - v.y) * 1.8, d2 = dx * dx + dy * dy; if (d2 < v.r2) { const k = (1 - d2 / v.r2) * v.w; vx -= dy * k; vy += dx * k * 0.55; } }
+    p.x += vx; p.y += vy;
+    if (p.x < -2) { p.x = COLS + 1; p.y = Math.random() * ROWS; } else if (p.x > COLS + 2) p.x = -1;
+    if (p.y > ROWS) { p.y = -1; p.x = Math.random() * COLS; } else if (p.y < -2) p.y = ROWS;
+    const fast = vx * vx + vy * vy * 3 > 1.3, k = Math.floor(t * 4 + p.ph * 3) % 4;
+    put(p.x, p.y, p.z > 0.8 ? (fast ? '~' : '*@o*'[k]) : p.z > 0.35 ? (fast ? '-' : "*'`,"[k]) : ".,'."[k], PET[p.z > 0.8 ? 3 - (k & 1) : p.z > 0.35 ? 1 + (k & 1) : 0]);
+  }
+}
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Uçan Adalar</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  body { background: linear-gradient(180deg, #123680 0%, #245cae 32%, #4f8ccc 58%, #9dbbe0 80%, #efcfac 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.35) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Floating islands in a golden sky, in ASCII: a large rock island with ancient trees, a small columned
+// temple and a stream that pours off its edge as a waterfall into the cloud sea; smaller islands hover at
+// other depths (each bobbing gently on its own), a rope bridge and a great anchor chain hang between them,
+// an airship glides past, birds cross, and sun rays fan through three drifting cloud layers.
+
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, SC, chb, cob, mask;
+const PAL = [], FILL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const RAMP = (a, b, n, al = 1) => { const o = []; for (let k = 0; k < n; k++) { const u = n > 1 ? k / (n - 1) : 0; o.push(P(Math.round(a[0] + (b[0] - a[0]) * u), Math.round(a[1] + (b[1] - a[1]) * u), Math.round(a[2] + (b[2] - a[2]) * u), al)); } return o; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const pput = (x, y, ch, col) => put(Math.floor(x / CW), Math.floor(y / CH), ch, col);
+
+// --- shape rasterisers: each fills a smooth vector underlay (FILL[id]) and marks the cell mask with id ---
+let bq0, bq1, br0, br1;
+const begin = () => { bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1; };
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+  if (FILL[id]) { const l = Math.sqrt(L), nx = -dy / l, ny = dx / l; ctx.fillStyle = FILL[id];
+    ctx.beginPath(); ctx.arc(x1, y1, r1, 0, 6.2832); ctx.fill(); ctx.beginPath(); ctx.arc(x2, y2, r2, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x1 + nx * r1, y1 + ny * r1); ctx.lineTo(x2 + nx * r2, y2 + ny * r2); ctx.lineTo(x2 - nx * r2, y2 - ny * r2); ctx.lineTo(x1 - nx * r1, y1 - ny * r1); ctx.fill(); }
+}
+const px_ = new Float32Array(40), py_ = new Float32Array(40);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+  if (FILL[id]) { ctx.fillStyle = FILL[id]; ctx.beginPath(); ctx.moveTo(px_[0], py_[0]); for (let k = 1; k < n; k++) ctx.lineTo(px_[k], py_[k]); ctx.fill(); }
+}
+function ell(cx, cy, rx, ry, id) {
+  const q0 = Math.max(0, Math.floor((cx - rx) / CW)), q1 = Math.min(COLS - 1, Math.floor((cx + rx) / CW)), r0 = Math.max(0, Math.floor((cy - ry) / CH)), r1 = Math.min(ROWS - 1, Math.floor((cy + ry) / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = ((q + 0.5) * CW - cx) / rx, y = ((r + 0.5) * CH - cy) / ry; if (x * x + y * y < 1) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+  if (FILL[id]) { ctx.fillStyle = FILL[id]; ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, 6.2832); ctx.fill(); }
+}
+// turn the mask into characters: fn(i, q, r, id, up, dn, lf, rt) with edge flags, then clear it
+function shade(fn) {
+  if (bq1 < 0) return; const C = COLS;
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) { const i = r * C + q, id = mask[i]; if (!id) continue;
+    fn(i, q, r, id, r === 0 || mask[i - C] !== id, r === ROWS - 1 || mask[i + C] !== id, q === 0 || mask[i - 1] !== id, q === C - 1 || mask[i + 1] !== id); }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+  begin();
+}
+function line(x1, y1, x2, y2, col, chr) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = chr || (a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '-' : sl ? '/' : '\\');
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+// --- static layers: characters plus a solid cell-resolution underlay, built once per resize ---
+function mkLayer() { const cv = document.createElement('canvas'); cv.width = COLS; cv.height = ROWS; const x = cv.getContext('2d'); return { cv, x, im: x.createImageData(COLS, ROWS), ch: new Array(N), co: new Uint8Array(N), idx: null }; }
+function LS(L, q, r, ch, col, R, G, B, A) { if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; const i = r * COLS + q; L.ch[i] = ch; L.co[i] = col;
+  if (R !== undefined) { const d = L.im.data; d[i * 4] = R; d[i * 4 + 1] = G; d[i * 4 + 2] = B; d[i * 4 + 3] = A === undefined ? 255 : A; } }
+function LDone(L) { L.x.putImageData(L.im, 0, 0); const a = []; for (let i = 0; i < N; i++) if (L.ch[i] !== undefined) a.push(i); L.idx = new Int32Array(a); }
+function LDraw(L) { ctx.imageSmoothingEnabled = false; ctx.drawImage(L.cv, 0, 0, COLS * CW, ROWS * CH); ctx.imageSmoothingEnabled = true; const a = L.idx; for (let k = 0; k < a.length; k++) { const i = a[k]; chb[i] = L.ch[i]; cob[i] = L.co[i]; } }
+// drifting cloud band (three octaves of sine noise, bright rim on the upper edge)
+let prevD;
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp, ramp2, lx, ly, lr2) {
+  prevD.fill(0); const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15), dy = (r + 0.5) * CH - ly;
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      let lvl = Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0)), rp = ramp;
+      if (ramp2) { const dx = (q + 0.5) * CW - lx; if (Math.exp(-(dx * dx + dy * dy) / lr2) > 0.3) { rp = ramp2; } }
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = rp[lvl];
+    } }
+}
+const BK = [];
+function flush() {
+  const C = COLS; while (BK.length < PAL.length) BK.push([]);
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) { const b = BK[p]; if (!b.length) continue; ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); } }
+  chb.fill(undefined);
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight; SC = Math.min(W / 1512, H / 982);
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); mask = new Uint8Array(N); prevD = new Float32Array(COLS); begin();
+  build();
+}
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;   // optional time offset (?t=seconds) for previewing
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 20 + T0, dt = Math.min(0.1, Math.max(0, t - tPrev)); tPrev = t;
+  ctx.clearRect(0, 0, W, H);
+  draw(t, dt);
+  flush();
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+const SKY = [150, 186, 232];
+const CLD = [P(104, 136, 200, .55), P(148, 176, 226, .72), P(196, 214, 244, .86), P(232, 240, 255, .95), P(255, 255, 255)];
+const CLW = [P(206, 160, 150, .7), P(238, 196, 160, .82), P(250, 222, 180, .9), P(255, 240, 210), P(255, 253, 238)];
+const SUN = [P(255, 255, 240), P(255, 240, 180), P(255, 214, 130)];
+const WAT = [P(255, 255, 255), P(206, 240, 255), P(130, 206, 250), P(84, 160, 232)];
+const ROPE = [P(110, 70, 44), P(196, 150, 90), P(250, 220, 150)], CHAIN = [P(40, 46, 84), P(66, 74, 120), P(120, 130, 176)];
+const CRY = [P(255, 255, 255), P(160, 250, 255), P(255, 236, 150)], BIRD = 'rgba(30,40,84,.9)';
+const mixP = (c, hz, a) => P(Math.round(c[0] + (SKY[0] - c[0]) * hz), Math.round(c[1] + (SKY[1] - c[1]) * hz), Math.round(c[2] + (SKY[2] - c[2]) * hz), a);
+const mixF = (c, hz) => `rgb(${Math.round(c[0] + (SKY[0] - 30 - c[0]) * hz)},${Math.round(c[1] + (SKY[1] - 30 - c[1]) * hz)},${Math.round(c[2] + (SKY[2] - 20 - c[2]) * hz)})`;
+const ENV = [P(150, 132, 140), P(214, 196, 164), P(255, 244, 214)], RED = [P(170, 44, 50), P(236, 84, 70), P(255, 150, 120)], GON = [P(110, 72, 50), P(190, 136, 84), P(255, 226, 150)];
+const PALS = {};
+function pals(hz) { if (PALS[hz]) return PALS[hz]; const m = a => a.map(c => mixP(c, hz)), f = a => a.map(c => mixF(c, hz));
+  return PALS[hz] = { gr: m([[52, 120, 50], [96, 176, 60], [164, 224, 88], [226, 248, 150]]), so: m([[120, 78, 54], [170, 116, 72]]), rl: m([[186, 150, 126], [228, 198, 160], [255, 240, 208]]), rd: m([[78, 72, 112], [110, 100, 140], [146, 128, 150]]),
+    lf: m([[36, 104, 52], [70, 156, 60], [140, 210, 80], [214, 244, 130]]), bl: m([[176, 70, 120], [236, 120, 160], [255, 176, 200], [255, 226, 234]]), tr: m([[84, 54, 44], [150, 104, 70]]),
+    st: m([[120, 122, 156], [186, 184, 196], [240, 234, 220], [255, 252, 240]]), dk: m([[40, 36, 70]]),
+    F: { gr: f([[34, 92, 42], [58, 128, 48]]), so: f([[84, 52, 40]]), rl: f([[120, 96, 88], [156, 126, 104]]), rd: f([[44, 40, 74], [60, 54, 90]]), lf: f([[22, 70, 40], [44, 110, 46]]), bl: f([[120, 44, 90], [176, 80, 124]]), tr: f([[56, 36, 32]]), st: f([[84, 86, 122], [150, 148, 160], [200, 194, 182]]), dk: f([[20, 18, 44]]), wa: f([[60, 140, 210]]) } }; }
+
+// pre-rendered sprite: cells with a solid underlay, drawn later at float positions (smooth bobbing and gliding)
+function sprite(cols, rows, fn) {
+  const cv = document.createElement('canvas'); cv.width = cols * CW * DPR; cv.height = rows * CH * DPR; const x = cv.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0);
+  x.font = `bold ${CH}px Menlo, Monaco, monospace`; x.textBaseline = 'top';
+  const ch = new Array(cols * rows), co = new Array(cols * rows), fi = new Array(cols * rows);
+  const S = (q, r, c, p, f) => { if (q < 0 || q >= cols || r < 0 || r >= rows) return; const i = r * cols + q; ch[i] = c; co[i] = p; if (f) fi[i] = f; };
+  const ret = fn(S) || {};
+  for (let i = 0; i < ch.length; i++) if (fi[i]) { x.fillStyle = fi[i]; x.fillRect((i % cols) * CW - 0.3, ((i / cols) | 0) * CH - 0.3, CW + 0.6, CH + 0.6); }
+  for (let i = 0; i < ch.length; i++) if (ch[i] !== undefined && ch[i] !== ' ') { x.fillStyle = PAL[co[i]]; x.fillText(ch[i], (i % cols) * CW, ((i / cols) | 0) * CH); }
+  ret.cv = cv; ret.w = cols * CW; ret.h = rows * CH; ret.cols = cols; ret.rows = rows; return ret;
+}
+const blit = (s, x, y) => ctx.drawImage(s.cv, x, y, s.w, s.h);
+
+function tree(S, Q, x, gr, h, R, blossom) {
+  const L = blossom ? Q.bl : Q.lf, F = blossom ? Q.F.bl : Q.F.lf, Rp = R * CW, tw = R > 5 ? 1 : 0;
+  for (let r = gr - h; r < gr; r++) for (let k = -tw; k <= tw; k++) S(x + k, r, k < 0 ? '[' : k > 0 ? ']' : (r % 2 ? '#' : '|'), Q.tr[k > 0 || !tw ? 1 : 0], Q.F.tr[0]);
+  if (tw) { S(x - 2, gr - 1, '/', Q.tr[0], Q.F.tr[0]); S(x + 2, gr - 1, '\\', Q.tr[1], Q.F.tr[0]); S(x + 2, gr - h + 1, '/', Q.tr[1]); S(x - 2, gr - h + 2, '\\', Q.tr[0]); }
+  const lob = [[0, -0.62, 0.8], [-0.66, 0.02, 0.6], [0.68, -0.08, 0.62], [0, 0.22, 0.62], [-0.36, -0.42, 0.56], [0.4, -0.5, 0.52]];
+  const cy = (gr - h) * CH - Rp * 0.25;
+  for (let r = Math.floor((cy - Rp * 1.6) / CH); r <= (cy + Rp) / CH; r++) for (let q = x - R - 3; q <= x + R + 3; q++) { let best = -9, ins = false;
+    for (const l of lob) { const dx = (q + 0.5 - x - 0.5) * CW - l[0] * Rp, dy = (r + 0.5) * CH - cy - l[1] * Rp, rr = l[2] * Rp, d = (dx * dx + dy * dy) / (rr * rr); if (d < 1) { ins = true; const li = (dx * 0.55 - dy * 0.83) / rr + (1 - d) * 0.25; if (li > best) best = li; } }
+    if (!ins) continue; const h2 = hash(q * 1.7 + x, r * 2.3), v = best + (h2 - 0.5) * 0.5;
+    S(q, r, v > 0.62 ? '@' : v > 0.3 ? (h2 < 0.5 ? '&' : '%') : v > -0.05 ? (h2 < 0.5 ? 'o' : '%') : h2 < 0.5 ? '*' : ':', L[v > 0.62 ? 3 : v > 0.3 ? 2 : v > -0.05 ? 1 : 0], F[v > 0.2 ? 1 : 0]); }
+}
+// island body: grass cap, soil band, layered rock tapering into jagged stalactites; returns the top profile
+function island(cols, rows, ty, hill, sd, hz, feat) {
+  return sprite(cols, rows, S => { const Q = pals(hz), top = new Int16Array(cols), bot = new Int16Array(cols);
+    for (let x = 0; x < cols; x++) { const u = (x + 0.5) / cols * 2 - 1, au = Math.abs(u);
+      top[x] = Math.round(ty - (1 - au * au) * hill * (0.65 + 0.35 * Math.sin(x * 0.11 + sd)) + (au > 0.86 ? (au - 0.86) * 14 : 0));
+      const dep = (rows - ty - 3) * Math.pow(Math.max(0, 1 - Math.pow(au, 1.8)), 0.7) * (0.7 + 0.3 * Math.sin(x * 0.19 + sd * 2)) * (0.72 + 0.34 * hash(Math.floor(x / 2), sd)) + (Math.sin(x * 0.83 + sd) > 0.55 ? 2.5 : 0);
+      bot[x] = Math.min(rows - 1, Math.round(top[x] + 2 + dep)); }
+    for (let x = 0; x < cols; x++) { const u = (x + 0.5) / cols * 2 - 1, tot = bot[x] - top[x] + 1;
+      for (let r = top[x]; r <= bot[x]; r++) { const d = r - top[x], e = bot[x] - r, h = hash(x * 1.3 + sd, r * 1.7);
+        if (d === 0) S(x, r, h < 0.3 ? '"' : h < 0.6 ? 'w' : h < 0.8 ? ',' : 'v', Q.gr[h < 0.5 ? 3 : 2], Q.F.gr[1]);
+        else if (d === 1) S(x, r, h < 0.5 ? 'v' : ';', Q.gr[h < 0.5 ? 1 : 0], Q.F.gr[0]);
+        else if (d === 2 && tot > 4) S(x, r, h < 0.5 ? '=' : '~', Q.so[h < 0.5 ? 1 : 0], Q.F.so[0]);
+        else { const v = 0.8 * u + 0.3 * Math.sin(r * 0.95 + Math.sin(x * 0.13 + sd) * 1.2) + 0.16 * Math.sin(x * 0.45 + r * 0.2 + sd) - 1.05 * (d / (rows - ty)) + 0.4 + (h - 0.5) * 0.3;
+          const ch = e === 0 ? (h < 0.5 ? 'V' : 'v') : v > 0.7 ? (h < 0.5 ? '#' : '=') : v > 0.25 ? (h < 0.4 ? '%' : h < 0.7 ? '/' : '#') : v > -0.2 ? (h < 0.5 ? ':' : '/') : h < 0.35 ? ';' : h < 0.7 ? ':' : '.';
+          if (v > -0.2) S(x, r, ch, Q.rl[v > 0.7 ? 2 : v > 0.25 ? 1 : 0], Q.F.rl[v > 0.4 ? 1 : 0]); else S(x, r, ch, Q.rd[v > -0.6 ? 2 : v > -1 ? 1 : 0], Q.F.rd[v > -0.6 ? 1 : 0]); } }
+      if (hash(x, sd + 9) < 0.16) for (let k = 1; k < 2 + hash(x, sd) * 4; k++) S(x, bot[x] + k, k % 2 ? '|' : ';', Q.gr[0]); }   // hanging roots
+    if (feat) feat(S, Q, top, bot);
+    return { top, bot }; });
+}
+function temple(S, Q, x, g) {   // x: centre column, g: ground row
+  const st = Q.st, F = Q.F.st;
+  for (let k = 0; k < 3; k++) for (let q = x - 12 - (2 - k) * 2; q <= x + 12 + (2 - k) * 2; q++) S(q, g - k, k === 2 ? '=' : '_', st[q > x ? 3 : 2], F[q > x + 6 ? 2 : 1]);
+  for (let r = g - 10; r <= g - 3; r++) for (let q = x - 11; q <= x + 11; q++) { const m = ((q - x + 11) % 4), colm = m < 2, door = Math.abs(q - x) < 2 && r > g - 8;
+    if (colm) S(q, r, r === g - 10 ? 'T' : m ? ']' : '[', st[m ? 3 : 2], F[m ? 2 : 1]); else S(q, r, door ? ' ' : ':', st[0], door ? Q.F.dk[0] : F[0]); }
+  for (let q = x - 13; q <= x + 13; q++) { S(q, g - 11, '=', st[3], F[2]); S(q, g - 12, q % 2 ? '-' : '=', st[2], F[1]); }
+  for (let k = 0; k < 6; k++) for (let q = x - 12 + k * 2; q <= x + 12 - k * 2; q++) { const ed = q < x - 10 + k * 2 || q > x + 10 - k * 2; S(q, g - 13 - k, ed ? (q < x ? '/' : '\\') : (q + k) % 3 ? ':' : '.', st[ed ? 3 : q > x ? 2 : 1], F[q > x ? 2 : 1]); }
+  S(x - 1, g - 19, '/', st[3], F[2]); S(x, g - 19, '^', st[3], F[2]); S(x + 1, g - 19, '\\', st[3], F[2]); S(x, g - 15, 'O', st[3], F[2]);
+}
+
+let isl, ship, sunX, sunY, tPrevBird = 0;
+function build() {
+  const C = COLS, k = Math.max(0.8, Math.min(1.3, C / 216)), n = v => Math.round(v * k);
+  const A = island(n(96), 49, 23, 3.2, 3, 0, (S, Q, top) => { const cols = n(96);
+    const tx = n(44), tg = top[tx] ; for (let q = tx - 18; q <= tx + 18; q++) for (let r = tg; r <= top[q]; r++) S(q, r, '_', Q.st[1], Q.F.st[0]);
+    temple(S, Q, tx, tg - 1);
+    tree(S, Q, n(13), top[n(13)], 9, 8, false); tree(S, Q, n(25), top[n(25)], 5, 4, true);
+    tree(S, Q, n(72), top[n(72)], 7, 6, true); tree(S, Q, n(82), top[n(82)], 5, 4, false); tree(S, Q, n(5), top[n(5)], 3, 3, false);
+    for (let q = tx + 17; q < cols - 1; q++) { S(q, top[q], hash(q, 1) < 0.5 ? '~' : '=', WAT[hash(q, 2) < 0.5 ? 1 : 2], Q.F.wa[0]); } });
+  const B = island(n(46), 27, 12, 1.6, 11, 0.08, (S, Q, top) => { tree(S, Q, n(30), top[n(30)], 6, 5, false); tree(S, Q, n(38), top[n(38)], 3, 3, true);
+    const x = n(14), g = top[n(14)] - 1; for (let r = g - 6; r <= g; r++) { S(x - 3, r, '[', Q.st[2], Q.F.st[1]); S(x - 2, r, ']', Q.st[3], Q.F.st[2]); S(x + 2, r, '[', Q.st[2], Q.F.st[1]); S(x + 3, r, ']', Q.st[3], Q.F.st[2]); }
+    for (let q = x - 5; q <= x + 5; q++) { S(q, g - 7, '=', Q.st[3], Q.F.st[2]); if (Math.abs(q - x) < 5) S(q, g - 8, '_', Q.st[3]); } });
+  const Cc = island(n(34), 19, 8, 1.2, 21, 0.42, (S, Q, top) => { tree(S, Q, n(10), top[n(10)], 4, 3, false); tree(S, Q, n(22), top[n(22)], 3, 3, false); });
+  const D = island(n(20), 12, 5, 0.8, 33, 0.6, (S, Q, top) => { tree(S, Q, n(9), top[n(9)], 2, 2, false); });
+  const E = island(n(50), 26, 9, 2, 45, 0, (S, Q, top) => { tree(S, Q, n(20), top[n(20)], 6, 6, false); tree(S, Q, n(36), top[n(36)], 3, 3, true); });
+  isl = [
+    { s: A, x: W * 0.375 - A.w / 2, y: H * 0.545 - 23 * CH, ph: 0, amp: 3.5, fall: A.cols - 4, fw: 5 },
+    { s: B, x: W * 0.80 - B.w / 2, y: H * 0.645 - 12 * CH, ph: 2.1, amp: 4.5, fall: 6, fw: 2 },
+    { s: Cc, x: W * 0.125 - Cc.w / 2, y: H * 0.235 - 8 * CH, ph: 4, amp: 3, fall: Cc.cols - 5, fw: 2 },
+    { s: D, x: W * 0.665 - D.w / 2, y: H * 0.2 - 5 * CH, ph: 1, amp: 2.5, fall: -1, fw: 0 },
+    { s: E, x: W * 0.04 - E.w / 2, y: H * 0.83 - 9 * CH, ph: 3, amp: 4, fall: -1, fw: 0 }];
+  sunX = W * 0.875; sunY = H * 0.135;
+  // airship: striped envelope, tail fins, gondola with lit windows
+  ship = sprite(38, 15, S => {
+    for (let r = 0; r < 10; r++) for (let q = 2; q < 38; q++) { const X = (q + 0.5 - 20) / 17.5, Y = (r + 0.5 - 4.8) / 4.7, d = Math.pow(Math.abs(X), 2.3) + Y * Y; if (d >= 1) continue;
+      const stripe = Math.abs(Y - 0.08) < 0.2, panel = q % 5 === 0, edge = d > 0.8;
+      S(q, r, panel ? (X < -0.5 ? '(' : X > 0.5 ? ')' : '|') : stripe ? '=' : Y < -0.45 ? '-' : Y > 0.5 ? '.' : ':', stripe ? RED[Y < 0 ? 2 : 1] : ENV[Y < -0.35 ? 2 : Y < 0.35 ? 1 : 0], stripe ? '#9c2c30' : Y < -0.35 ? '#d2c09a' : Y < 0.35 ? '#a8987e' : '#6c6272'); }
+    for (let k = 0; k < 5; k++) for (let q = 0; q <= 6 - k; q++) { S(q, 3 - k + (q > 3 ? 1 : 0), q === 0 ? '|' : '=', RED[2], '#b23636'); S(q, 6 + k - (q > 3 ? 1 : 0), q === 0 ? '|' : '=', RED[0], '#7c2430'); }
+    [[14, '\\'], [17, '|'], [22, '|'], [25, '/']].forEach(a => S(a[0], 10, a[1], GON[1]));
+    for (let q = 13; q <= 26; q++) { S(q, 11, q === 13 ? '[' : q === 26 ? ']' : q % 3 === 0 ? 'o' : '=', q % 3 === 0 ? GON[2] : GON[1], '#7a4c34'); S(q, 12, q === 13 ? '\\' : q === 26 ? '/' : '_', GON[1], q > 13 && q < 26 ? '#5c3828' : null); }
+    S(12, 12, '-', GON[1]); });
+}
+
+function fall(x, y0, y1, wc, t, sd) {
+  const q0 = Math.floor(x / CW), r0 = Math.floor(y0 / CH), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH)); if (r1 <= r0) return;
+  const gr = ctx.createLinearGradient(0, y0, 0, y1); gr.addColorStop(0, 'rgba(190,232,255,.85)'); gr.addColorStop(0.7, 'rgba(210,238,255,.5)'); gr.addColorStop(1, 'rgba(230,244,255,0)');
+  ctx.fillStyle = gr; ctx.fillRect(q0 * CW, y0, wc * CW, y1 - y0);
+  for (let r = r0; r <= r1; r++) { const v = (r - r0) / (r1 - r0), sp = v > 0.75 ? Math.round((v - 0.75) * 10) : 0;
+    for (let k = -sp; k < wc + sp; k++) { const q = q0 + k, ph = hash(q, sd), f = ((r * 0.16 - t * (2.0 + ph * 0.8) + ph * 7) % 1 + 1) % 1, out = k < 0 || k >= wc;
+      if (out && hash(q + Math.floor(t * 5), r) > 0.4) continue;
+      put(q, r, out ? (f < 0.5 ? '.' : '\'') : f < 0.45 ? '|' : f < 0.65 ? '!' : f < 0.82 ? ':' : '.', WAT[out ? 1 : f < 0.3 ? 0 : f < 0.65 ? 1 : 2]); } }
+}
+// cumulus: overlapping lobes on a flat shadowed base, drawn as smooth vector shapes under the characters
+FILL.push(null, '#eef2ff', '#b9c7ec', '#fff4e2');
+function puff(x, y, s, sd, warm) {
+  ell(x, y + s * 0.1, s * 0.98, s * 0.17, 2);
+  for (let j = 0; j < 6; j++) { const u = (j - 2.5) / 2.5, hgt = (1 - u * u) * (0.2 + 0.16 * hash(j, sd)) + 0.06; ell(x + u * s * 0.72, y - hgt * s * 0.5, s * (0.26 + 0.12 * hash(j, sd + 1)), s * (hgt * 0.62 + 0.1), warm ? 3 : 1); }
+}
+function puffShade() { const C = COLS;
+  shade((i, q, r, id, up, dn, lf, rt) => { const h = hash(q * 0.9, r * 1.7);
+    if (id === 2) { chb[i] = dn ? '-' : h < 0.5 ? '=' : '~'; cob[i] = CLD[dn ? 1 : 2]; }
+    else { const top = up && (r === 0 || mask[i - C] === 0), R = id === 3 ? CLW : CLD; chb[i] = top ? '@' : lf ? '(' : rt ? ')' : up ? '~' : h < 0.3 ? '%' : h < 0.6 ? ':' : h < 0.85 ? '.' : '#'; cob[i] = R[top ? 4 : h < 0.5 ? 3 : 2]; } });
+}
+function draw(t, dt) {
+  const C = COLS, bob = k => Math.sin(t * 0.33 + isl[k].ph) * isl[k].amp, seaY = H * 0.8;
+  // sun and far sky
+  let gr = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 520 * SC); gr.addColorStop(0, 'rgba(255,250,220,.95)'); gr.addColorStop(0.1, 'rgba(255,236,170,.6)'); gr.addColorStop(0.4, 'rgba(255,210,150,.2)'); gr.addColorStop(1, 'rgba(255,200,140,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  for (let r = -5; r <= 5; r++) for (let q = -8; q <= 8; q++) { const d = Math.hypot(q, r * ASP) / 7.5; if (d < 1) pput(sunX + q * CW, sunY + r * CH, d < 0.6 ? '@' : '#', SUN[d < 0.6 ? 0 : d < 0.85 ? 1 : 2]); }
+  clouds(Math.round(ROWS * 0.0), Math.round(ROWS * 0.2), t, 0.03, 0.022, 0.6, 3, CLD, CLW, sunX, sunY, Math.pow(420 * SC, 2));
+  for (let k = 0; k < 6; k++) { const s = (110 + 110 * hash(k, 3)) * SC, x = ((hash(k, 1) * 1.5 * W + t * (3 + 3 * hash(k, 2))) % (W * 1.5)) - W * 0.25, y = H * (0.3 + 0.36 * hash(k, 4)); puff(x, y, s, k, x > W * 0.62 && y < H * 0.45); }
+  puffShade();
+  flush();
+  for (let k = 2; k < 4; k++) { const I = isl[k]; blit(I.s, I.x, I.y + bob(k)); if (I.fall >= 0) fall(I.x + I.fall * CW, I.y + bob(k) + (I.s.top[I.fall] + 1) * CH, seaY - 60, I.fw, t, k); }
+  flush();
+  // sun rays fanning down through the cloud layers
+  ctx.globalCompositeOperation = 'screen';
+  for (let k = 0; k < 7; k++) { const a = 1.85 + k * 0.2 + Math.sin(t * 0.05 + k) * 0.03, wd = 0.035 + 0.02 * hash(k, 3), al = 0.1 + 0.07 * Math.sin(t * 0.21 + k * 1.7), L = W * 1.2;
+    gr = ctx.createRadialGradient(sunX, sunY, 30, sunX, sunY, L); gr.addColorStop(0, `rgba(255,240,190,${(al * 1.6).toFixed(3)})`); gr.addColorStop(0.5, `rgba(255,232,180,${al.toFixed(3)})`); gr.addColorStop(1, 'rgba(255,230,180,0)');
+    ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(sunX, sunY); ctx.lineTo(sunX + Math.cos(a - wd) * L, sunY + Math.sin(a - wd) * L); ctx.lineTo(sunX + Math.cos(a + wd) * L, sunY + Math.sin(a + wd) * L); ctx.fill(); }
+  ctx.globalCompositeOperation = 'source-over';
+  // airship: a long slow glide, eased bob, spinning propeller
+  const PER = 150, u = (t % PER) / PER, sx = -ship.w - 40 + (W + ship.w + 80) * u, sy = H * 0.04 + Math.sin(t * 0.4) * 5 + Math.sin(u * 3.14) * H * 0.02;
+  blit(ship, sx, sy);
+  ctx.fillStyle = PAL[GON[2]]; ctx.fillText('|/-\\'[Math.floor(t * 9) % 4], sx + 11 * CW, sy + 12 * CH);
+  // birds
+  ctx.fillStyle = BIRD;
+  for (let k = 0; k < 7; k++) { const bu = ((t * 0.011 + 0.35) % 1), bx = W * 1.08 - bu * W * 1.3 + (k % 3) * 34 + k * 19, by = H * 0.4 + Math.sin(bu * 5) * H * 0.05 + ((k * 37) % 5) * 15 - k * 6 + Math.sin(t * 0.9 + k) * 4, f = Math.sin(t * 5 + k * 1.3);
+    ctx.fillText(f > 0.35 ? '\\v/' : f < -0.35 ? '/^\\' : '-v-', bx, by); }
+  // near islands, the waterfalls, bridge and anchor chain
+  const a = isl[0], b = isl[1], ya = a.y + bob(0), yb = b.y + bob(1);
+  // anchor chain from under the main island down into the clouds
+  { const x0 = a.x + a.s.w * 0.24, y0 = ya + (a.s.bot[Math.round(a.s.cols * 0.24)] - 1) * CH, x1 = a.x - W * 0.04, y1 = H * 0.9;
+    for (let k = 0; k <= 46; k++) { const v = k / 46, x = x0 + (x1 - x0) * v + Math.sin(t * 0.5 + v * 3) * 3 * v, y = y0 + (y1 - y0) * (v * 0.55 + v * v * 0.45) ; pput(x, y, k % 2 ? 'O' : '8', CHAIN[k % 2 ? 2 : 1]); } }
+  blit(b.s, b.x, yb); blit(a.s, a.x, ya);
+  fall(a.x + a.fall * CW, ya + a.s.top[a.fall] * CH, seaY + 30, a.fw, t, 0);
+  fall(b.x + b.fall * CW, yb + (b.s.top[b.fall] + 1) * CH, seaY + 30, b.fw, t, 1);
+  { const x0 = a.x + (a.s.cols - 7) * CW, y0 = ya + (a.s.top[a.s.cols - 7] - 1) * CH + 4, x1 = b.x + 3 * CW, y1 = yb + (b.s.top[3] - 1) * CH + 4, n = Math.ceil((x1 - x0) / CW);
+    for (let k = 0; k <= n; k++) { const v = k / n, sag = 4 * v * (1 - v) * (46 + Math.sin(t * 0.7) * 3), x = x0 + (x1 - x0) * v, y = y0 + (y1 - y0) * v + sag;
+      pput(x, y, '=', ROPE[1]); pput(x, y - CH * 2 + sag * 0.12, k % 4 === 0 ? '|' : '-', ROPE[k % 4 === 0 ? 2 : 0]); if (k % 4 === 0) pput(x, y - CH, '|', ROPE[0]); } }
+  // crystal hovering over the temple
+  { const tx = a.x + Math.round(a.s.cols * 44 / 96) * CW + 3, ty = ya + (a.s.top[Math.round(a.s.cols * 44 / 96)] - 23) * CH + Math.sin(t * 1.3) * 4, tw = Math.sin(t * 3);
+    gr = ctx.createRadialGradient(tx, ty, 0, tx, ty, 60); gr.addColorStop(0, 'rgba(190,250,255,.8)'); gr.addColorStop(0.3, 'rgba(120,230,255,.3)'); gr.addColorStop(1, 'rgba(120,230,255,0)'); ctx.fillStyle = gr; ctx.fillRect(tx - 60, ty - 60, 120, 120);
+    pput(tx, ty, tw > 0 ? '@' : '*', CRY[0]); pput(tx, ty - CH, '^', CRY[1]); pput(tx, ty + CH, 'v', CRY[1]); pput(tx - CW, ty, '<', CRY[1]); pput(tx + CW, ty, '>', CRY[1]); }
+  flush();
+  // cloud sea: a slow row of cumulus tops, then soft layered mist below
+  for (let k = 0; k < 9; k++) { const s = (170 + 90 * hash(k, 13)) * SC, x = ((k / 9 * 1.4 * W + hash(k, 11) * 80 + t * 5) % (W * 1.4)) - W * 0.2, y = seaY + 62 + 30 * hash(k, 14); puff(x, y, s, k + 20, false); }
+  puffShade(); flush();
+  gr = ctx.createLinearGradient(0, seaY - 40, 0, H); gr.addColorStop(0, 'rgba(226,234,255,0)'); gr.addColorStop(0.45, 'rgba(232,238,255,.6)'); gr.addColorStop(1, 'rgba(255,240,226,.85)'); ctx.fillStyle = gr; ctx.fillRect(0, seaY - 40, W, H - seaY + 40);
+  clouds(Math.round(ROWS * 0.74), ROWS + 8, t, -0.07, 0.03, 0.3, 4, CLD, CLW, sunX - 200, H, Math.pow(600 * SC, 2));
+  flush();
+  blit(isl[4].s, isl[4].x, isl[4].y + bob(4));
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

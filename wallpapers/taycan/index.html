@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Taycan</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07050a; }
+  body { background: radial-gradient(ellipse at 50% 50%, #1a1010 0%, #0b0709 55%, #040305 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(5px) brightness(1.4); mix-blend-mode: screen; opacity: .6; }
+  #scan { pointer-events: none; position: fixed; inset: 0;
+          background: repeating-linear-gradient(0deg, rgba(0,0,0,.18) 0 1px, transparent 1px 3px); }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<div id="scan"></div>
+<script src="clip.js"></script>
+<script>
+// ASCII video wallpaper: plays a short looping clip (luminance + RGB332 per cell) as coloured characters,
+// with floating hay dust on the sides. Frames are blended for smooth motion.
+const FPS = 20;
+const RAMP = " .'`:-~=+*cxoe%#&@";
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const { w: CWN, h: CHN, n: NF, fps: CLIP_FPS } = CLIP;
+const bin = Uint8Array.from(atob(CLIP.data), ch => ch.charCodeAt(0));
+const FS = CWN * CHN * 2;
+
+let W, H, DPR, cw, chh, ox, oy, motes = [];
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  chh = (H * 0.94) / CHN; cw = chh * 8 / 13;                 // keep the clip's aspect
+  ox = (W - cw * CWN) / 2; oy = (H - chh * CHN) / 2;
+  ctx.font = `bold ${Math.round(chh)}px Menlo, Monaco, monospace`;
+  ctx.textBaseline = 'top';
+  motes = Array.from({ length: 140 }, () => ({ x: Math.random() * W, y: Math.random() * H, v: 0.15 + Math.random() * 0.5, ph: Math.random() * 6.3, s: Math.random() }));
+}
+
+function cellColor(l, rgb, edge) {
+  let r = (rgb >> 5) * 36, gg = ((rgb >> 2) & 7) * 36, b = (rgb & 3) * 85;
+  if (l < 42) {                                               // black horse -> shaded blue-slate silhouette
+    const s = 0.45 + (l / 42) * 0.9; r = 60 * s; gg = 68 * s; b = 98 * s;
+  }
+  const k = 1.4 * edge;
+  return `rgb(${Math.min(255, r * k + 10) | 0},${Math.min(255, gg * k + 8) | 0},${Math.min(255, b * k + 12) | 0})`;
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  const pos = (t * CLIP_FPS) % NF, f0 = Math.floor(pos), f1 = (f0 + 1) % NF, a = pos - f0;
+  const A = f0 * FS, B = f1 * FS;
+  ctx.clearRect(0, 0, W, H);
+
+  // hay dust drifting up on both sides
+  for (const m of motes) {
+    m.y -= m.v; m.x += Math.sin(t * 0.6 + m.ph) * 0.3;
+    if (m.y < -10) { m.y = H + 10; m.x = Math.random() * W; }
+    const inClip = m.x > ox && m.x < ox + cw * CWN;
+    ctx.fillStyle = `rgba(255,${170 + m.s * 60 | 0},${90 + m.s * 60 | 0},${(inClip ? 0.25 : 0.55) * (0.5 + 0.5 * Math.sin(t * 2 + m.ph))})`;
+    ctx.fillText(m.s > 0.7 ? '*' : m.s > 0.35 ? '.' : "'", m.x, m.y);
+  }
+
+  // clip, bucketed by colour string to limit fillStyle changes
+  const buckets = new Map();
+  for (let y = 0; y < CHN; y++) for (let x = 0; x < CWN; x++) {
+    const i = (y * CWN + x) * 2;
+    const l = bin[A + i] * (1 - a) + bin[B + i] * a;
+    const rgb = a < 0.5 ? bin[A + i + 1] : bin[B + i + 1];
+    // soft fade at the clip's left/right edges so it melts into the background
+    const ex = Math.min(x, CWN - 1 - x) / 10, edge = Math.min(1, ex);
+    if (edge <= 0.05) continue;
+    const ch = RAMP[l < 42 ? 14 + ((x * 7 + y * 3) % 3) : Math.min(RAMP.length - 1, 1 + (l / 256 * (RAMP.length - 1)) | 0)];
+    if (ch === ' ') continue;
+    const col = cellColor(l, rgb, edge);
+    let arr = buckets.get(col); if (!arr) buckets.set(col, arr = []);
+    arr.push(x, y, ch);
+  }
+  for (const [col, arr] of buckets) {
+    ctx.fillStyle = col;
+    for (let k = 0; k < arr.length; k += 3) ctx.fillText(arr[k + 2], ox + arr[k] * cw, oy + arr[k + 1] * chh);
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

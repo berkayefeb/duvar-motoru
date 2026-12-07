@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Fırtınada Gemi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03060a; }
+  body { background: linear-gradient(180deg, #05080f 0%, #0b1320 28%, #132030 46%, #081320 60%, #030810 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A three-masted sailing ship fighting a night storm, in ASCII: huge rolling swells lift and tilt the hull,
+// torn sails flap from the yards, forked lightning cuts through two layers of cloud and lights the whole
+// scene, rain drives in on the wind, spray bursts over the bow and a lantern swings at the stern.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, last = 0;
+const PAL = [], BK = [], GLY = [];
+for (let i = 0; i < 128; i++) GLY.push(String.fromCharCode(i));
+const mix = (a, b, k) => Math.round(a + (b - a) * k);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+// every colour is a triple: normal, lit by lightning (cold; `own` colours ignore it), dimmed (reflections)
+function P(r, g, b, a, own) {
+  PAL.push(`rgba(${r},${g},${b},${a})`);
+  PAL.push(own ? PAL[PAL.length - 1] : `rgba(${mix(r, 215, .45)},${mix(g, 228, .45)},${mix(b, 255, .45)},${Math.min(1, a + .25).toFixed(2)})`);
+  PAL.push(`rgba(${mix(r, 10, .22)},${mix(g, 20, .22)},${mix(b, 40, .22)},${(a * .62).toFixed(2)})`);
+  BK.push([], [], []);
+  return PAL.length - 3;
+}
+const putc = (q, r, code, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = code; cob[i] = col; };
+const put = (q, r, ch, col) => putc(q, r, ch.charCodeAt(0), col);
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+function Pool(n) { this.n = 0; this.a = Array.from({ length: n }, () => ({ x: 0, y: 0, vx: 0, vy: 0, l: 0, k: 0 })); }
+const spawn = (p, x, y, vx, vy, l, k) => { if (p.n >= p.a.length) return; const o = p.a[p.n++]; o.x = x; o.y = y; o.vx = vx; o.vy = vy; o.l = l; o.k = k; };
+const kill = (p, i) => { const o = p.a[i]; p.a[i] = p.a[--p.n]; p.a[p.n] = o; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  init();
+}
+function render(lit, t) {
+  ctx.clearRect(0, 0, W, H);
+  under(lit, t);
+  for (let p = 0; p < BK.length; p++) BK[p].length = 0;
+  for (let i = 0; i < N; i++) { if (chb[i] <= 32) continue; let p = cob[i]; if (lit && p % 3 === 0) p++; BK[p].push(i); }
+  for (let p = 0; p < BK.length; p++) {
+    const b = BK[p], n = b.length; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let j = 0; j < n; j++) { const i = b[j]; ctx.fillText(GLY[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(0);
+  render(scene(t), t);
+}
+
+// lightning: a forked random-walk bolt (stored as q, r, char-code triples) plus a flickering flash counter
+let flash = 0, nextBolt = 2.5, boltX = 0, boltY = 0;
+const bolt = [];
+function grow(x, y, y1, depth) {
+  const drift = (Math.random() - .5) * 1.6;
+  while (y < y1) {
+    const nx = x + drift + (Math.random() - .5) * 2.8, a = Math.round(x), b = Math.round(nx);
+    bolt.push(a, y, b === a ? 124 : b > a ? 92 : 47);
+    if (depth === 0) bolt.push(a + 1, y, b === a ? 124 : b > a ? 92 : 47);
+    for (let k = Math.min(a, b) + 1; k < Math.max(a, b); k++) bolt.push(k, y, 95);
+    x = nx; y++;
+    if (depth < 2 && Math.random() < .1) grow(x, y, y + (y1 - y) * (.25 + Math.random() * .5), depth + 1);
+  }
+}
+function strike(t, xa, xb, ya, yb, gap) {
+  if (flash > 0) flash--;
+  else if (t > nextBolt) {
+    nextBolt = t + gap * (.4 + Math.random() * 1.2); flash = 9 + (Math.random() * 6 | 0); bolt.length = 0;
+    boltX = xa + Math.random() * (xb - xa); boltY = Math.round(ya); grow(boltX, boltY, Math.round(yb), 0);
+  }
+  return flash > 6 || flash === 4 || flash === 3;
+}
+function drawBolt(col) { for (let i = 0; i < bolt.length; i += 3) putc(bolt[i], bolt[i + 1], bolt[i + 2], col); }
+
+// wind-slanted rain streaks at three depths
+let rain;
+function initRain(n) { rain = new Float32Array(n * 3); for (let i = 0; i < n * 3; i += 3) { rain[i] = Math.random() * (COLS + 40); rain[i + 1] = Math.random() * ROWS; rain[i + 2] = Math.random(); } }
+function drawRain(RAIN, slant) {
+  for (let i = 0; i < rain.length; i += 3) {
+    const z = rain[i + 2], sp = 1.3 + z * 1.7;
+    rain[i + 1] += sp; rain[i] -= sp * slant;
+    if (rain[i + 1] >= ROWS) { rain[i + 1] = -Math.random() * 6; rain[i] = Math.random() * (COLS + 40); }
+    if (rain[i] < 0) rain[i] += COLS + 40;
+    const q = Math.floor(rain[i]), r = Math.floor(rain[i + 1]), lv = z < .45 ? 0 : z < .8 ? 1 : 2;
+    putc(q, r, 47, RAIN[lv]);
+    if (lv === 2) putc(Math.floor(rain[i] + slant), r - 1, 47, RAIN[1]);
+  }
+}
+
+// one rolling swell: surface height per column, then a body shaded from bright crest to dark trough, with foam
+function surf(w, q, t) { const a = q * w.k + t * w.w + w.ph; return w.base - w.A * (Math.sin(a) * .62 + Math.sin(a * 2.17 + 1.3) * .2 + Math.sin(a * .43 + w.ph * 2 - t * .2) * .3); }
+function drawWave(w, t, q0, q1, SEA, FOAM) {
+  const tk = Math.floor(t * 7), fade = 3 / (w.A * 1.5 + 2);
+  for (let q = q0; q < q1; q++) {
+    const s = surf(w, q, t), top = Math.floor(s), cr = (w.base - s) / w.A, steep = surf(w, q + 1, t) - s;
+    const r1 = Math.min(ROWS, top + w.d);
+    for (let r = Math.max(0, top); r < r1; r++) {
+      const d = r - top; let ch, col;
+      if (d === 0) {
+        if (cr > .55) { ch = hash(q, tk) > .5 ? 37 : 35; col = FOAM[1]; }
+        else if (cr > .2) { ch = 126; col = FOAM[0]; }
+        else { ch = steep > .3 ? 92 : steep < -.3 ? 47 : 126; col = SEA[Math.min(4, w.lv + 2)]; }
+      } else if (cr > .45 && d < 1.5 + cr * 3 && hash(q * 1.7 + tk, d + w.ph) < .5) { ch = d < 2 ? 42 : hash(q, d) < .5 ? 58 : 39; col = FOAM[0]; }
+      else {
+        const n = Math.sin(q * .31 + d * 1.1 + t * 1.7 + w.ph * 3) + Math.sin(q * .13 - t * .9 + d * .4);
+        ch = n > 1 ? 126 : n > .2 ? 61 : n > -.6 ? 45 : n > -1.3 ? 58 : 46;
+        col = SEA[clamp(Math.round(w.lv + 1.9 + cr * .9 - d * fade + (n > 1.1 ? .8 : 0)), 0, 4)];
+      }
+      const i = r * COLS + q; chb[i] = ch; cob[i] = col;
+    }
+  }
+}
+
+const RAMP = ' .:-=+*#%';
+const CLF = [P(46, 58, 84, .4), P(58, 72, 100, .55), P(74, 88, 120, .7)];
+const CLN = [P(60, 68, 94, .6), P(82, 92, 122, .78), P(106, 116, 150, .9), P(136, 146, 180, 1)];
+const RAINC = [P(130, 150, 190, .22), P(150, 170, 210, .38), P(185, 200, 235, .55)];
+const SEA = [P(14, 44, 78, .6), P(20, 62, 104, .75), P(28, 86, 134, .85), P(48, 118, 168, .95), P(88, 160, 205, 1)];
+const FOAM = [P(180, 210, 235, .8), P(240, 248, 255, 1)];
+const HULL = [P(40, 28, 24, 1), P(84, 54, 36, 1), P(124, 82, 48, 1), P(164, 114, 66, 1)];
+const MAST = P(104, 74, 50, 1), ROPE = P(120, 110, 96, .7);
+const SAIL = [P(124, 116, 100, .9), P(176, 166, 142, 1), P(220, 210, 182, 1)];
+const FLAG = P(210, 40, 50, 1), LAMP = P(255, 238, 160, 1, 1), WARM = P(255, 180, 84, 1, 1), WARMD = P(255, 150, 60, .6, 1);
+const BOLT = P(228, 236, 255, 1);
+
+let hz, waves, spray, shx = 0, shy = 0, shc = 1, shs = 0, shAng = 0, lampQ = 0, lampR = 0, prevBow = 0, sheetL = 0, sheetX = 0, sheetY = 0, built = false;
+const SL = 3, SC = 1.22;                          // the swell the ship rides on
+const SW = 84, SH = 46, OX = 37, OY = 5, spr = new Uint8Array(SW * SH), aux = new Uint8Array(SW * SH);
+
+// the ship is painted once into a class map (hull, mast, sail, torn sail, rigging...) and sampled rotated
+const S = (x, y, k, a) => { x = Math.round(x) + OX; y = Math.round(y) + OY; if (x < 0 || y < 0 || x >= SW || y >= SH) return; spr[y * SW + x] = k; aux[y * SW + x] = a || 0; };
+function rope(x0, y0, x1, y1) {
+  const dx = x1 - x0, dy = y1 - y0, n = Math.max(Math.abs(dx), Math.abs(dy)), k = Math.abs(dy) < Math.abs(dx) * .45 ? 17 : dx * dy > 0 ? 9 : 10;
+  for (let i = 0; i <= n; i++) { const x = Math.round(x0 + dx * i / n) + OX, y = Math.round(y0 + dy * i / n) + OY; if (x >= 0 && y >= 0 && x < SW && y < SH && !spr[y * SW + x]) spr[y * SW + x] = k; }
+}
+function sail(mx, y0, y1, hw0, hw1, kind) {
+  for (let x = -hw1 - 1; x <= hw1 + 1; x++) S(mx + x, y1 + 1, 6);
+  if (kind === 13) { for (let x = -hw1; x <= hw1; x++) S(mx + x, y1, 13); return; }
+  for (let y = y0; y <= y1; y++) { const hw = Math.round(hw0 + (hw1 - hw0) * (y - y0) / (y1 - y0));
+    for (let x = -hw; x <= hw; x++) { if (kind === 8 && x === 0) continue; S(mx + x, y, kind, kind === 8 ? 255 * (y1 - y) / (y1 - y0) : x === -hw ? 1 : x === hw ? 2 : 0); } }
+}
+function buildShip() {
+  for (let y = -5; y <= 4; y++) { const xl = -27 + Math.max(0, 3 - y) * .6, xr = 25 + y * 1.3; for (let x = Math.round(xl); x <= xr; x++) S(x, y, y < 0 ? 12 : y < 3 ? 1 : y === 3 ? 2 : 3); }
+  for (let y = 5; y <= 8; y++) for (let x = -28; x <= -14; x++) S(x, y, y === 8 ? 3 : 2);
+  for (const x of [-26, -23, -20, -17]) S(x, 6, 4);
+  S(-24, 3, 4); S(-21, 3, 4);
+  for (let x = -10; x <= 16; x += 5) S(x, 2, 18);
+  for (let y = 5; y <= 6; y++) for (let x = 18; x <= 25 + y * 1.3; x++) S(x, y, y === 6 ? 3 : 2);
+  for (let i = 0; i <= 12; i++) S(32 + i, 6.4 + i * .42, 14);
+  for (let y = 9; y <= 12; y++) S(-28, y, 15);
+  S(-29, 12, 14); S(-30, 12, 14);
+  for (const [x, top, y0] of [[-18, 28, 9], [0, 37, 5], [17, 32, 7]]) for (let y = y0; y <= top; y++) S(x, y, 5);
+  sail(0, 9, 17, 9, 8, 8); sail(0, 20, 27, 8, 6, 7); sail(0, 30, 34, 5, 4, 8);
+  sail(17, 9, 16, 7, 7, 13); sail(17, 19, 25, 7, 5, 7); sail(17, 28, 30, 4, 3, 8);
+  sail(-18, 11, 18, 6, 6, 8); sail(-18, 21, 25, 5, 4, 13);
+  rope(17, 32, 44, 11); rope(0, 37, 17, 32); rope(-18, 28, 0, 37); rope(-18, 28, -28, 9); rope(17, 25, 38, 9);
+  for (const [x, top] of [[-18, 28], [0, 37], [17, 32]]) { rope(x, top * .62, x - 5, 5); rope(x, top * .62, x + 5, 5); }
+}
+const wq = (x, y) => Math.round(shx + SC * (x * CW * shc - y * CH * shs) / CW), wr = (x, y) => Math.round(shy - SC * (x * CW * shs + y * CH * shc) / CH);
+
+function init() {
+  if (!built) { buildShip(); built = true; spray = new Pool(420); }
+  hz = Math.floor(ROWS * .46);
+  waves = [];
+  for (let i = 0; i < 8; i++) { const p = (i + 1) / 8;
+    waves.push({ base: hz + 1 + Math.pow(p, 1.25) * (ROWS - hz + 2), A: .6 + p * 9, k: .075 / (.2 + p * 1.6), w: .7 + p * .8, ph: i * 2.3, lv: i < 2 ? 0 : i < 5 ? 1 : 2, d: ROWS }); }
+  waves[SL].k = .056; waves[SL].A = 6.2; waves[SL].w = 1.05;
+  for (let i = 0; i < 7; i++) waves[i].d = Math.ceil(waves[i + 1].base - waves[i].base + waves[i + 1].A + waves[i].A + 3);
+  initRain(720);
+}
+
+function drawShip(t) {
+  const w = waves[SL], cx = Math.round(COLS * .47);
+  const yl = surf(w, cx - 18, t), ym = surf(w, cx, t), yr = surf(w, cx + 18, t);
+  shx = cx; shy = (yl + ym + yr) / 3 + .6; shAng = Math.atan2((yl - yr) * CH, 36 * CW) * .9 + Math.sin(t * .8) * .03;
+  shc = Math.cos(shAng); shs = Math.sin(shAng);
+  const mast = shAng > .1 ? 92 : shAng < -.1 ? 47 : 124, r0 = Math.max(0, Math.floor(shy) - 56), r1 = Math.min(ROWS - 1, Math.floor(shy) + 9);
+  for (let r = r0; r <= r1; r++) for (let q = cx - 62; q <= cx + 66; q++) {
+    const dx = (q - cx) * CW, dy = (shy - r) * CH;
+    const sx = Math.round((dx * shc + dy * shs) / (CW * SC)), sy = Math.round((-dx * shs + dy * shc) / (CH * SC)), ix = sx + OX, iy = sy + OY;
+    if (ix < 0 || iy < 0 || ix >= SW || iy >= SH) continue;
+    const k = spr[iy * SW + ix]; if (!k) continue;
+    let ch, col;
+    switch (k) {
+      case 1: ch = (sx + sy * 2) % 5 === 0 ? 124 : 61; col = HULL[1]; break;
+      case 2: ch = 35; col = HULL[2]; break;
+      case 3: ch = 61; col = HULL[3]; break;
+      case 4: ch = 111; col = hash(sx, Math.floor(t * 5)) > .15 ? LAMP : WARM; break;
+      case 5: case 15: ch = mast; col = MAST; break;
+      case 6: ch = 61; col = HULL[3]; break;
+      case 7: { const a = aux[iy * SW + ix], v = Math.sin(sx * .5 + sy * .4 - t * 4) * .5 + .5, lv = v > .62 ? 2 : v > .28 ? 1 : 0;
+        ch = a === 1 ? 40 : a === 2 ? 40 : lv === 2 ? 35 : lv === 1 ? 37 : 61; col = SAIL[lv]; break; }
+      case 8: { const f = aux[iy * SW + ix] / 255, thr = -1.7 + f * 2.5;
+        const n = Math.sin(sx * 1.7 + sy * .9) + Math.sin(sx * .6 - sy * 1.3 + 2) + .6 * Math.sin(t * 6 + sx * .8 + sy * .5);
+        if (n < thr) continue; ch = n < thr + .5 ? 59 : 37; col = SAIL[n < thr + .5 ? 0 : 1]; break; }
+      case 9: ch = 47; col = ROPE; break;
+      case 10: ch = 92; col = ROPE; break;
+      case 12: ch = 61; col = HULL[0]; break;
+      case 13: ch = 119; col = SAIL[1]; break;
+      case 14: ch = 95; col = HULL[3]; break;
+      case 17: ch = 45; col = ROPE; break;
+      default: ch = 35; col = HULL[0];
+    }
+    putc(q, r, ch, col);
+  }
+  // pennant streaming from the main mast, stern lantern swinging on its arm
+  for (let i = 1; i <= 7; i++) { const y = 38 + Math.sin(i * .9 - t * 9) * .9 * i / 7; put(wq(-i, y), wr(-i, y), i % 2 ? '~' : '=', FLAG); }
+  const aq = wq(-30, 11), ar = wr(-30, 11), th = Math.sin(t * 2.3) * .55 - shAng * 1.6 + Math.sin(t * 1.1) * .25;
+  lampQ = Math.round(aq + Math.sin(th) * 3.2); lampR = ar + 2;
+  put(Math.round(aq + Math.sin(th) * 1.5), ar + 1, th > .25 ? '\\' : th < -.25 ? '/' : '|', ROPE);
+  for (let y = -3; y <= 3; y++) for (let x = -6; x <= 6; x++) { const d = Math.hypot(x, y * ASP) / 6.5; if (d < 1 && hash(x + Math.floor(t * 9), y) < (1 - d) * .5) put(lampQ + x, lampR + y, d < .45 ? '*' : '.', d < .45 ? WARM : WARMD); }
+  put(lampQ - 1, lampR, '(', WARM); put(lampQ + 1, lampR, ')', WARM); put(lampQ, lampR, '@', LAMP);
+  // the bow slamming down into a swell throws spray back over the deck
+  const bowY = shy - SC * (31 * CW * shs + CH * shc) / CH, bq = wq(31, 0);
+  if (bowY - prevBow > .16) for (let i = 0; i < 7; i++) spawn(spray, bq - 2 + Math.random() * 6, bowY + 1, -(.1 + Math.random() * 1.7), -(.7 + Math.random() * 2), 12 + Math.random() * 12, 0);
+  prevBow = bowY;
+  const hx = -26 + Math.random() * 54; spawn(spray, wq(hx, 0), surf(w, wq(hx, 0), t) - 1, -(.2 + Math.random() * .8), -(.2 + Math.random() * .8), 6 + Math.random() * 6, 0);
+}
+
+function scene(t) {
+  const lit = strike(t, COLS * .05, COLS * .95, 1, hz + 3, 5.5);
+  if (sheetL > 0) sheetL--; else if (Math.random() < .014) { sheetL = 4 + (Math.random() * 5 | 0); sheetX = Math.random() * COLS; sheetY = Math.random() * hz * .7; }
+  // two cloud decks: a slow far one and a faster, heavier near one; sheet lightning glows inside them
+  const cr = Math.floor(ROWS * .5);
+  for (let r = 0; r < cr; r++) {
+    const fall = 1 - r / cr, w1 = Math.sin(r * .23 + t * .04) * 1.5, w2 = Math.sin(r * .15 - t * .07) * 2, sy = (r - sheetY) * ASP;
+    for (let q = 0; q < COLS; q++) {
+      const b = Math.sin(q * .031 + t * .22 + w2) * .6 + Math.sin(q * .011 + r * .21 - t * .11) * .55 + Math.sin(q * .14 + r * .4 + t * .5) * .2 + fall * .9 - .5;
+      let col;
+      const i = r * COLS + q;
+      if (b > .05) { chb[i] = RAMP.charCodeAt(Math.min(8, 1 + Math.floor(b * 5))); col = CLN[Math.min(3, Math.floor(b * 3))]; }
+      else {
+        const a = Math.sin(q * .05 + t * .1 + w1) * .55 + Math.sin(q * .023 - t * .04 + r * .17) * .6 + fall * 1.05 - .3;
+        if (a < .05) continue;
+        chb[i] = RAMP.charCodeAt(Math.min(8, 1 + Math.floor(a * 4))); col = CLF[Math.min(2, Math.floor(a * 2.4))];
+      }
+      if (sheetL && (q - sheetX) * (q - sheetX) + sy * sy < 700) col++;
+      cob[i] = col;
+    }
+  }
+  if (flash > 2) drawBolt(BOLT);
+  for (let i = 0; i < SL; i++) drawWave(waves[i], t, 0, COLS, SEA, FOAM);
+  drawShip(t);
+  for (let i = SL; i < 8; i++) {
+    const w = waves[i];
+    drawWave(w, t, 0, COLS, SEA, FOAM);
+    // spume torn off the breaking crests by the wind
+    if (i > SL) for (let k = 0; k < 5; k++) { const q = Math.random() * COLS, s = surf(w, q, t); if ((w.base - s) / w.A > .55) spawn(spray, q, s - 1, -(1 + Math.random() * 1.6), -Math.random() * .9, 8 + Math.random() * 10, 0); }
+  }
+  for (let i = spray.n - 1; i >= 0; i--) { const o = spray.a[i];
+    o.x += o.vx; o.y += o.vy; o.vy += .11; o.vx -= .03;
+    if (--o.l <= 0) { kill(spray, i); continue; }
+    put(Math.round(o.x), Math.round(o.y), o.l > 10 ? '*' : o.l > 5 ? "'" : '.', FOAM[o.l > 7 ? 1 : 0]); }
+  drawRain(RAINC, .5);
+  return lit;
+}
+function under(lit) {
+  if (lit) { ctx.fillStyle = 'rgba(170,190,235,.09)'; ctx.fillRect(0, 0, W, H); }
+  const x = lampQ * CW + 3, y = lampR * CH + 5, gr = ctx.createRadialGradient(x, y, 0, x, y, 95);
+  gr.addColorStop(0, 'rgba(255,190,90,.4)'); gr.addColorStop(1, 'rgba(255,190,90,0)');
+  ctx.fillStyle = gr; ctx.fillRect(x - 95, y - 95, 190, 190);
+}
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

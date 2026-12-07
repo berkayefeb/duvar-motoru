@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kapadokya Balonları</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1a1438; }
+  body { background: linear-gradient(180deg, #1d1746 0%, #46286a 16%, #8e3f7c 32%, #d6627a 45%, #f48a62 54%, #fbb866 60%, #8a4048 64%, #3a1c2c 78%, #1c0e1a 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.65) saturate(1.4); mix-blend-mode: screen; opacity: .8; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Sunrise over Cappadocia, in ASCII: five warm layers of tuff valleys and capped fairy chimneys (with
+// tiny lit cave windows) under a snow-topped volcano, valley mist, and a sky full of hot-air balloons at
+// different depths - striped, zigzag, spiral and checkered envelopes that slowly rotate, with burners
+// that flare and light them from inside. Birds cross the pink-orange sky in V formations.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const TEX = ["..:", ".::", ":;:", ";%:", "%#&"];
+let W, H, DPR, COLS, ROWS, N, chb, cob, zb, sch, sco, sz, hz, bases, wins, balloons, birds, sunQ, sunR;
+
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const sh = (r, g, b, k) => P(Math.min(255, Math.round(r * k)), Math.min(255, Math.round(g * k)), Math.min(255, Math.round(b * k)));
+// terrain layers far -> near: [sunlit, mid, shade, cap dark, cap lit]
+const LAY = [
+  [P(236, 170, 170, .8), P(196, 132, 156, .75), P(160, 104, 140, .7), 0, 0],
+  [P(250, 176, 138), P(214, 130, 122), P(170, 96, 110), P(130, 72, 92), P(190, 110, 104)],
+  [P(255, 180, 120), P(214, 116, 88), P(160, 78, 74), P(112, 52, 60), P(176, 90, 72)],
+  [P(250, 160, 100), P(176, 88, 64), P(120, 54, 52), P(80, 36, 44), P(140, 70, 56)],
+  [P(196, 104, 70), P(96, 46, 44), P(58, 26, 34), P(40, 18, 26), P(110, 54, 46)]];
+const SNOW = [P(255, 236, 226), P(232, 190, 206)];
+const SUN = [P(255, 252, 225), P(255, 232, 150), P(255, 196, 110), P(255, 170, 110, .55), P(255, 190, 130, .28)];
+const CLOUD = [P(170, 110, 180, .4), P(236, 130, 160, .5), P(255, 170, 140, .62), P(255, 214, 150, .8)];
+const STAR = P(235, 220, 255, .5), MIST = [P(255, 214, 190, .3), P(255, 226, 205, .5)];
+const WIN = [P(255, 190, 90), P(255, 236, 160)], BIRD = P(52, 26, 50), BIRDF = P(96, 50, 84, .8);
+// balloon hues: [shade, mid, sunlit, lit by burner]
+const HUE = [[226, 52, 56], [246, 130, 38], [250, 204, 60], [70, 176, 96], [40, 170, 180], [56, 110, 220], [140, 84, 210], [240, 104, 170], [246, 236, 222], [44, 52, 110]]
+  .map(([r, g, b]) => [sh(r, g, b, .58), sh(r, g, b, .86), sh(r + 20, g + 20, b + 20, 1.08), P(Math.min(255, r + 120), Math.min(255, g + 110), Math.min(255, b + 40))]);
+const FLAME = [P(255, 150, 50), P(255, 214, 100), P(255, 250, 215)], ROPE = P(70, 44, 52), BASK = [P(150, 96, 60), P(96, 58, 44)];
+const bg = document.createElement("canvas"), bgx = bg.getContext("2d");
+const BK = PAL.map(() => []);
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col, z) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (zb[i] > z) return; chb[i] = ch; cob[i] = col; zb[i] = z; };
+const sput = (q, r, ch, col, z) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; sch[i] = ch; sco[i] = col; sz[i] = z; };
+
+function chimney(cx, baseRow, hgt, w, li, z) {
+  const L = LAY[li], capH = Math.max(1, Math.round(hgt * 0.17)), capHalf = Math.floor(0.4 + Math.pow(capH / hgt, 0.75) * w) + 1;
+  for (let y = 0; y < hgt + 4; y++) {
+    const u = Math.min(1.15, y / hgt), cap = y < capH, r = baseRow - hgt + y;
+    const half = cap ? (y === 0 ? Math.max(0, capHalf - 1) : capHalf) : Math.floor(0.4 + Math.pow(u, 0.75) * w);
+    for (let x = -half; x <= half; x++) {
+      const k = half ? x / half : 0; let ch, col;
+      if (cap) { ch = half === 0 ? '^' : y === 0 ? (Math.abs(x) === half ? '.' : '_') : x === -half ? '(' : x === half ? ')' : '#'; col = k < -0.2 ? L[4] : L[3]; }
+      else { ch = x === -half ? '/' : x === half ? '\\' : (r % 4 === 0 ? "=" : TEX[li][Math.floor(hash(cx + x * 3, r) * 3)]); col = k < -0.3 ? L[0] : k > 0.35 ? L[2] : L[1]; }
+      sput(cx + x, r, ch, col, z);
+    }
+    if (li >= 2 && !cap && half >= 2 && y > hgt * 0.45 && y < hgt && hash(cx, y * 7) < 0.13) wins.push({ q: cx + Math.round((hash(cx + 1, y) - 0.5) * (half - 1)), r, z, ph: hash(cx, y) * 6.3 });
+  }
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); zb = new Uint8Array(N);
+  sch = new Array(N); sco = new Uint8Array(N); sz = new Uint8Array(N);
+  hz = Math.floor(ROWS * 0.6); seed = 4242; wins = []; bases = [];
+  sunQ = Math.floor(COLS * 0.3); sunR = hz - 1;
+  for (let li = 0; li < 5; li++) {
+    const f = li / 4, base = hz + Math.round(Math.pow(f, 1.2) * (ROWS - hz) * 0.74), A = 1.5 + f * 4.5, z = 10 + li * 10, L = LAY[li];
+    const p1 = rnd() * 9, p2 = rnd() * 9, p3 = rnd() * 9, top = new Int16Array(COLS);
+    bases.push(base);
+    for (let q = 0; q < COLS; q++) {
+      let n = Math.sin(q * 0.02 * (1 + f) + p1) * 0.6 + Math.sin(q * 0.055 + p2) * 0.32 + Math.sin(q * 0.14 + p3) * 0.12;
+      n = Math.max(-0.5, Math.min(0.42, n)) * 2;                       // clipped -> flat-topped mesas
+      let y = base - n * A;
+      if (li === 0) { const d = Math.abs(q - COLS * 0.7) / (COLS * 0.17); y -= Math.pow(Math.max(0, 1 - d), 1.5) * ROWS * 0.17 + (d < 0.03 ? -1 : 0); }
+      if (li === 4) { const e = Math.abs(q / COLS - 0.5) * 2; y -= Math.pow(e, 2.5) * ROWS * 0.07 - 2; }
+      top[q] = Math.round(y);
+    }
+    for (let q = 0; q < COLS; q++) {
+      const t0 = top[q], sl = top[Math.min(COLS - 1, q + 1)] - top[Math.max(0, q - 1)];
+      for (let r = Math.max(0, t0); r < ROWS; r++) {
+        const d = r - t0, strata = (r + Math.round(Math.sin(q * 0.07 + li * 2) * 1.6)) % 4 === 0, h = hash(q + li * 31, r);
+        let ch, col;
+        if (d === 0) { ch = sl < 0 ? '/' : sl > 0 ? '\\' : '_'; col = sl > 0 ? L[1] : L[0]; }
+        else if (strata) { ch = h < 0.7 ? '=' : '-'; col = L[2]; }
+        else { ch = TEX[li][Math.floor(h * 3)]; col = h < 0.22 ? L[0] : h < 0.8 ? L[1] : L[2]; }
+        if (li === 0 && t0 < base - A - 4 && d < 1 + (base - A - 4 - t0) * 0.45 + Math.sin(q * 1.3) * 1.2) { col = SNOW[sl > 0 || h < 0.3 ? 1 : 0]; ch = d === 0 ? ch : h < 0.5 ? '*' : '"'; }
+        sput(q, r, ch, col, z);
+      }
+    }
+    if (li === 0) continue;
+    // clusters of fairy chimneys standing on this ridge; the nearest layer frames the two sides
+    const clusters = li === 4 ? [0.04, 0.13, 0.21, 0.8, 0.88, 0.97, 0.55] : Array.from({ length: 3 + li }, (_, k) => (k + 0.15 + rnd() * 0.7) / (3 + li));
+    for (const cxf of clusters) {
+      const n = 1 + Math.floor(rnd() * 3.4), small = li === 4 && cxf > 0.4 && cxf < 0.6;
+      let cx = Math.round(cxf * COLS - n * (1 + f * 3));
+      for (let k = 0; k < n; k++) {
+        const big = li === 4 && !small, w = (1.6 + f * 3.4 + (big ? 2 : 0)) * (0.65 + rnd() * 0.6), hgt = Math.round((3 + f * 7 + (big ? 9 : 0)) * (0.6 + rnd() * 0.7));
+        const qq = Math.max(0, Math.min(COLS - 1, cx));
+        chimney(cx, top[qq] + 1, hgt, w, li, z);
+        cx += Math.round(w * (1.2 + rnd() * 1.3)) + 1;
+      }
+    }
+  }
+  // solid colour under each terrain cell (one pixel per cell, scaled up every frame) so layers read as masses
+  bg.width = COLS; bg.height = ROWS;
+  const im = bgx.createImageData(COLS, ROWS), BG = [[150, 100, 134], [164, 94, 98], [146, 72, 62], [104, 50, 46], [46, 21, 30]];
+  for (let i = 0; i < N; i++) { if (!sz[i]) continue; const li = sz[i] / 10 - 1, L = LAY[li], k = sco[i], B = BG[li];
+    const v = k === SNOW[0] ? 1.5 : k === SNOW[1] ? 1.2 : k === L[0] ? 1.2 : k === L[2] || k === L[3] ? 0.78 : 1;
+    im.data[i * 4] = Math.min(255, B[0] * v); im.data[i * 4 + 1] = Math.min(255, B[1] * v); im.data[i * 4 + 2] = Math.min(255, B[2] * v); im.data[i * 4 + 3] = li === 0 ? 215 : 255; }
+  bgx.putImageData(im, 0, 0);
+  // balloons, far (small, low, slow) to near (big, fast)
+  const NB = Math.max(12, Math.round(COLS / 13));
+  balloons = [];
+  for (let k = 0; k < NB; k++) {
+    const d = (k + 0.5) / NB, R = 2.6 + Math.pow(d, 1.7) * 10.5, a = Math.floor(rnd() * 10);
+    balloons.push({ d, R, x0: ((k * 0.618 + rnd() * 0.1) % 1) * (COLS + 60), vx: (0.22 + d * 0.75) * (0.8 + rnd() * 0.4),
+      y0: Math.max(R / ASP + 5 + d * 4, ROWS * (0.5 - d * 0.22) - rnd() * ROWS * (0.12 + d * 0.16) + (1 - d) * 3), amp: 1.5 + d * 4 + rnd() * 2, bw: 0.04 + rnd() * 0.05, ph: rnd() * 6.3,
+      pat: k % 6, G: 6 + 2 * Math.floor(rnd() * 3), B: 4 + Math.floor(rnd() * 4), hue: [a, (a + 1 + Math.floor(rnd() * 4)) % 10, (a + 5 + Math.floor(rnd() * 3)) % 10],
+      rot: (rnd() - 0.5) * 0.12, br: 0.07 + rnd() * 0.06, z: d < 0.18 ? 15 : d < 0.36 ? 25 : d < 0.55 ? 35 : 60 });
+  }
+  birds = [];
+  for (let f = 0; f < 3; f++) { const n = f === 2 ? 5 : 9, far = f === 1;
+    for (let k = 0; k < n; k++) { const s = Math.ceil(k / 2) * (k % 2 ? 1 : -1);
+      birds.push({ f, far, dx: Math.abs(s) * (far ? 2.2 : 4), dy: s * (far ? 0.8 : 1.3), ph: rnd() * 6.3 }); } }
+}
+
+function balloon(b, t) {
+  const R = b.R, Ry = R / ASP * 1.06, span = COLS + 6 * R + 20;
+  const cx = ((b.x0 + b.vx * t) % span) - 3 * R - 10, cy = b.y0 + Math.sin(t * b.bw + b.ph) * b.amp;
+  if (cx < -R - 2 || cx > COLS + R + 2) return;
+  const ph = (t * b.br + b.ph) % 1, burn = ph < 0.3 ? Math.sin(ph / 0.3 * Math.PI) * (0.75 + 0.25 * hash(Math.floor(t * 12), b.ph)) : 0;
+  const z = b.z, H3 = b.hue, bot = Ry * 1.5, rot = t * b.rot + b.ph, icx = Math.round(cx);
+  const y0 = Math.round(cy - Ry), y1 = Math.round(cy + bot);
+  for (let r = y0; r <= y1; r++) {
+    const ry = r - cy; let w;
+    if (ry <= 0) w = R * Math.sqrt(Math.max(0, 1 - (ry / Ry) * (ry / Ry)));
+    else { const u = Math.min(1, ry / bot); w = R * (0.17 + 0.83 * Math.pow(Math.cos(u * 1.5708), 1.25)); }
+    const hw = Math.round(w - 0.2); if (w < 0.5) { put(icx, r, '_', HUE[H3[0]][1], z); continue; }
+    const vv = (ry + Ry) / (Ry + bot);
+    for (let x = -hw; x <= hw; x++) {
+      const nx = Math.max(-1, Math.min(1, (x + (cx - icx) * 0) / w)), ga = (Math.asin(nx) / Math.PI + 0.5) * b.G + rot, gi = Math.floor(ga);
+      let k;
+      switch (b.pat) {
+        case 0: k = ((gi % 3) + 3) % 3; break;                                     // three-colour gores
+        case 1: k = Math.floor(vv * b.B * 1.4) % 2 ? 1 : 0; break;                 // horizontal bands
+        case 2: k = Math.floor(vv * b.B + Math.abs(ga - gi - 0.5) * 2.2) % 3; break; // zigzag
+        case 3: k = (((gi + Math.floor(vv * b.B * 1.5)) % 3) + 3) % 3; break;      // spiral
+        case 4: k = (gi + Math.floor(vv * b.B * 1.3)) & 1; break;                  // checker
+        default: k = vv > 0.36 && vv < 0.5 ? 1 : vv > 0.3 && vv < 0.56 ? 2 : (gi & 1 ? 0 : 2);   // belt
+      }
+      const hue = HUE[H3[k]], light = -nx * 0.62 - (ry / Ry) * 0.12 + 0.5 + (hash(x, r) - 0.5) * 0.12;
+      let s = light > 0.72 ? 2 : light > 0.3 ? 1 : 0;
+      if (burn > 0.1 && ry > -Ry * 0.25 && Math.abs(nx) < 0.3 + burn * 0.55 && vv > 0.42 + (1 - burn) * 0.3 - (1 - Math.abs(nx)) * 0.25) s = 3;
+      const edge = x === -hw ? '(' : x === hw ? ')' : null;
+      put(icx + x, r, R < 4 ? (edge || 'O') : edge || (s === 3 ? '@' : s === 2 ? '@' : s === 1 ? '#' : '%'), hue[s], z);
+    }
+  }
+  // skirt, ropes, burner flame and basket
+  const mouth = Math.max(0.6, R * 0.17), gap = Math.max(1, Math.round(R * 0.3)), bw = Math.max(0, Math.round(R * 0.14)), bh = Math.max(1, Math.round(R * 0.13));
+  for (let k = 1; k <= gap; k++) {
+    const r = y1 + k, e = Math.round(mouth + (bw - mouth) * k / gap);
+    if (e > 0) { put(icx - e, r, e > bw ? '\\' : '|', ROPE, z); put(icx + e, r, e > bw ? '/' : '|', ROPE, z); }
+    if (burn > 0.12 && k <= Math.ceil(gap * (0.4 + burn * 0.6))) put(icx, r, k === 1 ? (burn > 0.6 ? 'A' : '^') : '*', FLAME[k === gap ? 0 : burn > 0.6 ? 2 : 1], z);
+    else if (e === 0) put(icx, r, '|', ROPE, z);
+  }
+  for (let k = 1; k <= bh; k++) for (let x = -bw; x <= bw; x++) put(icx + x, y1 + gap + k, k === 1 && bh > 1 ? '=' : '#', BASK[k === 1 ? 0 : 1], z);
+  if (burn > 0.12 && glowN < 24) { glows[glowN * 3] = icx * CW + CW / 2; glows[glowN * 3 + 1] = (y1 - Ry * 0.3) * CH; glows[glowN * 3 + 2] = R * CW * (0.8 + burn * 0.5) + burn * 0.001; glowA[glowN++] = burn; }
+}
+const glows = new Float32Array(72), glowA = new Float32Array(24); let glowN = 0;
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 100;
+  for (let i = 0; i < N; i++) chb[i] = sch[i];
+  cob.set(sco); zb.set(sz); glowN = 0;
+
+  // sky: fading stars up high, long streaky clouds lit gold near the horizon
+  for (let r = 2; r < hz + 2; r++) {
+    const f = r / hz;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q; if (zb[i]) continue;
+      const n = Math.sin(q * 0.028 + t * 0.021 + Math.sin(r * 0.33 + q * 0.004) * 1.7) + Math.sin(q * 0.011 - t * 0.012 + r * 0.55) * 0.9 + Math.sin(q * 0.09 + r * 1.1 + t * 0.03) * 0.25;
+      const th = 1.2 - Math.sin(f * 3.1) * 0.25;
+      if (n > th) { const k = n - th; chb[i] = k > 0.42 ? '=' : k > 0.2 ? '~' : '-'; cob[i] = CLOUD[Math.min(3, Math.floor(f * 3.3 + k * 1.2))]; }
+      else if (f < 0.38 && hash(q, r) > 0.992 + f * 0.02) { chb[i] = hash(q + Math.floor(t * 1.5), r) < 0.5 ? '.' : '+'; cob[i] = STAR; }
+    }
+  }
+  // sun rising behind the far ridge, with slowly turning rays
+  const SR = 8;
+  for (let y = -26; y <= 3; y++) for (let x = -60; x <= 60; x++) {
+    const d = Math.hypot(x, y * ASP);
+    if (d < SR) put(sunQ + x, sunR + y, d < SR * 0.55 ? '@' : d < SR * 0.85 ? '#' : '*', SUN[d < SR * 0.55 ? 0 : d < SR * 0.85 ? 1 : 2], 5);
+    else if (d < 58) { const a = Math.atan2(y * ASP, x), ray = Math.sin(a * 14 + t * 0.12) + Math.sin(a * 5 - t * 0.07) * 0.5, I = (1 - d / 58);
+      if (ray > 0.75 && hash(x + Math.floor(t * 3), y) < I * 0.75) put(sunQ + x, sunR + y, d < 20 ? '*' : d < 36 ? '+' : '.', SUN[d < 18 ? 2 : d < 36 ? 3 : 4], 4); }
+  }
+  // lit cave windows
+  for (const w of wins) { const k = Math.sin(t * 2 + w.ph) > -0.7; put(w.q, w.r, k ? 'o' : '.', WIN[Math.sin(t * 5 + w.ph * 3) > 0.5 ? 1 : 0], w.z); }
+  // mist pooling in the valleys between layers
+  for (let li = 1; li < 5; li++) {
+    const b = bases[li], z = li * 10 + 5;
+    for (let r = b - 3; r <= b + 2; r++) for (let q = 0; q < COLS; q++) {
+      const n = Math.sin(q * 0.045 + t * 0.06 * (li % 2 ? 1 : -1) + li * 2 + r * 0.4) + Math.sin(q * 0.12 - t * 0.04 + r) * 0.6;
+      if (n > 0.7 + Math.abs(r - b) * 0.14) put(q, r, n > 1.15 ? "~" : "-", MIST[n > 1.15 ? 1 : 0], z);
+    }
+  }
+  for (const b of balloons) balloon(b, t);
+  // birds: three flocks in V formation
+  for (const b of birds) {
+    const sp = b.far ? 1.1 : b.f ? 2.6 : 2, span = COLS + 80;
+    const lx = b.f === 0 ? span - ((t * sp) % span) - 20 : ((t * sp + b.f * 90) % span) - 30, dir = b.f === 0 ? 1 : -1;
+    const ly = ROWS * (b.f === 0 ? 0.3 : b.f === 1 ? 0.47 : 0.14) + Math.sin(t * 0.13 + b.f * 2) * ROWS * 0.06;
+    const q = Math.round(lx + b.dx * dir), r = Math.round(ly + b.dy + Math.sin(t * 0.9 + b.ph) * 0.6), fl = Math.sin(t * (b.far ? 9 : 7) + b.ph);
+    if (b.far) put(q, r, fl > 0 ? 'v' : '-', BIRDF, 12);
+    else { put(q, r, fl > 0.3 ? 'v' : fl > -0.3 ? '-' : '^', BIRD, 70); put(q - 1, r, fl > 0.3 ? '\\' : fl > -0.3 ? '-' : '/', BIRD, 70); put(q + 1, r, fl > 0.3 ? '/' : fl > -0.3 ? '-' : '\\', BIRD, 70); }
+  }
+
+  ctx.clearRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, COLS * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  // soft sun bloom and burner glows under the characters
+  let gr = ctx.createRadialGradient(sunQ * CW, sunR * CH, 10, sunQ * CW, sunR * CH, W * 0.42);
+  gr.addColorStop(0, 'rgba(255,225,150,.5)'); gr.addColorStop(0.25, 'rgba(255,170,110,.2)'); gr.addColorStop(1, 'rgba(255,150,110,0)');
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, hz * CH + 20);
+  for (let k = 0; k < glowN; k++) { const x = glows[k * 3], y = glows[k * 3 + 1], rr = glows[k * 3 + 2];
+    gr = ctx.createRadialGradient(x, y, 0, x, y, rr); gr.addColorStop(0, `rgba(255,210,120,${(0.4 * glowA[k]).toFixed(2)})`); gr.addColorStop(1, 'rgba(255,170,80,0)');
+    ctx.fillStyle = gr; ctx.fillRect(x - rr, y - rr, rr * 2, rr * 2); }
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined) BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

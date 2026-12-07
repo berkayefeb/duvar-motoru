@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Dev</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #120c2a; }
+  body { background: linear-gradient(180deg, #100a28 0%, #24144a 20%, #55285f 40%, #a84a62 56%, #ea8456 67%, #f8bc78 73%, #3a2238 78%, #100c1c 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .8; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A colossal stone giant wading slowly past a walled medieval town at dusk, in ASCII. Its head and mossy
+// shoulders rise above the cloud deck, eyes and a cracked chest core glow, waterfalls pour off its
+// shoulders, birds circle its head. Each slow footfall sends a dust ring rolling out behind the town,
+// whose tiny lit windows give the scale. Sunset rim light from the left, clouds drift at two depths.
+const FPS = 20, CW = 7, CH = 11;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bg = document.createElement('canvas'), bgx = bg.getContext('2d'), fg = document.createElement('canvas'), fgx = fg.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, S, HR, chb, cob, sch, sco, tch, tco, mask, prevD, tr, tid, stars, wins, flag;
+
+const PAL = [], GL = [];
+for (let k = 0; k < 128; k++) GL.push(String.fromCharCode(k));
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const STAR = [P(170, 160, 220, .5), P(225, 215, 255, .85)];
+const FARM = [P(96, 58, 104), P(150, 84, 112), P(226, 138, 118)];
+const CLA = [P(88, 58, 120, .6), P(128, 76, 136, .75), P(186, 100, 140, .85), P(240, 142, 132, .95), P(255, 206, 160)];
+const CLB = [P(74, 52, 112, .7), P(112, 70, 134, .8), P(170, 96, 142, .9), P(236, 150, 140), P(255, 218, 176)];
+const STN = [P(52, 44, 86), P(88, 74, 126), P(134, 110, 160), P(188, 152, 186)];
+const RIM = [P(206, 112, 108), P(255, 182, 122)], TOPL = P(176, 150, 190), CRACK = P(24, 20, 46);
+const MOSS = [P(48, 104, 84), P(84, 158, 98), P(160, 220, 124)], TREE = [P(44, 110, 84), P(110, 180, 110)];
+const EYE = [P(120, 236, 255), P(232, 255, 255)], CORE = [P(40, 150, 170), P(90, 226, 232), P(220, 255, 250)];
+const WAT = [P(130, 176, 226, .8), P(190, 226, 255), P(245, 252, 255)];
+const BIRD = [P(30, 20, 48), P(255, 214, 170)];
+const DUST = [P(150, 104, 112, .6), P(206, 146, 124, .8), P(250, 200, 150)];
+const HOUSE = [P(52, 40, 72), P(84, 62, 96)], ROOF = [P(70, 44, 74), P(120, 64, 84), P(236, 132, 104)];
+const WALL = [P(58, 50, 86), P(92, 78, 116), P(214, 136, 118)], WIN = [P(255, 168, 70), P(255, 226, 130)];
+const GRS = [P(24, 40, 52), P(38, 62, 66), P(70, 96, 84)], PINE = [P(14, 26, 36), P(30, 54, 58), P(150, 96, 90)], FLAG = [P(226, 70, 70), P(150, 40, 60)];
+const BK = PAL.map(() => []);
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint8Array(N); sch = new Uint8Array(N); sco = new Uint8Array(N); tch = new Uint8Array(N); tco = new Uint8Array(N);
+  mask = new Uint8Array(N); prevD = new Float32Array(COLS); tr = new Uint8Array(COLS); tid = new Uint8Array(COLS);
+  S = 0.8 * Math.min(H / 982, W / 1512 * 1.1); HR = Math.round(ROWS * 0.7);
+  const C = COLS; seed = 41;
+  stars = [];
+  for (let k = 0; k < 90; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * rnd() * ROWS * 0.4); stars.push({ i: r * C + q, ph: rnd() * 6.3, w: 0.5 + rnd() * 2, b: rnd() }); }
+  bg.width = fg.width = C; bg.height = fg.height = ROWS;
+  const im = bgx.createImageData(C, ROWS), im2 = fgx.createImageData(C, ROWS);
+  const solid = (img, i, r, g, b) => { img.data[i * 4] = r; img.data[i * 4 + 1] = g; img.data[i * 4 + 2] = b; img.data[i * 4 + 3] = 255; };
+  // far ranges on the horizon, hazy and sun-rimmed on their left faces
+  const tri = x => Math.abs((x % 1) - 0.5) * 2, ridge = q => Math.round(HR - 1.5 - tri(q * 0.017 + 0.2) * 10 - tri(q * 0.047 + 0.6) * 4.5 - tri(q * 0.13) * 1.6);
+  for (let q = 0; q < C; q++) { const top = ridge(q), nx = ridge(q + 1);
+    for (let r = top; r < HR + 4; r++) { const i = r * C + q, h = hash(q, r), lit = nx < top || (h < 0.25 && r < top + 4);
+      sch[i] = (r === top ? (nx < top ? '/' : nx > top ? '\\' : '^') : h < 0.25 ? '/' : h < 0.5 ? ':' : h < 0.75 ? '\\' : '.').charCodeAt(0); sco[i] = FARM[r === top ? 2 : lit ? 1 : 0]; solid(im, i, 92 - (r - top) * 2, 50, 92); } }
+  bgx.putImageData(im, 0, 0);
+
+  // --- the town (static front layer) -------------------------------------------------------------
+  const T = (q, r, ch, col, a, b, d) => { if (q < 0 || q >= C || r < 0 || r >= ROWS) return; const i = r * C + q; tch[i] = ch.charCodeAt(0); tco[i] = col; solid(im2, i, a, b, d); };
+  wins = [];
+  const GR = Math.round(ROWS * 0.855), gnd = q => GR + Math.round(Math.pow((q - C / 2) / (C / 2), 2) * 3);
+  // land behind the town: dark tree line just under the horizon
+  for (let q = 0; q < C; q++) { const top = HR + 2 + Math.round(Math.sin(q * 0.5) * 0.6 + Math.sin(q * 0.13 + 1) * 1.2 + hash(q, 9) * 0.8);
+    for (let r = top; r < ROWS; r++) { const h = hash(q * 1.7, r * 1.3); T(q, r, r === top ? (h < 0.5 ? '^' : 'A') : h < 0.3 ? '^' : h < 0.6 ? '"' : ':', r === top ? PINE[2] : PINE[h < 0.4 ? 1 : 0], 16, 20, 34); } }
+  const house = (x0, w, peak, base, back) => { const rh = Math.ceil(w / 2);
+    for (let k = 0; k < rh; k++) for (let x = rh - 1 - k; x <= w - rh + k; x++) { const L = x === rh - 1 - k, R = x === w - rh + k && !L;
+      T(x0 + x, peak + k, L ? '/' : R ? '\\' : (x + k) % 2 ? '=' : '-', L ? ROOF[2] : R ? ROOF[0] : ROOF[back ? 0 : 1], 44, 26, 50); }
+    for (let r = peak + rh; r <= base; r++) for (let x = 0; x < w; x++) { const wn = x > 0 && x < w - 1 && (r - peak - rh) % 2 === 0 && x % 2 === 1 && hash(x0 + x, r) < 0.62;
+      if (wn) { wins.push({ i: r * C + x0 + x, ph: hash(x0 + x, r + 3) * 40, s: 0.3 + hash(x0, r) * 0.6 }); T(x0 + x, r, 'o', WIN[1], 96, 54, 30); }
+      else T(x0 + x, r, x === 0 ? '[' : x === w - 1 ? ']' : (x + r) % 3 ? '#' : ':', x === 0 ? HOUSE[1] : HOUSE[0], 28, 22, 44); } };
+  const tower = (x0, w, top, base, roof) => {
+    if (roof) for (let k = 0; k < roof; k++) { const hw = (k + 0.5) / roof * (w / 2 + 0.5); for (let x = Math.round(w / 2 - 0.5 - hw); x <= Math.round(w / 2 - 0.5 + hw); x++) { const L = x === Math.round(w / 2 - 0.5 - hw), R = x === Math.round(w / 2 - 0.5 + hw); T(x0 + x, top - roof + k, L && R ? 'A' : L ? '/' : R ? '\\' : '=', L ? ROOF[2] : ROOF[R ? 0 : 1], 44, 26, 50); } }
+    for (let r = top; r <= base; r++) for (let x = 0; x < w; x++) { const wn = w > 3 && x === (w >> 1) && (r - top) % 3 === 1 && hash(x0, r) < 0.7;
+      if (wn) { wins.push({ i: r * C + x0 + x, ph: hash(x0, r) * 40, s: 0.3 }); T(x0 + x, r, '0', WIN[1], 96, 54, 30); }
+      else T(x0 + x, r, r === top ? (roof ? '=' : x % 2 ? '_' : 'n') : x === 0 ? '[' : x === w - 1 ? ']' : (x + r) % 2 ? '=' : '#', x === 0 || r === top ? WALL[2] : x === w - 1 ? WALL[0] : WALL[1], 34, 28, 54); } };
+  const q0 = Math.round(C * 0.09), q1 = Math.round(C * 0.91);
+  seed = 99;
+  for (let x = q0 + 3; x < q1 - 9;) { const w = 5 + Math.floor(rnd() * 4) * 2 - 1 + 1, wt = gnd(x) - 4; house(x, w, wt - 5 - Math.floor(rnd() * 4), wt + 1, true); x += w + Math.floor(rnd() * 3); }
+  // landmarks: a spired church and a square keep
+  const cx = Math.round(C * 0.3), kx = Math.round(C * 0.71);
+  tower(cx, 5, gnd(cx) - 17, gnd(cx) - 3, 6); house(cx + 5, 11, gnd(cx) - 12, gnd(cx) - 3, false);
+  tower(kx, 11, gnd(kx) - 13, gnd(kx) - 3, 0); tower(kx + 8, 4, gnd(kx) - 17, gnd(kx) - 13, 3);
+  flag = { q: kx + 2, r: gnd(kx) - 17 };
+  for (let x = q0 + 1; x < q1 - 8;) { const w = 6 + Math.floor(rnd() * 3) * 2, wt = gnd(x) - 4; if (Math.abs(x - cx - 6) > 12 && Math.abs(x - kx - 4) > 12) house(x, w, wt - 3 - Math.floor(rnd() * 3), wt + 1, false); x += w + 1 + Math.floor(rnd() * 4); }
+  // curtain wall with crenels, round towers and a gate
+  const gq = Math.round(C * 0.5);
+  for (let q = q0; q <= q1; q++) { const b = gnd(q), wt = b - 4;
+    for (let r = wt; r <= b; r++) { const h = hash(q, r), gate = Math.abs(q - gq) < 3 && r > wt + 1, arch = Math.abs(q - gq) < 3 && r === wt + 1;
+      if (gate) T(q, r, Math.abs(q - gq) === 2 ? '|' : r === b ? '_' : ':', Math.abs(q - gq) === 2 ? WALL[2] : WIN[0], 70, 40, 30);
+      else T(q, r, r === wt ? (q % 2 ? 'n' : '_') : arch ? '^' : (q + r * 2) % 4 === 0 ? '|' : h < 0.5 ? '=' : '#', r === wt ? WALL[2] : h < 0.3 ? WALL[0] : WALL[1], 30, 26, 50); } }
+  for (let k = 0; k <= 8; k++) { const x = Math.round(q0 + (q1 - q0 - 5) * k / 8); if (Math.abs(x + 2 - gq) < 8) continue; tower(x, 5, gnd(x + 2) - 7, gnd(x + 2), 3); }
+  tower(gq - 6, 4, gnd(gq) - 8, gnd(gq), 2); tower(gq + 3, 4, gnd(gq) - 8, gnd(gq), 2);
+  // foreground meadow with a road to the gate
+  for (let q = 0; q < C; q++) for (let r = gnd(q) + 1; r < ROWS; r++) { const h = hash(q * 1.1, r * 1.9), d = r - gnd(q), road = Math.abs(q - gq - Math.sin(d * 0.3) * d * 0.5) < 2 + d * 0.55;
+    if (road) T(q, r, h < 0.3 ? '.' : h < 0.5 ? ',' : ' ', WALL[1], 44, 36, 50); else T(q, r, h < 0.2 ? '"' : h < 0.45 ? ',' : h < 0.7 ? '.' : ';', GRS[h < 0.12 ? 2 : h < 0.5 ? 1 : 0], 12, 18, 28); }
+  // framing pines in the near corners
+  const pine = (x, top, hw) => { const base = ROWS; for (let r = top; r < base; r++) { const k = r - top, wv = Math.min(hw, 0.6 + (k % 5) * 0.75 + k * 0.16);
+      for (let d = -Math.ceil(wv); d <= Math.ceil(wv); d++) { if (Math.abs(d) > wv) continue; const h = hash(x + d, r), e = Math.abs(d) > wv - 1;
+        T(x + d, r, d === 0 && k === 0 ? 'A' : e ? (d < 0 ? '/' : '\\') : h < 0.4 ? '^' : h < 0.7 ? '*' : '|', e && d < 0 ? PINE[2] : PINE[h < 0.3 ? 1 : 0], 6, 10, 18); } } };
+  pine(Math.round(C * 0.035), Math.round(ROWS * 0.5), 9); pine(Math.round(C * 0.1), Math.round(ROWS * 0.63), 7); pine(-1, Math.round(ROWS * 0.62), 6);
+  pine(Math.round(C * 0.965), Math.round(ROWS * 0.54), 9); pine(Math.round(C * 0.905), Math.round(ROWS * 0.66), 6);
+  wins = wins.filter(w => tch[w.i] === 111 || tch[w.i] === 48);
+  fgx.putImageData(im2, 0, 0);
+}
+
+// --- rasterisers into the id mask --------------------------------------------------------------------
+let bq0, bq1, br0, br1, JQ = 0, JR = 0, JA = 0;
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1 + Math.sin((r - JR) * 0.83 + (q - JQ) * 0.29) * JA, py = (r + 0.5) * CH - y1 + Math.sin((q - JQ) * 0.61 + (r - JR) * 0.17) * JA * 0.8; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+}
+const px_ = new Float32Array(16), py_ = new Float32Array(16);
+function poly(pts, ox, oy, sx, id) {
+  const n = pts.length >> 1; let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  for (let k = 0; k < n; k++) { const x = px_[k] = ox + pts[k * 2] * S * sx, y = py_[k] = oy + pts[k * 2 + 1] * S; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW + Math.sin((r - JR) * 0.83 + (q - JQ) * 0.29) * JA, y = (r + 0.5) * CH + Math.sin((q - JQ) * 0.61 + (r - JR) * 0.17) * JA * 0.8; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+}
+const HEAD = [-92, -70, -40, -104, 44, -98, 98, -52, 108, 20, 84, 62, 60, 100, -56, 102, -86, 60, -110, 16];
+const SHLD = [-112, 24, -100, -44, -66, -72, -44, -128, -14, -86, 28, -104, 70, -62, 102, -20, 110, 52, 50, 98, -66, 90];
+const TORSO = [-160, -64, -70, -108, 70, -108, 160, -64, 226, 44, 178, 204, 130, 306, -130, 306, -178, 204, -226, 44];
+const G = { x: 0, y: 0, hx: 0, hy: 0, x0: 0 };
+const drift = t => W * 0.56 + Math.sin(t * 0.021) * W * 0.05;
+
+function golem(t) {
+  const C = COLS, p = t * 0.42, sn = Math.sin(p), sway = sn * 10 * S, bob = Math.cos(2 * p) * 4 * S;
+  const gx0 = drift(t), gx = gx0 + sway, gy = H * 0.292 + bob, tilt = sn * 6 * S;
+  const aq = JQ = Math.round(gx / CW), ar = JR = Math.round(gy / CH); JA = 6 * S;
+  G.x = gx; G.y = gy; G.x0 = gx0;
+  bq0 = C; bq1 = -1; br0 = ROWS; br1 = -1;
+  for (let sd = -1; sd <= 1; sd += 2) { const lf = Math.max(0, -sd * sn), kx = gx0 + sd * (100 + lf * 8) * S, ky = gy + (516 - lf * 44) * S;
+    capsule(gx + sd * 88 * S, gy + 340 * S, kx, ky, 74 * S, 62 * S, 1); capsule(kx, ky, kx + sd * 4 * S, ky + (250 - lf * 30) * S, 60 * S, 68 * S, 1); }
+  capsule(gx - 78 * S, gy + 316 * S, gx + 78 * S, gy + 316 * S, 80 * S, 80 * S, 1);
+  poly(TORSO, gx, gy, 1, 2);
+  for (let sd = -1; sd <= 1; sd += 2) { const sw = sn * sd, a = 0.07 + 0.06 * sw, len = 1 - 0.05 * sw, jx = gx + sd * 252 * S, jy = gy + 26 * S + sd * tilt;
+    const ex = jx + sd * (Math.sin(a) * 200 + 14) * S, ey = jy + Math.cos(a) * 196 * S * len, hx = ex + sd * Math.sin(a * 1.8 - 0.1) * 190 * S, hy = ey + Math.cos(a * 1.8) * 184 * S * len;
+    capsule(jx, jy, ex, ey, 58 * S, 50 * S, 3); capsule(ex, ey + 8 * S, hx, hy, 60 * S, 76 * S, 6); capsule(hx, hy + 24 * S, hx - sd * 8 * S, hy + 50 * S, 82 * S, 74 * S, 3); }
+  poly(SHLD, gx - 228 * S, gy - tilt, 1, 4); poly(SHLD, gx + 228 * S, gy + tilt, -1, 4);
+  const hx = G.hx = gx + sway * 0.5, hy = G.hy = gy - 128 * S + bob * 0.5;
+  poly(HEAD, hx, hy, 1, 5);
+  br1 = Math.min(br1, HR + 5);
+  // solid underlay: dark stone mass with a warm band on every sun-facing (left) edge
+  ctx.fillStyle = '#1b1532';
+  for (let r = br0; r <= br1; r++) { let st = -1; for (let q = bq0; q <= bq1 + 1; q++) { const m = q <= bq1 && mask[r * C + q]; if (m && st < 0) st = q; else if (!m && st >= 0) { ctx.fillRect(st * CW, r * CH, (q - st) * CW, CH); st = -1; } } }
+  ctx.fillStyle = 'rgba(214,104,96,.3)';
+  for (let r = br0; r <= br1; r++) { let pid = 0; for (let q = bq0; q <= bq1; q++) { const m = mask[r * C + q]; if (m && m !== pid) ctx.fillRect(q * CW, r * CH, CW * 2, CH); pid = m; } }
+  const ccx = gx, ccy = gy + 96 * S, cr = 118 * S, pulse = 0.6 + 0.4 * Math.sin(t * 1.3);
+  let gr = ctx.createRadialGradient(ccx, ccy, 0, ccx, ccy, cr); gr.addColorStop(0, `rgba(90,240,240,${(0.5 * pulse).toFixed(3)})`); gr.addColorStop(0.4, `rgba(40,170,190,${(0.2 * pulse).toFixed(3)})`); gr.addColorStop(1, 'rgba(30,140,170,0)');
+  ctx.fillStyle = gr; ctx.fillRect(ccx - cr, ccy - cr, cr * 2, cr * 2);
+  for (let q = bq0; q <= bq1; q++) tid[q] = 0;
+  for (let r = br0; r <= br1; r++) { let rl = 0, pid = 0;
+    for (let q = bq0; q <= bq1; q++) { const i = r * C + q, id = mask[i];
+      if (id !== pid) { rl = 0; pid = id; } else rl++;
+      if (!id) { tid[q] = 0; continue; }
+      if (tid[q] !== id) { tid[q] = id; tr[q] = 0; } else if (tr[q] < 250) tr[q]++;
+      const up = tr[q] === 0, lf = rl === 0, rt = q === C - 1 || mask[i + 1] !== id, dn = mask[i + C] !== id && mask[i + C] < id, ax = q - aq, ay = r - ar, h = hash(ax * 1.3, ay * 1.7);
+      const f = Math.sin(ax * 0.33 - ay * 0.42 + Math.sin(ay * 0.23 + ax * 0.11) * 1.7) + Math.sin(ax * 0.15 + ay * 0.52) * 0.7;
+      const li = f * 0.42 + 1.15 - rl / 15 + Math.max(0, 0.7 - tr[q] / 9); let ch, col, lv = li > 1.25 ? 3 : li > 0.7 ? 2 : li > 0.05 ? 1 : 0;
+      if (lf) { ch = up ? '/' : '['; col = RIM[1]; } else if (rl === 1) { ch = h < 0.5 ? '#' : '%'; col = RIM[0]; }
+      else if (up) { ch = rt ? '\\' : h < 0.5 ? '_' : '='; col = TOPL; } else if (rt) { ch = ']'; col = STN[0]; } else if (dn) { ch = '_'; col = STN[0]; }
+      else if (Math.abs(f) < 0.07) { ch = (ax + ay) % 2 ? '/' : '|'; col = CRACK; }
+      else if (id === 2 && (ay === Math.round(170 * S / CH) || ay === Math.round(238 * S / CH)) && h < 0.85) { ch = '_'; col = CRACK; }
+      else if (lv === 0) { ch = h < 0.3 ? ':' : h < 0.55 ? '.' : h < 0.8 ? ';' : '/'; col = STN[h < 0.7 ? 0 : 1]; }
+      else { ch = f > 1.05 ? '/' : f < -1.05 ? '\\' : h < 0.25 ? ':' : h < 0.5 ? '%' : h < 0.78 ? '#' : '='; col = STN[lv]; }
+      // moss cap and hanging vines on the upward faces of head and shoulders
+      if (id === 4 || id === 5) { const mm = Math.sin(ax * 0.45 + id) * 0.5 + Math.sin(ax * 0.17 + 2) * 0.5, depth = 1.2 + hash(ax, 7) * 3 + (mm > 0 ? 1.5 : 0);
+        if (mm > -0.55 && tr[q] <= depth && !lf) { ch = up ? (h < 0.5 ? '"' : 'w') : h < 0.35 ? '*' : h < 0.7 ? '"' : ','; col = MOSS[up ? 2 : h < 0.55 ? 1 : 0]; }
+        else if (mm > -0.2 && hash(ax, 9) < 0.3 && tr[q] <= depth + 2 + hash(ax, 11) * 6) { ch = h < 0.5 ? '|' : ';'; col = MOSS[0]; }
+        if (up && id === 4 && mask[i - C] === 0 && hash(ax, 5) < 0.34) { put(q, r - 1, hash(ax, 6) < 0.5 ? 'A' : '^', TREE[hash(ax, 4) < 0.4 ? 1 : 0]); if (hash(ax, 6) < 0.3) put(q, r - 2, '^', TREE[1]); } }
+      // glowing cracks radiating from the chest core
+      if (id === 2) { const dx = (q + 0.5) * CW - ccx, dy = (r + 0.5) * CH - ccy, d = Math.hypot(dx, dy);
+        if (d < cr) { const v = Math.sin(Math.atan2(dy, dx) * 4 + Math.sin(d * 0.045 / S) * 1.7 + 0.6), b = Math.sin(t * 1.3 - d * 0.03 / S);
+          if (d < 15 * S) { ch = '@'; col = CORE[2]; } else if (Math.abs(v) < 0.24 * (1 - d / cr) + 0.03) { ch = d < 34 * S ? '#' : Math.abs(dx) > Math.abs(dy) * 1.6 ? '=' : dx * dy > 0 ? '\\' : '/'; col = CORE[b > 0.45 ? 2 : b > -0.3 ? 1 : 0]; } } }
+      chb[i] = ch.charCodeAt(0); cob[i] = col; } }
+  // face: heavy brow, two burning eyes, a crack of a mouth
+  const er = Math.floor((hy - 8 * S) / CH), ep = 0.75 + 0.25 * Math.sin(t * 0.9);
+  for (let sd = -1; sd <= 1; sd += 2) { const eq = Math.floor((hx + sd * 44 * S) / CW);
+    for (let d = -3; d <= 3; d++) { put(eq + d, er - 1, '=', CRACK); put(eq + d, er - 2, d * sd > 1 ? '_' : '=', CRACK); if (Math.abs(d) < 3) { put(eq + d, er, Math.abs(d) < 2 ? '@' : sd * d < 0 ? '<' : '>', EYE[Math.abs(d) < 2 || ep > 0.8 ? 1 : 0]); put(eq + d, er + 1, '-', CRACK); } }
+    const ex = (eq + 0.5) * CW, ey = (er + 0.5) * CH; gr = ctx.createRadialGradient(ex, ey, 0, ex, ey, 46 * S); gr.addColorStop(0, `rgba(150,245,255,${(0.75 * ep).toFixed(3)})`); gr.addColorStop(0.35, `rgba(70,200,240,${(0.3 * ep).toFixed(3)})`); gr.addColorStop(1, 'rgba(60,180,230,0)');
+    ctx.fillStyle = gr; ctx.fillRect(ex - 46 * S, ey - 46 * S, 92 * S, 92 * S); }
+  const mr = Math.floor((hy + 52 * S) / CH), mq = Math.floor(hx / CW); for (let d = -6; d <= 6; d++) { put(mq + d, mr + (Math.abs(d) > 4 ? 1 : 0), Math.abs(d) > 4 ? (d < 0 ? '/' : '\\') : '=', CRACK); if (Math.abs(d) < 5 && d % 2 === 0) put(mq + d, mr + 1, '|', CRACK); }
+  // waterfalls spilling off the shoulders, ending in mist
+  fall(t, gx - 270 * S, 30, 3, 1); fall(t, gx + 204 * S, 22, 2, 2); fall(t, gx - 168 * S, 12, 1, 3);
+  for (let r = br0; r <= Math.min(ROWS - 1, br1 + 6); r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+}
+const WCH = "|!|:|'|.";
+function fall(t, x, len, wd, sd) {
+  const C = COLS, q0 = Math.floor(x / CW); if (q0 < 0 || q0 + wd >= C) return;
+  let rs = -1; for (let r = br0; r <= br1; r++) if (mask[r * C + q0] === 4) { rs = r; break; }
+  if (rs < 0) return; rs += 2; len = Math.round(len * S / 0.8);
+  ctx.fillStyle = 'rgba(150,200,255,.3)'; ctx.fillRect(q0 * CW, rs * CH, wd * CW, len * CH);
+  for (let k = 0; k < len; k++) for (let w = 0; w < wd; w++) { const ph = k - Math.floor(t * (13 + w * 2) + w * 2.7 + sd), m = ((ph % 8) + 8) % 8, hh = hash(ph, w + sd * 5);
+    if (k > len - 6 && hh < (k - len + 6) * 0.16) continue;
+    put(q0 + w, rs + k, WCH[m], WAT[k < 2 || hh < 0.22 ? 2 : hh < 0.75 ? 1 : 0]); }
+  const mx = (q0 + wd / 2) * CW, my = (rs + len) * CH, gr = ctx.createRadialGradient(mx, my, 0, mx, my, 50 * S); gr.addColorStop(0, 'rgba(210,230,255,.4)'); gr.addColorStop(1, 'rgba(200,220,255,0)');
+  ctx.fillStyle = gr; ctx.fillRect(mx - 50 * S, my - 50 * S, 100 * S, 100 * S);
+  for (let j = 0; j < 12 + wd * 5; j++) { const a = hash(j, sd), b = hash(j, sd + 9), px = mx + (a - 0.5) * (50 + wd * 16) * S + Math.sin(t * 0.7 + j) * 6, py = my + (b - 0.6) * 44 * S + Math.sin(t * 0.5 + j * 2) * 4;
+    put(Math.floor(px / CW), Math.floor(py / CH), j % 3 === 0 ? '~' : j % 3 === 1 ? '.' : "'", WAT[b < 0.4 ? 1 : 0]); }
+}
+function birds(t, front) {
+  for (let k = 0; k < 20; k++) { const a = t * (0.2 + hash(k, 1) * 0.22) * (k % 5 === 0 ? -1 : 1) + hash(k, 2) * 6.283, z = Math.sin(a); if ((z >= 0) !== front) continue;
+    const x = G.hx + Math.cos(a) * (130 + hash(k, 3) * 260) * S, y = G.hy + (hash(k, 4) - 0.35) * 150 * S + z * (26 + hash(k, 5) * 30) * S + Math.sin(t * 0.6 + k) * 5;
+    put(Math.floor(x / CW), Math.floor(y / CH), Math.sin(t * 5 + k * 1.7) > 0 ? 'v' : '^', BIRD[front ? 1 : 0]); }
+}
+// each footfall: a thick ring of dust rolling outward along the ground plus a rising billow
+function dust(t) {
+  const sp = 0.42, p = t * sp, kf = Math.floor(p / Math.PI), cy = (HR + 2.5) * CH;
+  for (let j = 0; j < 3; j++) { const k = kf - j, age = (p - k * Math.PI) / sp; if (age > 17) continue;
+    const sd = (k & 1) ? -1 : 1, fx = drift(k * Math.PI / sp) + sd * 104 * S, e = 1 - Math.exp(-age * 0.16), rx = (70 + 620 * e) * S, ry = rx * 0.14 + 4, fade = 1 - age / 17, lv = fade > 0.7 ? 2 : fade > 0.35 ? 1 : 0;
+    ctx.strokeStyle = `rgba(250,200,156,${(0.5 * fade).toFixed(3)})`; ctx.lineWidth = (10 + age * 1.2) * S; ctx.beginPath(); ctx.ellipse(fx, cy, rx, ry, 0, Math.PI, 2 * Math.PI); ctx.stroke();
+    const n = Math.floor(rx * 0.9);
+    for (let m = 0; m < n; m++) { const a = Math.PI * (m + 0.5) / n, h1 = hash(m, k), h2 = hash(m, k + 7); if (h1 > fade * 1.4) continue;
+      const x = fx + Math.cos(a) * rx * (0.96 + h2 * 0.08), y = cy - Math.sin(a) * ry - h1 * (10 + age * 3.2) * S + Math.sin(t * 0.8 + m) * 2;
+      put(Math.floor(x / CW), Math.floor(y / CH), h2 < 0.25 ? '%' : h2 < 0.5 ? '~' : h2 < 0.75 ? ':' : '.', DUST[h1 < 0.3 ? lv : Math.max(0, lv - 1)]); }
+    if (age < 11) { const bf = 1 - age / 11, ea = 1 - Math.exp(-age * 0.35);
+      const gr = ctx.createRadialGradient(fx, cy, 0, fx, cy, (60 + ea * 150) * S); gr.addColorStop(0, `rgba(250,196,150,${(0.4 * bf).toFixed(3)})`); gr.addColorStop(1, 'rgba(240,180,140,0)');
+      ctx.fillStyle = gr; ctx.fillRect(fx - 220 * S, cy - 220 * S, 440 * S, 440 * S);
+      for (let m = 0; m < 110; m++) { const h1 = hash(m, k + 3), h2 = hash(m, k + 5); if (h2 > bf * 1.3) continue;
+        const x = fx + (h1 - 0.5) * 2 * (36 + ea * 120) * S + Math.sin(t * 0.6 + m) * 3, y = cy - h2 * (1 - Math.pow(Math.abs(h1 - 0.5) * 2, 2)) * (26 + ea * 120) * S;
+        put(Math.floor(x / CW), Math.floor(y / CH), h2 < 0.3 ? '#' : h2 < 0.55 ? '%' : h2 < 0.8 ? ':' : '.', DUST[h2 < 0.35 ? lv : Math.max(0, lv - 1)]); } } }
+}
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp, vy, fill) {
+  prevD.fill(0);
+  const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15); let st = -1;
+    for (let q = 0; q <= C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 * vy + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7 * vy) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 * vy + t * v * 1.7) * 0.2;
+      const d = q === C ? -1 : (n * 0.5 + 0.5) * env - th, pd = prevD[q]; if (q < C) prevD[q] = d;
+      if (d > 0.03 && st < 0) st = q; else if (d <= 0.03 && st >= 0) { ctx.fillStyle = fill; ctx.fillRect(st * CW, r * CH, (q - st) * CW, CH); st = -1; }
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6), lvl = Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0));
+      chb[i] = pd <= 0 ? (k > 0.3 ? 64 : 126) : k > 0.75 ? 35 : k > 0.5 ? 37 : k > 0.3 ? 61 : k > 0.14 ? 126 : 45; cob[i] = ramp[lvl];
+    } }
+}
+
+let last = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 30 + T0, C = COLS;
+  chb.set(sch); cob.set(sco);
+  for (const s of stars) { const b = Math.sin(t * s.w + s.ph); if (b > -0.3) { chb[s.i] = b > 0.8 && s.b > 0.6 ? 43 : 46; cob[s.i] = STAR[b > 0.6 ? 1 : 0]; } }
+  ctx.clearRect(0, 0, W, H);
+  // the sun has just gone down on the left
+  const sx = W * 0.14, sy = HR * CH; let gr = ctx.createRadialGradient(sx, sy, 0, sx, sy, W * 0.5);
+  gr.addColorStop(0, 'rgba(255,226,160,.55)'); gr.addColorStop(0.25, 'rgba(255,160,100,.25)'); gr.addColorStop(1, 'rgba(255,120,90,0)'); ctx.fillStyle = gr; ctx.fillRect(0, 0, W, sy + 40);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+
+  clouds(Math.round(ROWS * 0.08), Math.round(ROWS * 0.5), t, 0.03, 0.028, 0.56, 3, CLA, 1, 'rgba(150,76,128,.3)');
+  G.hx = drift(t); G.hy = H * 0.292 - 128 * S;
+  birds(t, false);
+  golem(t);
+  birds(t, true);
+  clouds(Math.round(ROWS * 0.43), Math.round(ROWS * 0.67), t, -0.05, 0.03, 0.4, 4, CLB, 0.45, 'rgba(140,80,134,.5)');
+  // atmospheric haze swallowing the legs toward the horizon
+  gr = ctx.createLinearGradient(0, H * 0.42, 0, (HR + 4) * CH); gr.addColorStop(0, 'rgba(220,120,120,0)'); gr.addColorStop(0.6, 'rgba(236,132,112,.22)'); gr.addColorStop(1, 'rgba(250,170,120,.5)');
+  ctx.fillStyle = gr; ctx.fillRect(0, H * 0.42, W, (HR + 4) * CH - H * 0.42);
+  dust(t);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(fg, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = HR * C; i < N; i++) if (tch[i]) { chb[i] = tch[i]; cob[i] = tco[i]; }
+  for (const w of wins) { const f = hash(Math.floor(t * w.s + w.ph), w.ph); cob[w.i] = WIN[f < 0.18 ? 0 : 1]; }
+  for (let k = 1; k < 7; k++) for (let y = 0; y < 2; y++) if (k < 6 || y === 0) put(flag.q + k, flag.r + y + Math.round(Math.sin(t * 3 - k * 0.8) * 0.6), k === 6 ? '>' : '~', FLAG[(k + y) % 2]);
+  for (let y = 0; y < 4; y++) put(flag.q, flag.r + y, '|', WALL[2]);
+
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch > 32) BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(GL[chb[i]], (i % C) * CW, ((i / C) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

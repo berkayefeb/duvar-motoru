@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Roket</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02030a; }
+  body { background: linear-gradient(180deg, #010106 0%, #02040f 55%, #050a20 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A night rocket launch, in ASCII, as one 72 second loop. A tall white rocket with twin boosters stands
+// on the pad beside a lattice gantry, lit by crossing searchlights while a block-digit clock counts down.
+// The service arms pull back, the engines light, an exhaust cloud billows across the pad, and the rocket
+// climbs: the camera follows it up through three moonlit cloud decks (the flame lights them from inside)
+// on a growing smoke column until the sky is all stars. The first stage shuts down and tumbles away, the
+// upper stage lights a blue vacuum plume and leaves, and the pad fades back in for the next count.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, cnt, off, order;
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length;
+const SOL = Array.from("=+*#%@", s => s.charCodeAt(0));
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+// explicit glyph in a cell (wins over the light buffer)
+function glyph(q, r, ch, R, G, B) { q = Math.floor(q); r = Math.floor(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; cob[i] = ci(R, G, B); }
+// additive light into a cell; resolved to a ramp character + colour at the end of the frame
+function light(q, r, R, G, B) { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; }
+// light at a float pixel position, spread over the four nearest cells (smooth sub-cell motion)
+function splat(px, py, R, G, B) { const x = px / CW - 0.5, y = py / CH - 0.5, q = Math.floor(x), r = Math.floor(y), u = x - q, v = y - r;
+  let w = (1 - u) * (1 - v); light(q, r, R * w, G * w, B * w); w = u * (1 - v); light(q + 1, r, R * w, G * w, B * w);
+  w = (1 - u) * v; light(q, r + 1, R * w, G * w, B * w); w = u * v; light(q + 1, r + 1, R * w, G * w, B * w); }
+// a solid, shaded cell: brightness picks a dense character so bodies read as opaque masses
+function solid(i, R, G, B) { const m = R > G ? (R > B ? R : B) : (G > B ? G : B), L = m > 1 ? 1 : m < 0 ? 0 : m, k = (0.36 + 0.64 * L) / (m + 1e-4);
+  chb[i] = SOL[(L * 5.99) | 0]; cob[i] = ci(R * k, G * k, B * k); }
+// seeded random + value noise
+let seed = 1234567; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const mix = (a, b, k) => a + (b - a) * k;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+// rounded shapes: return true when (x,y) is inside and leave a pseudo normal in gX,gY (direction) and gN (0 centre .. 1 edge)
+let gX = 0, gY = 0, gN = 0;
+function cap(x, y, ax, ay, bx, by, r) { const pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay; let h = (pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6); h = h < 0 ? 0 : h > 1 ? 1 : h;
+  const ex = pax - bax * h, ey = pay - bay * h, d = Math.sqrt(ex * ex + ey * ey); if (d >= r) return false; const inv = d > 1e-4 ? 1 / d : 0; gX = ex * inv; gY = ey * inv; gN = d / r; return true; }
+function box(x, y, cx, cy, hx, hy, rad) { const ax = Math.abs(x - cx), ay = Math.abs(y - cy), qx = ax - hx + rad, qy = ay - hy + rad, ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+  if (Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - rad >= 0) return false;
+  const nx = (x - cx) / hx, ny = (y - cy) / hy, l = Math.hypot(nx, ny) || 1; gN = Math.max(Math.abs(nx), Math.abs(ny)); gN *= gN; gX = nx / l; gY = ny / l; return true; }
+const T0 = +(new URLSearchParams(location.search).get('t')) || 0;
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+const TL = 72, T_IGN = 13.5, T_LIFT = 17, T_SEP = 50, ACC = 10, MAXB = 90, ZC = [1350, 2850, 4400], TH = [250, 300, 340];
+const DIG = { 0: "111101101101111", 1: "010110010010111", 2: "111001111100111", 3: "111001111001111", 4: "101101111001001", 5: "111100111001111", 6: "111100111101111", 7: "111001010010010", 8: "111101111101111", 9: "111101111001111", T: "111010010010010", '-': "000000111000000", '+': "000010111010000" };
+const bX = new Float32Array(MAXB), bA = new Float32Array(MAXB), bR = new Float32Array(MAXB), bVX = new Float32Array(MAXB), bVY = new Float32Array(MAXB), bG = new Float32Array(MAXB);
+let nb = 0, bacc = 0, starCh, starPh, hsil, GY, BX, RS, TNOW = 0;
+
+function init() {
+  seed = 777; nb = 0; GY = H * 0.84; BX = W * 0.5; RS = H / 1195;
+  starCh = new Uint8Array(N); starPh = new Float32Array(N);
+  for (let k = 0; k < 560; k++) { const i = (rnd() * N) | 0, b = rnd(); starCh[i] = (b > 0.9 ? '*' : b > 0.6 ? '+' : b > 0.25 ? '.' : ',').charCodeAt(0); starPh[i] = rnd() * 6.3; }
+  hsil = new Float32Array(COLS);
+  for (let q = 0; q < COLS; q++) { const b = Math.floor(q / 9); hsil[q] = 7 + 15 * fbm(q * 0.06, 3.3, 3) + (hash(b, 4) > 0.8 && Math.abs(q * CW - BX) > 260 ? 14 + hash(b, 9) * 24 : 0); }
+}
+
+// the rocket, in its own units (0 = nozzle exit, 490 = nose tip); parts between lo and hi are drawn
+function rocket(bx, by, ang, lo, hi, warm, flood, F, hot) {
+  const ca = Math.cos(ang), sa = Math.sin(ang), ext = ang ? 180 : 0;
+  const r0 = Math.max(0, ((by - hi * RS - ext) / CH) | 0), r1 = Math.min(ROWS - 1, ((by - lo * RS + ext) / CH) | 0), qa = Math.max(0, ((bx - 88 * RS - ext) / CW) | 0), qb = Math.min(COLS - 1, ((bx + 88 * RS + ext) / CW) | 0);
+  for (let r = r0; r <= r1; r++) for (let q = qa; q <= qb; q++) {
+    let x = ((q + 0.5) * CW - bx) / RS, y = (by - (r + 0.5) * CH) / RS;
+    if (ang) { const dy = y - 150, xr = x * ca + dy * sa; y = -x * sa + dy * ca + 150; x = xr; }
+    if (y < lo || y >= hi) continue;
+    const ax = Math.abs(x); let hw = 30, xc = 0, kind = 1;
+    if (y >= 300) { if (y >= 395) { const u = (y - 395) / 95; hw = 30 * Math.pow(1 - u * u, 0.62); } if (y < 309) kind = 3; }
+    else if (y >= 284 && lo >= 284) { hw = 8 + (300 - y) * 0.8; kind = 4; }
+    else if (y >= 14) {
+      if (ax >= 30) { if (y >= 255) continue; xc = x < 0 ? -46 : 46; hw = y < 215 ? 14 : 14 * Math.pow(1 - (y - 215) / 40, 0.8); kind = 2;
+        if (Math.abs(x - xc) >= hw) { if (y > 12 && y < 74 && ax >= 59 && ax < 60 + 27 * (1 - (y - 12) / 62)) { kind = 5; hw = 200; xc = 0; } else continue; } }
+    } else { xc = ax > 31 ? (x < 0 ? -46 : 46) : clamp(Math.round(x / 17), -1, 1) * 17; hw = 9.5 - y * 0.3; kind = 4; }
+    const n = (x - xc) / hw; if (n <= -1 || n >= 1) continue;
+    const nz = Math.sqrt(1 - n * n);
+    let li = flood * (0.2 + 0.85 * Math.max(0, -0.5 * n + 0.86 * nz)) + (1 - flood) * (0.2 + 0.36 * nz + 0.22 * Math.max(0, -n)), R = 0.95, G = 0.96, B = 1;
+    if (kind === 1) {
+      if (y < 300) { if ((y > 150 && y < 164) || (y > 262 && y < 292 && ((x > 0) !== (y > 277)))) { R = G = 0.15; B = 0.2; } else if (y > 238 && y < 246) { R = 1; G = 0.16; B = 0.12; } }
+      else if (y > 338 && y < 347) { R = 1; G = 0.16; B = 0.12; } else if (y > 472) { R = 0.9; G = 0.22; B = 0.15; } else if (y > 395 && ax < 1.8) { R = G = 0.5; B = 0.56; }
+    } else if (kind === 2) { if (y > 215) { R = 1; G = 0.45; B = 0.12; } else if (y > 100 && y < 110) { R = G = 0.15; B = 0.2; } }
+    else if (kind === 3) { R = G = 0.14; B = 0.18; }
+    else if (kind === 4) { R = 0.3 + hot * 1.3; G = 0.3 + hot * 0.6; B = 0.34 + hot * 0.2; }
+    else { R = 0.75; G = 0.14; B = 0.12; li = 0.3 + 0.5 * flood; }
+    const wl = warm * Math.exp(-Math.max(0, y) / 170) * (0.3 + 0.7 * nz);
+    solid(r * COLS + q, (R * li + wl) * F, (G * li + wl * 0.5) * F, (B * li + wl * 0.18) * F);
+  }
+}
+// an exhaust plume hanging below (bx,by): turbulent, white-hot core fading to orange (or blue in vacuum)
+function flame(bx, by, pw, len, w0, spread, blue, gy) {
+  const r1 = Math.min(ROWS - 1, Math.min(by + len, gy + 6) / CH | 0);
+  for (let r = Math.max(0, (by / CH) | 0); r <= r1; r++) { const yd = (r + 0.5) * CH - by; if (yd < 0) continue; const w = w0 + yd * spread, u = yd / len, fall = Math.pow(1 - (u > 1 ? 1 : u), 1.4), dm = 1 + 0.45 * Math.sin(yd * 0.11 - TNOW * 26) * Math.exp(-yd / 110);
+    for (let q = Math.max(0, ((bx - w * 2) / CW) | 0); q <= Math.min(COLS - 1, (bx + w * 2) / CW); q++) { const xr = (q + 0.5) * CW - bx, e = xr / w;
+      const I = Math.exp(-e * e * 1.5) * fall * (0.4 + 1.2 * fbm(xr * 0.035, yd * 0.014 - TNOW * 7, 3)) * pw * dm; if (I < 0.04) continue;
+      const i = r * COLS + q; if (I > 0.12) chb[i] = 0;
+      if (blue) { fr[i] += I * I * 1.3 + I * 0.25; fg[i] += I * 0.9 + I * I * 0.6; fb[i] += I * 2.3; } else { fr[i] += I * 2.6; fg[i] += I * I * 1.9 + I * 0.28; fb[i] += I * I * I * 1.3; } } }
+}
+
+function scene(t, dt) {
+  TNOW = t;
+  const tt = t % TL, reset = tt >= 62, tau = reset ? 0 : Math.max(0, tt - T_LIFT), F = reset ? sstep(63, 71, tt) : 1;
+  const z = 0.5 * ACC * tau * tau, lift = H * 0.34 * sstep(0, 13, tau), cz = z - lift, gy = GY + cz, by = GY - 22 - lift;
+  const sepS = reset ? -1 : tt - T_SEP, sep = sepS > 0;
+  const p1 = reset ? 0 : sstep(T_IGN, T_IGN + 2.5, tt) * (1 - sstep(T_SEP - 1.6, T_SEP - 0.4, tt)), p2 = reset ? 0 : sstep(T_SEP + 1, T_SEP + 2, tt);
+  const up2 = sepS > 1 ? 13 * (sepS - 1) * (sepS - 1) : 0, by2 = by - up2;
+  const flood = F * Math.exp(-cz / 600), padGlow = p1 * Math.exp(-z / 380), fcy = by + 110, zs = 0.5 * ACC * (T_SEP - T_LIFT) * (T_SEP - T_LIFT);
+  const flen = 250 + 150 * sstep(0, 25, tau);
+  // searchlights that follow the rocket until it is too high
+  const bm = F * (1 - sstep(8, 15, tau)), tgx = BX, tgy = by - 240 * RS;
+  const s1x = BX - W * 0.3, s2x = BX + W * 0.33; let d1x = tgx - s1x, d1y = tgy - gy, d2x = tgx - s2x, d2y = tgy - gy; { const l1 = Math.hypot(d1x, d1y), l2 = Math.hypot(d2x, d2y); d1x /= l1; d1y /= l1; d2x /= l2; d2y /= l2; }
+  if (reset || tt < 0.5) nb = 0;
+
+  for (let r = 0; r < ROWS; r++) {
+    const py = (r + 0.5) * CH, alt = gy - py;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, px = (q + 0.5) * CW; let R, G, B;
+      if (alt < 0) {   // wet apron: mirrors the fire
+        const dp = -alt, rf = (padGlow * 0.6 + 0.06 * flood) * Math.exp(-Math.abs(px - BX) / (130 + dp * 4)) * (0.65 + 0.35 * Math.sin(py * 1.9 + t * 3 + px * 0.011));
+        R = 0.02 * F + rf * (0.3 + padGlow); G = 0.03 * F + rf * (0.3 + padGlow * 0.4); B = 0.06 * F + rf * 0.3;
+      } else {
+        const sk = F * Math.exp(-alt / 2600), hg = F * Math.exp(-alt / 130);
+        R = sk * 0.004 + hg * 0.2; G = sk * 0.01 + hg * 0.13; B = sk * 0.036 + hg * 0.22;
+        if (alt < hsil[q]) { R = G = B = 0; }
+        else {
+          if (bm > 0.01) { let ex = px - s1x, ey = py - gy, s = ex * d1x + ey * d1y, pd = Math.abs(ex * d1y - ey * d1x), w = 5 + s * 0.03, b = s > 0 ? Math.exp(-pd * pd / (w * w)) * Math.exp(-s / 1100) : 0;
+            ex = px - s2x; s = ex * d2x + ey * d2y; pd = Math.abs(ex * d2y - ey * d2x); w = 5 + s * 0.03; if (s > 0) b += Math.exp(-pd * pd / (w * w)) * Math.exp(-s / 1100);
+            b *= bm * 0.2; R += b * 0.75; G += b * 0.9; B += b * 1.1; }
+          const fx = px - BX, fy = py - fcy, fl = p1 / (1 + (fx * fx + fy * fy) / 16000);
+          for (let k = 0; k < 3; k++) { const e = (alt - ZC[k]) / TH[k]; if (e > -2 && e < 2) { const n = fbm(px * 0.0035 + k * 37 + t * 0.006, alt * 0.0052 + k * 11, 4), den = sstep(0.42, 0.7, n) * Math.exp(-e * e) * F, tl = 0.55 + 0.45 * sstep(0.5, 0.8, n);
+            R += den * (0.2 * tl + fl * 2.2); G += den * (0.26 * tl + fl * 1.2); B += den * (0.42 * tl + fl * 0.5); } }
+          R += fl * 0.22; G += fl * 0.1; B += fl * 0.04;
+          if (tau > 0 && alt < z - 60 && alt < zs) {   // the smoke column the rocket leaves behind
+            const age = tau - Math.sqrt(2 * alt / ACC), wd = Math.min(170, 20 + age * 7.5), dx = px - BX - (fbm(alt * 0.0015, 3.3, 2) - 0.5) * Math.min(age, 22) * 15, e = dx / wd;
+            if (e > -2 && e < 2) { const dn = Math.exp(-e * e * 1.3) * Math.exp(-age / 17) * Math.exp(-alt / 4500) * (0.35 + 1.3 * fbm(px * 0.013, alt * 0.013 + t * 0.02, 3)), hot = Math.exp(-age / 1.3) * p1;
+              R += dn * (0.42 + hot * 1.8); G += dn * (0.45 + hot * 0.8); B += dn * (0.56 + hot * 0.2); } }
+          if (starCh[i] && R + G + B < 0.3) { const tw = Math.sin(t * 1.5 + starPh[i] * 4); if (tw > -0.6) { const b = (0.5 + 0.35 * tw) * (1 - 0.6 * sk); chb[i] = starCh[i]; cob[i] = ci(b, b, b + 0.12); } }
+        }
+      }
+      fr[i] = R; fg[i] = G; fb[i] = B;
+    }
+  }
+
+  // ---- launch complex (scrolls away with the ground)
+  const gr = Math.floor(gy / CH), wg = padGlow * 0.8;
+  if (gr - 50 < ROWS && F > 0.02) {
+    for (let q = 0; q < COLS; q++) if (hash(q, 7) > 0.9) { const w = hash(q, 3); glyph(q, gr - 1 - ((hsil[q] / CH) | 0) * (w > 0.5 ? 1 : 0), w > 0.8 ? '*' : '.', F, F * (0.6 + 0.4 * w), F * (0.3 + 0.7 * w * w)); }
+    const g0 = ((BX - 124) / CW) | 0;
+    for (let y = 1; y <= 46; y++) for (let x = 0; x < 7; x++) { const yy = y % 5, xx = x - 1; let ch = 0;
+      if (x === 0 || x === 6) ch = '|'; else if (yy === 0) ch = '='; else if (xx === yy - 1 && yy < 5) ch = '\\'; else if (xx === 5 - yy) ch = '/';
+      if (!ch) continue; const wh = Math.floor(y / 10) % 2, b = (0.5 + 0.25 * flood + (x > 3 ? 0.15 : 0)) * F;
+      if (wh) glyph(g0 + x, gr - y, ch, b + wg, b + wg * 0.5, b); else glyph(g0 + x, gr - y, ch, b * 1.15 + wg, b * 0.3 + wg * 0.4, b * 0.22); }
+    for (let y = 47; y <= 52; y++) glyph(g0 + 3, gr - y, '|', 0.6 * F, 0.6 * F, 0.7 * F);
+    { const on = (t * 0.9) % 1 < 0.25; glyph(g0 + 3, gr - 53, on ? '*' : 'o', F, on ? 0.25 * F : 0.05, on ? 0.2 * F : 0.05); }
+    const ra = reset ? 1 : 1 - sstep(7.5, 12.5, tt);   // service arms swing back before ignition
+    for (let k = 0; k < 3; k++) { const y = [13, 27, 38][k], full = Math.round((BX - (k < 1 ? 62 : 31) * RS) / CW) - (g0 + 7), n = Math.round(full * ra);
+      for (let x = 0; x < n; x++) { glyph(g0 + 7 + x, gr - y, x === n - 1 ? ']' : '=', 0.75 * F + wg, 0.75 * F + wg * 0.5, 0.8 * F); glyph(g0 + 7 + x, gr - y - 1, x === n - 1 ? ']' : '-', 0.5 * F, 0.5 * F, 0.55 * F); } }
+    // launch mount
+    for (let y = 0; y < 3; y++) for (let x = -14; x <= 14; x++) { if (y < 2 && Math.abs(x) < 9) continue; glyph(BX / CW + x, gr - 1 - y + 1, y === 2 ? '=' : '#', (0.42 + wg) * F, (0.44 + wg * 0.5) * F, 0.5 * F); }
+    // countdown clock
+    const bq = ((BX + W * 0.2) / CW) | 0, cn = reset ? Math.ceil(T_LIFT + TL - tt) : tt < T_LIFT ? Math.ceil(T_LIFT - tt) : Math.floor(tt - T_LIFT);
+    const str = 'T' + (reset || tt < T_LIFT ? '-' : '+') + ((cn / 10) | 0) % 10 + (cn % 10);
+    for (let x = -2; x < 18; x++) { glyph(bq + x, gr - 12, '_', 0.4 * F, 0.45 * F, 0.55 * F); glyph(bq + x, gr - 5, '=', 0.4 * F, 0.45 * F, 0.55 * F); }
+    for (let y = 6; y <= 11; y++) { glyph(bq - 2, gr - y, '|', 0.4 * F, 0.45 * F, 0.55 * F); glyph(bq + 17, gr - y, '|', 0.4 * F, 0.45 * F, 0.55 * F); }
+    for (let y = 1; y <= 4; y++) { glyph(bq + 1, gr - y, '|', 0.3 * F, 0.33 * F, 0.4 * F); glyph(bq + 14, gr - y, '|', 0.3 * F, 0.33 * F, 0.4 * F); }
+    for (let k = 0; k < 4; k++) { const bmp = DIG[str[k]]; for (let j = 0; j < 15; j++) if (bmp[j] === '1') glyph(bq + k * 4 + (j % 3), gr - 11 + ((j / 3) | 0), '#', F, 0.72 * F, 0.15 * F); }
+  }
+
+  // ---- rocket, flames, staging
+  const warm = p1 * 0.9;
+  if (!sep) {
+    if (by - 500 * RS < H) { rocket(BX, by, 0, 0, 490, warm, flood, F, p1);
+      const lq = BX / CW; for (let k = 0; k < 4; k++) glyph(lq, (by - (226 - k * 15.5) * RS) / CH, "UZAY"[k], F, 0.12 * F, 0.1 * F); glyph(lq, (by - 372 * RS) / CH, '*', F, 0.85 * F, 0.2 * F); }
+    // vapour venting from the tanks while waiting
+    const vp = F * (1 - sstep(T_IGN, T_IGN + 2, tt));
+    if (vp > 0.02) for (let r = ((by - 330 * RS) / CH) | 0; r <= (by - 262 * RS) / CH; r++) for (let q = ((BX + 30 * RS) / CW) | 0; q <= (BX + 150) / CW; q++) { if (r < 0 || r >= ROWS) continue;
+      const px = (q + 0.5) * CW, py = (r + 0.5) * CH, d = sstep(0.5, 0.8, fbm(px * 0.03 - t * 0.5, py * 0.045 + t * 0.22, 3)) * Math.exp(-(px - BX - 28) / 42) * vp * 0.7; light(q, r, d, d, d * 1.1); }
+  } else {
+    const b1y = by + 15 * sepS * sepS, b1x = BX - 12 * sepS;
+    if (b1y - 300 < H + 200) rocket(b1x, b1y, 0.1 * sepS, 0, 300, 0, 0, 1, 0);
+    if (by2 > -300) rocket(BX, by2, 0, 284, 490, p2 * 0.5, 0, 1, p2);
+    if (sepS < 1.4) { const cy = by - 296 * RS, rr = 30 + 90 * sepS, a = (1 - sepS / 1.4) * 1.4;
+      for (let r = Math.max(0, ((cy - 150) / CH) | 0); r <= Math.min(ROWS - 1, (cy + 150) / CH); r++) for (let q = Math.max(0, ((BX - 180) / CW) | 0); q <= Math.min(COLS - 1, (BX + 180) / CW); q++) {
+        const dx = (q + 0.5) * CW - BX, dy = ((r + 0.5) * CH - cy) * 1.6, e = (Math.sqrt(dx * dx + dy * dy) - rr) / 16, b = Math.exp(-e * e) * a; if (b > 0.03) light(q, r, b, b * 0.95, b * 0.9); } }
+    if (p2 > 0.01 && by2 > -400) flame(BX, by2 - 284 * RS, p2 * 0.95, 240, 10, 0.33, 1, 1e9);
+  }
+  if (p1 > 0.01 && !sep || (sep && sepS < 0.1)) {
+    flame(BX, by, p1 * 1.15, flen, 30 * RS + 8 + tau * 0.5, 0.07 + tau * 0.003, 0, gy);
+    flame(BX - 46 * RS, by, p1 * 0.8, flen * 0.55, 9, 0.03, 0, gy); flame(BX + 46 * RS, by, p1 * 0.8, flen * 0.55, 9, 0.03, 0, gy);
+  }
+
+  // ---- exhaust cloud rolling across the pad
+  if (p1 > 0.15 && z < 420 && nb < MAXB) { bacc += dt * 15; while (bacc > 1 && nb < MAXB) { bacc--; const j = nb++, up = rnd() < 0.3, sg = rnd() < 0.5 ? -1 : 1;
+    bX[j] = BX + sg * (20 + rnd() * 30); bA[j] = 4 + rnd() * 10; bR[j] = 14 + rnd() * 10; bVX[j] = sg * (up ? 15 + rnd() * 30 : 80 + rnd() * 150); bVY[j] = up ? 26 + rnd() * 30 : 6 + rnd() * 22; bG[j] = 0; } }
+  if (nb && gy - 460 < H) {
+    for (let j = 0; j < nb; j++) { bG[j] += dt; bX[j] += bVX[j] * dt; bA[j] += bVY[j] * dt; bVX[j] *= 1 - 0.5 * dt; bVY[j] *= 1 - 0.25 * dt; bR[j] = Math.min(125, bR[j] + Math.max(5, 34 - bG[j] * 2.2) * dt); }
+    for (let r = Math.max(0, ((gy - 460) / CH) | 0); r <= Math.min(ROWS - 1, (gy + 8) / CH); r++) { const alt = gy - (r + 0.5) * CH;
+      for (let q = 0; q < COLS; q++) { const px = (q + 0.5) * CW; let den = 0;
+        for (let j = 0; j < nb; j++) { const dx = px - bX[j], dy = alt - bA[j], rr = bR[j], d2 = (dx * dx + dy * dy * 1.3) / (rr * rr); if (d2 < 1) den += (1 - d2) * (bG[j] < 0.6 ? bG[j] / 0.6 : 1); }
+        if (den < 0.05) continue;
+        const dd = sstep(0.18, 0.95, den * (0.5 + 0.95 * fbm(px * 0.012 + t * 0.03, alt * 0.017 - t * 0.06, 3))); if (dd < 0.03) continue;
+        const i = r * COLS + q, ht = padGlow * Math.exp(-Math.abs(px - BX) / 300) * Math.exp(-Math.max(0, alt) / 260), sh = 0.6 + 0.4 * sstep(0.3, 1.6, den);
+        if (dd > 0.4) chb[i] = 0;
+        fr[i] = fr[i] * (1 - dd) + (0.36 * sh + ht * 2.4) * dd; fg[i] = fg[i] * (1 - dd) + (0.38 * sh + ht * 1.25) * dd; fb[i] = fb[i] * (1 - dd) + (0.46 * sh + ht * 0.5) * dd; } }
+  }
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000 + T0, dt);
+  // resolve the light buffer: brightness picks the ramp character, hue is kept, overbright drifts to white
+  for (let i = 0; i < N; i++) {
+    if (chb[i]) continue;
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

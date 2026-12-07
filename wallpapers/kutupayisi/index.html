@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kutup Ayıları</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020714; }
+  body { background: linear-gradient(180deg, #01030c 0%, #04112c 26%, #0b2f4e 56%, #06203a 70%, #020a16 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { z-index: 2; pointer-events: none; filter: blur(7px) brightness(1.5) saturate(1.4); mix-blend-mode: screen; opacity: .6; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<canvas id="glow"></canvas>
+<script>
+// A polar bear mother and her cub on an ice floe under the northern lights, in ASCII. Both bears are shaded
+// models (ellipsoids and capsules lit from the Christmas star): the mother breathes, lifts her head to the
+// star and lowers it to watch the cub, which hops about, rears up and paws at the falling snow. Their breath
+// steams, the star's rays pulse, icebergs stand on the horizon and the calm sea mirrors bergs, aurora and star.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const under = document.createElement('canvas'), uctx = under.getContext('2d');   // solid painted masses + soft light, built once
+let W, H, DPR, COLS, ROWS, N, S, chb, cob, sch, sco, dch, dco, buckets, cur = -1;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1), a0 = a[3] === undefined ? 1 : a[3], b0 = b[3] === undefined ? 1 : b[3];
+  return P(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, +(a0 + (b0 - a0) * k).toFixed(2)); });
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const putE = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (chb[i]) return; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') put(q + i, r, s[i], col); };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v, lerp = (a, b, k) => a + (b - a) * k;
+const ss = k => { k = clamp(k, 0, 1); return k * k * (3 - 2 * k); };
+const R = Math.round, rnd = Math.random, sin = Math.sin, cos = Math.cos, PI = Math.PI;
+// ---- underlay helpers (CSS pixel coordinates)
+function glow(x, y, r, rgb, a, k = uctx) { const gr = k.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); k.fillStyle = gr; k.fillRect(x - r, y - r, r * 2, r * 2); }
+function vgrad(y0, y1, stops) { const gr = uctx.createLinearGradient(0, y0, 0, y1); for (const s of stops) gr.addColorStop(s[0], s[1]); return gr; }
+function poly(pts, fill) { uctx.fillStyle = fill; uctx.beginPath(); uctx.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) uctx.lineTo(pts[i][0], pts[i][1]); uctx.closePath(); uctx.fill(); }
+// ---- float layer: characters drawn at sub-cell positions so motion is smooth
+const fc = (x, y, code, col) => { if (col !== cur) { ctx.fillStyle = PAL[col]; cur = col; } ctx.fillText(CHS[code], x, y); };
+const ftext = (x, y, s, col) => { for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) > 32) fc(x + i * CW, y, s.charCodeAt(i), col); };
+const box = (x, y, w, h, css) => { ctx.fillStyle = css; cur = -1; ctx.fillRect(x, y, w, h); };
+function sprite(lines, keys, map, back) { const cells = [], spans = [];
+  lines.forEach((s, j) => { let a = -1, b = -1; for (let i = 0; i < s.length; i++) if (s[i] !== ' ') { if (a < 0) a = i; b = i; const k = keys && keys[j] ? keys[j][i] : undefined; cells.push([i, j, s.charCodeAt(i) === 96 ? 32 : s.charCodeAt(i), map[k] === undefined ? map._ : map[k]]); } if (a >= 0) spans.push([j, a, b]); });
+  cells.sort((p, q) => p[3] - q[3]); return { cells, spans, back, w: Math.max(...lines.map(s => s.length)), h: lines.length }; }
+function spr(sp, x, y) { if (sp.back) { ctx.fillStyle = sp.back; cur = -1; for (const s of sp.spans) ctx.fillRect(x + s[1] * CW - .5, y + s[0] * CH - .5, (s[2] - s[1] + 1) * CW + 1, CH + 1); }
+  for (const k of sp.cells) if (k[2] > 32) fc(x + k[0] * CW, y + k[1] * CH, k[2], k[3]); }
+// ---- shaded models: ellipsoids and tapered capsules rasterised into a local cell grid, lit from one side,
+//      then drawn (solid backing + shading characters) at a float pixel offset. Units are rows (x and y).
+const MATS = [null];
+function mat(d, l, chars, bk = .5) { const n = chars.length, col = ramp(d, l, n), back = [];
+  for (let i = 0; i < n; i++) { const k = i / (n - 1); back.push(`rgb(${(d[0] + (l[0] - d[0]) * k) * bk | 0},${(d[1] + (l[1] - d[1]) * k) * bk | 0},${(d[2] + (l[2] - d[2]) * k) * bk | 0})`); }
+  MATS.push({ col, back, chars, n }); return MATS.length - 1; }
+class Model {
+  constructor(w, h, ox, oy) { this.w = w; this.h = h; this.ox = ox === undefined ? w >> 1 : ox; this.oy = oy === undefined ? h >> 1 : oy; const n = w * h;
+    this.mt = new Uint8Array(n); this.lv = new Uint8Array(n); this.ch = new Uint8Array(n); this.oc = new Uint16Array(n); this.L = [-.5, -.62, .6]; this.amb = .3; this.dif = .78; this.k = 1; }
+  clear() { this.mt.fill(0); this.ch.fill(0); }
+  shade(q, r, nx, ny, nz, m, sh) { const L = this.L, M = MATS[m], v = clamp((this.amb + this.dif * Math.max(0, nx * L[0] + ny * L[1] + nz * L[2])) * sh + (hash(q, r) - .5) * .13, 0, .999), i = r * this.w + q;
+    this.mt[i] = m; this.lv[i] = v * M.n | 0; this.ch[i] = 0; }
+  ell(cx, cy, rx, ry, m, rot = 0, sh = 1) { const K = this.k; cx *= K; cy *= K; rx *= K; ry *= K; const rm = Math.max(rx, ry), cs = cos(rot), sn = sin(rot);
+    const q0 = Math.max(0, Math.floor((cx - rm) * ASP + this.ox)), q1 = Math.min(this.w - 1, Math.ceil((cx + rm) * ASP + this.ox)), r0 = Math.max(0, Math.floor(cy - rm + this.oy)), r1 = Math.min(this.h - 1, Math.ceil(cy + rm + this.oy));
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const dx = (q - this.ox) / ASP - cx, dy = r - this.oy - cy, u = (dx * cs + dy * sn) / rx, v = (dy * cs - dx * sn) / ry, d2 = u * u + v * v; if (d2 >= 1) continue;
+      this.shade(q, r, u * cs - v * sn, u * sn + v * cs, Math.sqrt(1 - d2), m, sh); } }
+  cap(x1, y1, x2, y2, ra, rb, m, sh = 1) { const K = this.k; x1 *= K; y1 *= K; x2 *= K; y2 *= K; ra *= K; rb *= K; const rm = Math.max(ra, rb), ex = x2 - x1, ey = y2 - y1, l2 = ex * ex + ey * ey || 1e-6;
+    const q0 = Math.max(0, Math.floor((Math.min(x1, x2) - rm) * ASP + this.ox)), q1 = Math.min(this.w - 1, Math.ceil((Math.max(x1, x2) + rm) * ASP + this.ox)), r0 = Math.max(0, Math.floor(Math.min(y1, y2) - rm + this.oy)), r1 = Math.min(this.h - 1, Math.ceil(Math.max(y1, y2) + rm + this.oy));
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const px = (q - this.ox) / ASP - x1, py = r - this.oy - y1, k = clamp((px * ex + py * ey) / l2, 0, 1), rr = ra + (rb - ra) * k, dx = (px - ex * k) / rr, dy = (py - ey * k) / rr, d2 = dx * dx + dy * dy; if (d2 >= 1) continue;
+      this.shade(q, r, dx, dy, Math.sqrt(1 - d2), m, sh); } }
+  chr(x, y, s, col) { x *= this.k; y *= this.k; const q = R(x * ASP + this.ox), r = R(y + this.oy); for (let i = 0; i < s.length; i++) { const qq = q + i; if (s[i] === ' ' || qq < 0 || qq >= this.w || r < 0 || r >= this.h) continue; this.ch[r * this.w + qq] = s.charCodeAt(i); this.oc[r * this.w + qq] = col; } }
+  draw(px, py) { const w = this.w, x0 = px - this.ox * CW, y0 = py - this.oy * CH; cur = -1;
+    for (let r = 0; r < this.h; r++) { let a = -1, st = null; for (let q = 0; q <= w; q++) { const i = r * w + q, m = q < w ? this.mt[i] : 0, s = m ? MATS[m].back[this.lv[i]] : null;
+      if (s !== st) { if (st) { ctx.fillStyle = st; ctx.fillRect(x0 + a * CW - .4, y0 + r * CH - .4, (q - a) * CW + .8, CH + .8); } a = q; st = s; } } }
+    for (let r = 0; r < this.h; r++) for (let q = 0; q < w; q++) { const i = r * w + q; if (this.ch[i]) fc(x0 + q * CW, y0 + r * CH, this.ch[i], this.oc[i]); else if (this.mt[i]) { const M = MATS[this.mt[i]], l = this.lv[i]; fc(x0 + q * CW, y0 + r * CH, M.chars.charCodeAt(l), M.col[l]); } } }
+}
+// ---- snow at three depths, float positions
+let flakes = [];
+function snowInit(n) { flakes = Array.from({ length: n }, (_, i) => ({ x: rnd() * W, y: rnd() * H, z: i < n * .5 ? 0 : i < n * .82 ? 1 : 2, ph: rnd() * 6.3, v: .7 + rnd() * .6 })); }
+function snowStep(t, dt, wind) { for (const f of flakes) { f.y += (f.z === 0 ? 14 : f.z === 1 ? 24 : 40) * f.v * dt; f.x += (wind * (1 + f.z) + sin(t * .9 + f.ph) * 5 * (1 + f.z)) * dt;
+  if (f.y > H) { f.y = -CH; f.x = rnd() * W; } if (f.x > W) f.x -= W; if (f.x < 0) f.x += W; } }
+function snowDraw(z, cols, clip) { for (const f of flakes) if (f.z === z && (!clip || clip(f.x, f.y))) fc(f.x, f.y, z === 0 ? 46 : z === 1 ? 42 : f.ph > 3 ? 111 : 42, cols[z]); }
+let hz, fy, fq, fw, stars, au, sq, sr, mom, cub, puffs = [], REF, nextPuff = 0, nextCub = 0;
+const STAR = ramp([110, 135, 200, .45], [245, 248, 255, 1], 3);
+const AUR = [ramp([40, 200, 130, .3], [130, 255, 190, .85], 3), ramp([40, 175, 190, .28], [120, 240, 240, .75], 3), ramp([130, 90, 220, .26], [210, 160, 255, .7], 3)];
+const XS = ramp([255, 190, 90, .35], [255, 252, 225, 1], 6);
+const BERG = ramp([30, 54, 104], [220, 240, 255], 6), BREF = ramp([22, 48, 92, .5], [120, 165, 215, .75], 6);
+const WAT = ramp([26, 60, 104, .55], [96, 150, 200, .9], 4), WGL = [P(70, 220, 160, .7), P(120, 250, 200, .9), P(170, 130, 240, .7)], WSTAR = [P(255, 214, 130, .7), P(255, 246, 200, 1)];
+const ICE = ramp([120, 160, 215], [246, 250, 255], 5), EDGE = ramp([24, 66, 128], [130, 200, 245], 5), FOAM = P(200, 230, 255, .9);
+const FL = [P(140, 165, 215, .55), P(200, 215, 245, .8), P(250, 252, 255, 1)], PUFF = ramp([225, 235, 255, .75], [160, 185, 230, .12], 5);
+const BLACK = P(14, 16, 28), PINK = P(214, 130, 140), EYE = P(20, 24, 40);
+const FUR = mat([40, 62, 128], [255, 250, 234], '.:;=+*%#@', .62), FURF = mat([40, 56, 108], [150, 168, 212], '.:;=+*%', .62);
+
+function berg(qc, w, h, seed) { const pk = [[-.25 + hash(seed, 1) * .2, 1, .55 + hash(seed, 2) * .2], [.3 + hash(seed, 3) * .25, .62 + hash(seed, 4) * .2, .4], [-.7, .35 + hash(seed, 5) * .2, .3]];
+  for (let q = R(qc - w / 2); q <= qc + w / 2; q++) { const u = (q - qc) / (w / 2); let hh = 0, bp = 0; for (let i = 0; i < 3; i++) { const v = pk[i][1] * Math.min(1, 1.4 * (1 - Math.abs(u - pk[i][0]) / pk[i][2])) * (1 - .12 * Math.abs(u - pk[i][0])); if (v > hh) { hh = v; bp = i; } }
+    const h0 = hh; hh = R(hh * h + (hash(q * .37 | 0, seed) - .5) * 1.6 + sin(q * .5 + seed) * .7); if (hh < 1) continue; const top = hz - hh, lx = pk[bp][0] + pk[bp][2] * .1;
+    uctx.fillStyle = "rgb(16,32,70)"; uctx.fillRect(q * CW, top * CH, CW + .5, hh * CH);
+    for (let r = top; r < hz; r++) { const d = r - top, n = hash(q, r), f = (hz - r) / hh, lit = u > lx + (1 - f) * pk[bp][2] * .3 - .06; if (lit) { uctx.fillStyle = "rgb(52,84,138)"; uctx.fillRect(q * CW, r * CH, CW + .5, CH + .5); }
+      let lv = lit ? 3 + (n < .35 ? 1 : 0) + (d < 2 ? 1 : 0) : 1 + (n < .3 ? 1 : 0) - (f < .25 ? 1 : 0); if (d === 0) lv = 5; lv = clamp(lv, 0, 5);
+      put(q, r, d === 0 ? (lit ? '\\' : '/') : lit ? (n < .45 ? '#' : n < .75 ? '%' : (q + r) % 5 === 0 ? '\\' : '=') : (n < .4 ? ':' : n < .7 ? '=' : (q - r) % 6 === 0 ? '/' : '-'), BERG[lv]); } } }
+
+function build() {
+  hz = R(ROWS * .56); fy = R(ROWS * .765); fq = COLS * .52; fw = COLS * .37; sq = R(COLS * .765); sr = R(ROWS * .17); puffs.length = 0;
+  uctx.fillStyle = vgrad(0, hz * CH, [[0, '#01030c'], [.45, '#04112c'], [1, '#0b2f4e']]); uctx.fillRect(0, 0, W, hz * CH);
+  uctx.fillStyle = vgrad(hz * CH, H, [[0, '#0a2a46'], [.3, '#06203a'], [1, '#020a16']]); uctx.fillRect(0, hz * CH, W, H);
+  glow(W * .3, H * .2, H * .5, '40,200,140', .12); glow(W * .55, H * .12, H * .4, '120,90,220', .09); glow(W * .32, H * .7, H * .4, '40,190,150', .07);
+  glow(sq * CW, sr * CH, H * .42, '255,225,160', .2); glow(sq * CW, sr * CH, H * .12, '255,245,210', .35); glow(sq * CW, H * .74, H * .3, '255,220,150', .08);
+  berg(COLS * .12, 46 * S, 25 * S, 1); berg(COLS * .93, 34 * S, 17 * S, 2); berg(COLS * .33, 30 * S, 6 * S, 3); berg(COLS * .63, 36 * S, 8 * S, 4); berg(COLS * .79, 20 * S, 4 * S, 5);
+  REF = new Uint16Array(PAL.length); for (let i = 0; i < 6; i++) REF[BERG[i]] = BREF[i];
+  // the floe: flat snowy top, a blue ice face, foam at the waterline
+  for (let q = R(fq - fw); q <= fq + fw; q++) { const u = (q - fq) / fw, e = Math.sqrt(Math.max(0, 1 - u * u * u * u)), back = fy - R(4.4 * S * e + hash(q * .2 | 0, 3) * .9), front = fy + R(3.4 * S * e + hash(q * .13 | 0, 4) * 1.2), th = R(3 * S);
+    if (e < .12) continue;
+    uctx.fillStyle = vgrad(back * CH, front * CH, [[0, 'rgb(108,140,196)'], [1, 'rgb(150,180,226)']]); uctx.fillRect(q * CW, back * CH, CW + .5, (front - back + 1) * CH);
+    uctx.fillStyle = vgrad(front * CH, (front + th + 1) * CH, [[0, 'rgb(40,98,160)'], [1, 'rgb(12,40,86)']]); uctx.fillRect(q * CW, (front + 1) * CH, CW + .5, th * CH);
+    for (let r = back; r <= front; r++) { const n = hash(q, r), dr = sin(q * .09 + r * 1.3 + sin(r * .7) * 2) * .5 + .5;
+      put(q, r, r === back ? '_' : dr > .78 ? '~' : dr > .6 ? '-' : n < .3 ? '.' : n < .4 ? ':' : ' ', ICE[r === back ? 4 : clamp(2 + (dr * 3 | 0) - (n < .2 ? 1 : 0), 1, 4)]); }
+    for (let k = 1; k <= th; k++) { const n = hash(q, front + k), crack = hash(q, 77) < .14;
+      put(q, front + k, crack ? '|' : k === 1 ? (n < .5 ? '#' : '%') : n < .4 ? '|' : n < .7 ? '!' : ':', EDGE[clamp(4 - k - (crack ? 2 : 0) + (n < .25 ? 1 : 0), 0, 4)]); }
+    if (hash(q, 9) < .75) put(q, front + th + 1, hash(q, 10) < .5 ? '~' : '-', FOAM); }
+  glow(COLS * .4 * CW, fy * CH, 150 * S, '20,40,90', .5); glow(COLS * .73 * CW, fy * CH, 70 * S, '20,40,90', .45);
+  stars = Array.from({ length: 150 }, () => ({ q: rnd() * COLS | 0, r: rnd() * hz * .92 | 0, ph: rnd() * 6.3, b: rnd() }));
+  au = new Float32Array(COLS); snowInit(230);
+  mom = new Model(R(54 * ASP * S) + 4, R(30 * S) + 2, R(21 * ASP * S), R(27 * S)); cub = new Model(R(32 * ASP * S) + 4, R(27 * S) + 2, R(19 * ASP * S), R(24 * S));
+  mom.k = S; cub.k = S * 1.22; mom.L = cub.L = [.52, -.66, .54]; mom.amb = cub.amb = .16; mom.dif = cub.dif = .98;
+}
+
+function momPose(t) { const m = mom, br = sin(t * 1.5) * .12, w = sin(t * .19) + sin(t * .31 + 1) * .6, u = clamp(w * .8, -1, 1), a = -u * .34, cs = cos(a), sn = sin(a);
+  const hx = 21.6 - u * u * 1.1, hy = -17.2 - u * 3.6, rx = (x, y) => hx + x * cs - y * sn, ry = (x, y) => hy + x * sn + y * cs;
+  m.clear();
+  m.cap(-7.6, -9.5, -8.4, -1.5, 3.3, 2.5, FURF); m.ell(-7.6, -.9, 3, 1.2, FURF); m.cap(10.6, -9.5, 11.4, -1.5, 2.9, 2.3, FURF); m.ell(12.2, -.9, 2.9, 1.2, FURF);
+  m.ell(-16.8, -13.6, 1.4, 1.7, FUR, 0, .8);
+  m.ell(-8.8, -12.8 - br, 7.8, 7.6 + br, FUR); m.ell(0, -12.6 - br, 14, 6.9 + br, FUR); m.ell(8.6, -12.4 - br, 7.2, 6.9 + br, FUR);
+  m.cap(12.5, -13.8, hx - 1.5, hy + .8, 5.3, 3.7, FUR);
+  m.ell(rx(-1.6, -3.2), ry(-1.6, -3.2), 1.35, 1.25, FUR, 0, .8);
+  m.ell(hx, hy, 4.2, 3.5, FUR, a); m.cap(rx(2.2, .7), ry(2.2, .7), rx(5.9, 1.3), ry(5.9, 1.3), 2.4, 1.6, FUR);
+  m.chr(rx(7.1, 1.1), ry(7.1, 1.1), '@', BLACK); m.chr(rx(1.9, -1), ry(1.9, -1), 'o', EYE); m.chr(rx(4.6, 2.3), ry(4.6, 2.3), '-', EYE);
+  m.ell(-11, -10.2, 5.6, 6.2, FUR); m.cap(-11.6, -8.5, -12, -1.7, 3.9, 2.9, FUR); m.ell(-11, -.9, 3.5, 1.3, FUR);
+  m.cap(6.4, -9, 6.8, -1.7, 3.5, 2.8, FUR); m.ell(7.8, -.9, 3.4, 1.3, FUR);
+  m.chr(-9.6, -.6, "'''", EYE); m.chr(9, -.6, "'''", EYE);
+  return [rx(7.6, .6), ry(7.6, .6), u];
+}
+function cubPose(t) { const m = cub, u = (t + 3) % 13, k = ss((u - 2) / 1.3) * (1 - ss((u - 7.4) / 1.3)), hopA = ss((u - 9.2) / .5) * (1 - ss((u - 12.2) / .6)), hop = hopA * Math.abs(sin((u - 9.2) * 3.4)) * 1.7;
+  const phi = k * 1.12 + hopA * sin((u - 9.2) * 6.8) * .12, hX = 0, hY = -4.3, dx = -cos(phi), dy = -sin(phi), sX = hX + 6.3 * dx, sY = hY + 6.3 * dy - (1 - k) * .4;
+  const look = sin(t * .7) * .5 - k * .9, ha = phi * .5, cX = sX - 2.9 * cos(ha), cY = sY - 2.9 * sin(ha) - 1.3 + look * .4, g1 = k * (1.95 + .45 * sin(t * 5.2)), g2 = k * (1.75 + .5 * sin(t * 5.2 + 2.4));
+  m.clear();
+  m.cap(hX - .9, hY, hX - 1.4, -1.1, 1.9, 1.4, FURF); m.ell(hX - 2, -.6, 1.9, .9, FURF);
+  m.cap(sX + .9, sY + .8, sX + .9 - 4.5 * sin(g2), sY + .8 + (4.3 - k) * cos(g2) + (1 - k) * .8, 1.6, 1.25, FURF);
+  m.ell(hX + 3.6, hY - .6, 1, 1.1, FUR, 0, .8);
+  m.ell(hX + .5, hY, 3.9, 3.8, FUR); m.cap(hX, hY, sX, sY, 3.6, 3.2, FUR);
+  m.cap(hX + .8, hY + .4, hX + .1, -1.1, 2.1, 1.5, FUR); m.ell(hX - .7, -.6, 2.2, .9, FUR);
+  m.ell(cX + 1.5, cY - 2.8, 1.15, 1.1, FUR, 0, .8); m.ell(cX, cY, 3.1, 2.8, FUR); m.cap(cX - 1.6, cY + .5, cX - 3.7, cY + .9 - k * .7, 1.5, 1.05, FUR);
+  m.chr(cX - 4.6, cY + .8 - k * .7, '@', BLACK); m.chr(cX - 1.5, cY - .7, 'o', EYE);
+  m.cap(sX - .2, sY + 1, sX - .2 - 4.6 * sin(g1), sY + 1 + (4.3 - k) * cos(g1) + (1 - k) * .8, 1.75, 1.35, FUR);
+  return [hop, cX - 5, cY + .5, k];
+}
+
+function draw(t) {
+  for (const s of stars) { const tw = sin(t * (.6 + s.b * 1.4) + s.ph); if (tw > -.4) putE(s.q, s.r, s.b > .85 && tw > .5 ? '+' : s.b > .5 ? '*' : '.', STAR[s.b > .8 ? 2 : tw > .3 ? 1 : 0]); }
+  // aurora curtains: violet crowns, teal bodies, green hems
+  const tq = Math.floor(t * 3);
+  for (let q = 0; q < COLS; q++) { const v = sin(q * .04 + t * .11 + sin(q * .011 - t * .05) * 2.3), amp = .55 + .45 * sin(q * .013 - t * .07 + 1); au[q] = amp;
+    const y0 = ROWS * (.06 + .055 * v), L = ROWS * .27 * (.45 + .55 * amp), ray = .76 + .24 * sin(q * .29 + t * .8 + v * 2);
+    for (let k = 0; k < L; k++) { const r = Math.floor(y0 + k), f = k / L, I = sin(f * PI) * (.3 + .7 * f) * amp * ray; if (r < 0 || r >= hz || hash(q, r + tq) > I * 2.3) continue;
+      const i = r * COLS + q; if (sch[i]) continue; chb[i] = I > .42 ? 124 : I > .2 ? 58 : 46; cob[i] = AUR[f > .62 ? 0 : f > .3 ? 1 : 2][I > .5 ? 2 : I > .25 ? 1 : 0]; } }
+  // the Christmas star: long pulsing rays and a tail pointing down
+  const pu = .86 + .14 * sin(t * 1.7), ray = (dq, dr, len, chr) => { for (let k = 1; k <= len; k++) { const f = k / len; if (f > .55 && sin(k * 1.9 - t * 3) < -.2) continue; put(sq + dq * k, sr + dr * k, f < .22 ? '#' : chr, XS[clamp(5 - (f * 5.4 | 0), 0, 5)]); } };
+  ray(0, -1, R(11 * S * pu), '|'); ray(0, 1, R(19 * S * pu), '|'); ray(1, 0, R(27 * S * pu), "-"); ray(-1, 0, R(27 * S * pu), '-');
+  ray(2, -1, R(6 * S * pu), '/'); ray(-2, 1, R(6 * S * pu), '/'); ray(2, 1, R(6 * S * pu), '\\'); ray(-2, -1, R(6 * S * pu), '\\');
+  text(sq - 2, sr, "#@@@#", XS[5]); text(sq - 1, sr - 1, "#@#", XS[5]); text(sq - 1, sr + 1, "#@#", XS[5]);
+  // calm water: slow ripples, mirrored bergs, aurora glints and the star's glitter path
+  for (let r = hz; r < ROWS; r++) { const d = r - hz, k = d / (ROWS - hz), wob = R(sin(r * .8 + t * .9) * (1 + k * 3)), mr = hz - 1 - R(d * .9);
+    for (let q = 0; q < COLS; q++) { const i = r * COLS + q; if (sch[i]) continue;
+      const rp = sin(q * (.1 - k * .04) + r * 1.9 + t * .45 + sin(r * .55 + t * .25) * 2.2);
+      if (mr >= 0) { const j = mr * COLS + clamp(q + wob, 0, COLS - 1), rc = REF[sco[j]]; if (rc && sch[j] && rp > -.55) { chb[i] = rp > .5 ? 61 : sch[j] === 35 ? 37 : 58; cob[i] = rc; continue; } }
+      const sd = Math.abs(q - sq) / (2 + k * 13);
+      if (sd < 1 && sin(q * 1.7 + r * 2.3 + t * 2.1) * sin(q * .6 - t * 1.3 + r) > .1 + sd * .5) { chb[i] = sd < .35 ? 42 : 45; cob[i] = WSTAR[sd < .4 ? 1 : 0]; continue; }
+      if (rp > .7) { const gl = au[q] > .62 && sin(q * .21 + r * .9 - t * .6) > .2; chb[i] = rp > .9 ? 126 : 45; cob[i] = gl ? WGL[k < .3 ? 2 : rp > .9 ? 1 : 0] : WAT[clamp(1 + (rp - .7) * 9 - k * 1.5 | 0, 0, 3)]; } } }
+}
+
+function over(t, dt) {
+  snowStep(t, dt, 6 + sin(t * .2) * 5); snowDraw(0, FL);
+  const mx = COLS * .4 * CW, my = (fy + .6) * CH, c0 = COLS * .75 * CW + sin(t * .35) * 16 * S;
+  const mp = momPose(t); mom.draw(mx, my);
+  const cp = cubPose(t), cx = c0, cy = my - cp[0] * CH * S * 1.22;
+  ctx.fillStyle = 'rgba(16,36,84,.4)'; cur = -1; ctx.beginPath(); ctx.ellipse(cx - 30 * S, my + 2, (46 - cp[0] * 6) * S, 5 * S, 0, 0, 6.3); ctx.fill();
+  cub.draw(cx, cy);
+  // breath: slow puffs from both muzzles that rise, spread and fade
+  if (t > nextPuff) { nextPuff = t + 4.19; for (let i = 0; i < 9; i++) puffs.push({ x: mx + mp[0] * S * CH + rnd() * 8, y: my + mp[1] * S * CH + (rnd() - .5) * 8, vx: 16 + rnd() * 16, vy: -3 - rnd() * 7, life: -i * .09, max: 2.4 + rnd() * 1.8, big: 1 }); }
+  if (t > nextCub) { nextCub = t + 2.6 + rnd(); for (let i = 0; i < 4; i++) puffs.push({ x: cx + cp[1] * S * 1.22 * CH, y: cy + cp[2] * S * 1.22 * CH + (rnd() - .5) * 5, vx: -9 - rnd() * 9, vy: -3 - rnd() * 5, life: -i * .1, max: 1.6 + rnd() * 1.2, big: 0 }); }
+  let n = 0;
+  for (const p of puffs) { p.life += dt; if (p.life >= p.max) continue; puffs[n++] = p; if (p.life < 0) continue; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 1 - dt * .9; p.vy -= dt * 2.5;
+    const k = p.life / p.max; fc(p.x, p.y, k < .25 ? (p.big ? 79 : 111) : k < .55 ? 111 : k < .8 ? 58 : 46, PUFF[Math.min(4, k * 5 | 0)]); }
+  puffs.length = n;
+  snowDraw(1, FL); snowDraw(2, FL);
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  under.width = W * DPR; under.height = H * DPR; uctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS; S = ROWS / 90;
+  dch = new Uint8Array(N); dco = new Uint16Array(N); sch = new Uint8Array(N); sco = new Uint16Array(N);
+  buckets = PAL.map(() => []);
+  chb = sch; cob = sco; build(); chb = dch; cob = dco;      // static layer is built once, copied every frame
+}
+let last = 0; const T0 = +location.hash.slice(1) || 0;     // optional #seconds offset, handy for previewing
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(.1, (now - last) / 1000); last = now;
+  const t = now / 1000 + T0;
+  chb.set(sch); cob.set(sco);
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(under, 0, 0, W, H);
+  draw(t, dt);                                              // grid layer
+  for (let p = 0; p < buckets.length; p++) buckets[p].length = 0;
+  for (let i = 0; i < N; i++) if (chb[i] > 32) buckets[cob[i]].push(i);
+  for (let p = 0; p < buckets.length; p++) { const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  cur = -1; over(t, dt);                                     // float layer: smooth movers
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

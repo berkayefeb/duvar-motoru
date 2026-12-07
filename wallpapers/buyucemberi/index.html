@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Büyü Çemberi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  body { background: linear-gradient(180deg, #030312 0%, #080824 30%, #10103a 52%, #0c0c2c 56%, #0a0a26 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A giant magic circle glowing on the ground at night, in ASCII: concentric bands of invented rune
+// glyphs turn in opposite directions around a seven-pointed star, light pillars rise from the star's
+// points, rocks float and slowly tumble around the ring, energy arcs jump from the staff of a robed
+// figure standing in the centre with cloak and hem billowing, and sparks drift up past a stone ring.
+
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, SC, chb, cob, mask;
+const PAL = [], FILL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const RAMP = (a, b, n, al = 1) => { const o = []; for (let k = 0; k < n; k++) { const u = n > 1 ? k / (n - 1) : 0; o.push(P(Math.round(a[0] + (b[0] - a[0]) * u), Math.round(a[1] + (b[1] - a[1]) * u), Math.round(a[2] + (b[2] - a[2]) * u), al)); } return o; };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const pput = (x, y, ch, col) => put(Math.floor(x / CW), Math.floor(y / CH), ch, col);
+
+// --- shape rasterisers: each fills a smooth vector underlay (FILL[id]) and marks the cell mask with id ---
+let bq0, bq1, br0, br1;
+const begin = () => { bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1; };
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+  if (FILL[id]) { const l = Math.sqrt(L), nx = -dy / l, ny = dx / l; ctx.fillStyle = FILL[id];
+    ctx.beginPath(); ctx.arc(x1, y1, r1, 0, 6.2832); ctx.fill(); ctx.beginPath(); ctx.arc(x2, y2, r2, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(x1 + nx * r1, y1 + ny * r1); ctx.lineTo(x2 + nx * r2, y2 + ny * r2); ctx.lineTo(x2 - nx * r2, y2 - ny * r2); ctx.lineTo(x1 - nx * r1, y1 - ny * r1); ctx.fill(); }
+}
+const px_ = new Float32Array(40), py_ = new Float32Array(40);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+  if (FILL[id]) { ctx.fillStyle = FILL[id]; ctx.beginPath(); ctx.moveTo(px_[0], py_[0]); for (let k = 1; k < n; k++) ctx.lineTo(px_[k], py_[k]); ctx.fill(); }
+}
+function ell(cx, cy, rx, ry, id) {
+  const q0 = Math.max(0, Math.floor((cx - rx) / CW)), q1 = Math.min(COLS - 1, Math.floor((cx + rx) / CW)), r0 = Math.max(0, Math.floor((cy - ry) / CH)), r1 = Math.min(ROWS - 1, Math.floor((cy + ry) / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = ((q + 0.5) * CW - cx) / rx, y = ((r + 0.5) * CH - cy) / ry; if (x * x + y * y < 1) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+  if (FILL[id]) { ctx.fillStyle = FILL[id]; ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, 0, 0, 6.2832); ctx.fill(); }
+}
+// turn the mask into characters: fn(i, q, r, id, up, dn, lf, rt) with edge flags, then clear it
+function shade(fn) {
+  if (bq1 < 0) return; const C = COLS;
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) { const i = r * C + q, id = mask[i]; if (!id) continue;
+    fn(i, q, r, id, r === 0 || mask[i - C] !== id, r === ROWS - 1 || mask[i + C] !== id, q === 0 || mask[i - 1] !== id, q === C - 1 || mask[i + 1] !== id); }
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * C + q] = 0;
+  begin();
+}
+function line(x1, y1, x2, y2, col, chr) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = chr || (a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '-' : sl ? '/' : '\\');
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+// --- static layers: characters plus a solid cell-resolution underlay, built once per resize ---
+function mkLayer() { const cv = document.createElement('canvas'); cv.width = COLS; cv.height = ROWS; const x = cv.getContext('2d'); return { cv, x, im: x.createImageData(COLS, ROWS), ch: new Array(N), co: new Uint8Array(N), idx: null }; }
+function LS(L, q, r, ch, col, R, G, B, A) { if (q < 0 || q >= COLS || r < 0 || r >= ROWS) return; const i = r * COLS + q; L.ch[i] = ch; L.co[i] = col;
+  if (R !== undefined) { const d = L.im.data; d[i * 4] = R; d[i * 4 + 1] = G; d[i * 4 + 2] = B; d[i * 4 + 3] = A === undefined ? 255 : A; } }
+function LDone(L) { L.x.putImageData(L.im, 0, 0); const a = []; for (let i = 0; i < N; i++) if (L.ch[i] !== undefined) a.push(i); L.idx = new Int32Array(a); }
+function LDraw(L) { ctx.imageSmoothingEnabled = false; ctx.drawImage(L.cv, 0, 0, COLS * CW, ROWS * CH); ctx.imageSmoothingEnabled = true; const a = L.idx; for (let k = 0; k < a.length; k++) { const i = a[k]; chb[i] = L.ch[i]; cob[i] = L.co[i]; } }
+// drifting cloud band (three octaves of sine noise, bright rim on the upper edge)
+let prevD;
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp, ramp2, lx, ly, lr2) {
+  prevD.fill(0); const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15), dy = (r + 0.5) * CH - ly;
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      let lvl = Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0)), rp = ramp;
+      if (ramp2) { const dx = (q + 0.5) * CW - lx; if (Math.exp(-(dx * dx + dy * dy) / lr2) > 0.3) { rp = ramp2; } }
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = rp[lvl];
+    } }
+}
+const BK = [];
+function flush() {
+  const C = COLS; while (BK.length < PAL.length) BK.push([]);
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) { const b = BK[p]; if (!b.length) continue; ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); } }
+  chb.fill(undefined);
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight; SC = Math.min(W / 1512, H / 982);
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); mask = new Uint8Array(N); prevD = new Float32Array(COLS); begin();
+  build();
+}
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;   // optional time offset (?t=seconds) for previewing
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 20 + T0, dt = Math.min(0.1, Math.max(0, t - tPrev)); tPrev = t;
+  ctx.clearRect(0, 0, W, H);
+  draw(t, dt);
+  flush();
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+const STAR = [P(140, 130, 200, .5), P(200, 200, 255, .8), P(255, 255, 255)];
+const MNT = [P(30, 30, 80), P(54, 60, 130), P(90, 110, 190)], GND = [P(40, 44, 110, .7), P(60, 90, 170, .85), P(90, 170, 230)];
+const STN = [P(44, 48, 104), P(70, 78, 150), P(110, 200, 240), P(190, 244, 255)];
+const G0 = [P(40, 150, 210), P(90, 220, 255), P(210, 250, 255)], G1 = [P(120, 80, 220), P(190, 140, 255), P(240, 220, 255)], G2 = [P(210, 160, 80), P(255, 224, 140), P(255, 252, 226)];
+const RK = [P(96, 104, 184), P(140, 152, 226), P(120, 226, 255), P(226, 252, 255)];
+const ROBE = [P(50, 60, 150), P(84, 110, 210), P(130, 230, 255), P(236, 252, 255)], CLOAK = [P(96, 64, 180), P(150, 110, 236), P(206, 180, 255), P(244, 236, 255)];
+const GOLD = [P(200, 150, 70), P(255, 220, 130), P(255, 250, 220)], SPK = [P(255, 255, 255), P(150, 240, 255), P(120, 170, 255), P(170, 120, 255, .8)];
+const SMK = RAMP([40, 34, 96], [120, 110, 200], 5, .75), SMC = RAMP([40, 90, 150], [150, 236, 255], 5, .85);
+FILL.push(null, '#0d0e36', '#241a5e', '#6a5020', '#fff6d0', '#806428', '#262c6e');
+
+let Lb, Lf, stars, cx, cy, RX, RY, glyphs, pc, pcx, stoneG, rocks;
+function build() {
+  const C = COLS; seed = 99;
+  cx = W / 2; cy = H * 0.69; RX = Math.min(W * 0.37, H * 0.6); RY = RX * 0.272;
+  pc = document.createElement('canvas'); pc.width = C; pc.height = ROWS; pcx = pc.getContext('2d', { willReadFrequently: true });
+  // invented rune glyphs: a stem plus a few strokes on a 3 x 4 lattice
+  glyphs = [];
+  for (let gI = 0; gI < 26; gI++) { const sg = [], u0 = Math.floor(rnd() * 3) * 0.5 - 0.5;
+    if (rnd() < 0.75) sg.push(u0, 0, u0, 1); else sg.push(-0.5, 0, 0.5, 1);
+    const n = 2 + Math.floor(rnd() * 2.5);
+    for (let k = 0; k < n; k++) { const au = Math.floor(rnd() * 3), av = Math.floor(rnd() * 4); let bu = au + Math.floor(rnd() * 3) - 1, bv = av + Math.floor(rnd() * 5) - 2; bu = Math.max(0, Math.min(2, bu)); bv = Math.max(0, Math.min(3, bv)); if (bu === au && bv === av) { bu = (au + 1) % 3; }
+      sg.push(au * 0.5 - 0.5, av / 3, bu * 0.5 - 0.5, bv / 3); }
+    glyphs.push(sg); }
+  Lb = mkLayer(); Lf = mkLayer();
+  const hr = Math.round(ROWS * 0.53), tops = new Int16Array(C);
+  for (let q = 0; q < C; q++) { const top = Math.round(hr - Math.abs(Math.sin(q * 0.04 + 1)) * 3.5 - Math.abs(Math.sin(q * 0.1 + 2)) * 1.6 - Math.sin(q * 0.5) * 0.5 - 1); tops[q] = top;
+    for (let r = top; r <= hr; r++) { const h = hash(q, r); LS(Lb, q, r, r === top ? '^' : h < 0.25 ? '/' : h < 0.5 ? '\\' : h < 0.75 ? ':' : '.', MNT[r === top ? 2 : r < top + 2 ? 1 : 0], 10, 10, 34); }
+    for (let r = hr + 1; r < ROWS; r++) { const h = hash(q * 1.3, r * 1.9), dx = ((q + 0.5) * CW - cx) / RX, dy = ((r + 0.5) * CH - cy) / RY, d = Math.hypot(dx, dy);
+      if (h < (d < 1.25 ? 0.2 : 0.3)) LS(Lb, q, r, h < 0.07 ? ',' : h < 0.14 ? '.' : h < 0.2 ? '_' : '-', GND[d < 1.25 ? 2 : d < 1.9 ? 1 : 0]); } }
+  // standing stones: seven far ones behind the circle, two tall ones framing the foreground
+  stoneG = [];
+  const stone = (L, bx, by, wq, hq, lean, gi) => { const q0 = Math.round(bx / CW), r1 = Math.round(by / CH);
+    for (let y = 0; y < hq; y++) { const v = y / hq, wd = Math.max(1.5, wq * (1 - v * 0.3) - (y > hq - 3 ? (y - hq + 3) * 0.9 : 0)), sh = Math.round(lean * y);
+      for (let x = -Math.ceil(wd / 2); x <= Math.ceil(wd / 2); x++) { if (Math.abs(x) > wd / 2 + 0.2) continue; const q = q0 + x + sh, r = r1 - y, h = hash(q * 1.7, r * 1.3), inner = (bx < cx) === (x > 0), edge = Math.abs(x) + 1 > wd / 2 + 0.2, topc = y === hq - 1 || (y > hq - 3 && edge);
+        LS(L, q, r, topc ? '_' : edge ? (inner ? (bx < cx ? ']' : '[') : '|') : h < 0.3 ? '#' : h < 0.55 ? '%' : h < 0.8 ? ':' : ';', edge && inner ? STN[y < hq * 0.5 ? 3 : 2] : topc ? STN[1] : STN[h < 0.5 ? 1 : 0], edge && inner ? 30 : 13, edge && inner ? 60 : 15, edge && inner ? 100 : 44); } }
+    stoneG.push({ x: (q0 + lean * hq * 0.55 + 0.5) * CW, y: (r1 - hq * 0.56) * CH, s: wq * CW * 0.3, g: gi }); };
+  for (let k = 0; k < 7; k++) { const a = Math.PI + (k + 0.5) / 7 * Math.PI, dz = -Math.sin(a); stone(Lb, cx + Math.cos(a) * RX * 1.2, cy + Math.sin(a) * RY * 1.2 + CH, 5 + (k % 2), Math.round(13 - dz * 3 + hash(k, 5) * 3), (hash(k, 6) - 0.5) * 0.12, k * 3 + 1); }
+  for (let sd = -1; sd <= 1; sd += 2) stone(Lf, cx + sd * RX * 1.2, cy + RY * 0.72, 12, 25, sd * -0.04, sd < 0 ? 5 : 12);
+  LDone(Lb); LDone(Lf);
+  stars = [];
+  for (let k = 0; k < 250; k++) { const q = Math.floor(rnd() * C), r = Math.floor(rnd() * hr); if (r < tops[q] - 1) stars.push({ i: r * C + q, ph: rnd() * 6.3, w: 0.5 + rnd() * 2.2, b: rnd() }); }
+  rocks = Array.from({ length: 9 }, (_, k) => ({ a: k * 0.698 + hash(k, 1) * 0.3, R: 1.08 + hash(k, 2) * 0.3, h: (110 + hash(k, 3) * 250) * SC, s: (30 + hash(k, 4) * 34) * SC, w: 0.016 + hash(k, 5) * 0.02, v: Array.from({ length: 7 }, (_, j) => 0.62 + hash(k * 7 + j, 6) * 0.5), x: 0, y: 0 }));
+}
+const UX = (a, r) => cx + Math.cos(a) * r * RX, UY = (a, r) => cy + Math.sin(a) * r * RY;
+const ring = (g, r) => { g.moveTo(cx + r * RX, cy); g.ellipse(cx, cy, r * RX, r * RY, 0, 0, 6.2832); };
+function runes(g, n, rot, r1, r2, off) { const dA = 6.2832 / n * 0.56;
+  for (let j = 0; j < n; j++) { const a = rot + j * 6.2832 / n, G = glyphs[(j * 7 + off) % glyphs.length];
+    for (let k = 0; k < G.length; k += 4) { g.moveTo(UX(a + G[k] * dA, r1 + G[k + 1] * (r2 - r1)), UY(a + G[k] * dA, r1 + G[k + 1] * (r2 - r1))); g.lineTo(UX(a + G[k + 2] * dA, r1 + G[k + 3] * (r2 - r1)), UY(a + G[k + 2] * dA, r1 + G[k + 3] * (r2 - r1))); } } }
+function star(g, n, step, rot, r) { for (let j = 0; j <= n; j++) { const a = rot + j * step * 6.2832 / n; if (j) g.lineTo(UX(a, r), UY(a, r)); else g.moveTo(UX(a, r), UY(a, r)); } }
+// the circle in three groups (outer runes, star, inner runes), each stroked with its own style
+function pattern(g, t, grp) {
+  g.beginPath();
+  if (grp === 0) { ring(g, 1); ring(g, 0.955); ring(g, 0.79); runes(g, 30, t * 0.045, 0.815, 0.93, 0);
+    for (let j = 0; j < 60; j++) { const a = -t * 0.02 + j * 0.10472; g.moveTo(UX(a, 0.955), UY(a, 0.955)); g.lineTo(UX(a, j % 5 ? 0.975 : 1), UY(a, j % 5 ? 0.975 : 1)); } }
+  else if (grp === 1) { const rot = -t * 0.05; star(g, 7, 3, rot, 0.77); star(g, 7, 1, rot, 0.77); ring(g, 0.5);
+    for (let j = 0; j < 7; j++) { const a = rot + j * 0.8976; g.moveTo(UX(a, 0.77) + 0.05 * RX, UY(a, 0.77)); g.ellipse(UX(a, 0.77), UY(a, 0.77), 0.05 * RX, 0.05 * RY, 0, 0, 6.2832); } }
+  else { ring(g, 0.47); ring(g, 0.335); runes(g, 14, -t * 0.09, 0.36, 0.45, 5); star(g, 7, 2, t * 0.07, 0.32); ring(g, 0.15); }
+  g.stroke();
+}
+const PCOL = [['rgba(60,200,255,.3)', '#8ef0ff'], ['rgba(150,90,255,.3)', '#c9a0ff'], ['rgba(255,200,90,.3)', '#ffe9a0']];
+function rock(k, t, front) { const o = rocks[k], a = o.a + t * o.w * (k % 2 ? 1 : -1), z = Math.sin(a); if ((z >= 0) !== front) return;
+  const sc = 0.82 + 0.3 * z, x = cx + Math.cos(a) * o.R * RX, y = cy + z * o.R * RY - o.h * sc + Math.sin(t * 0.5 + k * 1.3) * 9, rot = t * 0.06 * (k % 2 ? 1 : -1) + k;
+  o.x = x; o.y = y;
+  for (let j = 0; j < 7; j++) { const b = rot + j * 0.8976; px_[j] = x + Math.cos(b) * o.s * sc * o.v[j] * 1.25; py_[j] = y + Math.sin(b) * o.s * sc * o.v[j] * 0.85; }
+  poly(7, 6);
+}
+const rockShade = () => { const C = COLS; shade((i, q, r, id, up, dn, lf, rt) => { const h = hash(q * 0.9, r * 1.3);
+  chb[i] = dn ? (h < 0.5 ? 'v' : '_') : lf ? '/' : rt ? '\\' : up ? '^' : h < 0.35 ? '#' : h < 0.65 ? '%' : ':'; cob[i] = dn ? RK[lf || rt ? 3 : 2] : lf || rt ? RK[1] : up ? RK[0] : RK[h < 0.5 ? 1 : 0]; }); };
+function pillars(t, front) {
+  const rot = -t * 0.05;
+  for (let j = 0; j < 7; j++) { const a = rot + j * 0.8976, z = Math.sin(a); if ((z >= 0) !== front) continue;
+    const x = UX(a, 0.77), y = UY(a, 0.77), b = 0.55 + 0.45 * Math.sin(t * 0.8 + j * 1.9), hgt = H * (0.52 + 0.16 * b), wd = (9 + 4 * z) * SC;
+    let gr = ctx.createLinearGradient(0, y, 0, y - hgt); gr.addColorStop(0, `rgba(150,240,255,${(0.6 * b + 0.12).toFixed(3)})`); gr.addColorStop(0.5, `rgba(120,170,255,${(0.26 * b + 0.04).toFixed(3)})`); gr.addColorStop(1, 'rgba(140,120,255,0)');
+    ctx.fillStyle = gr; ctx.fillRect(x - wd, y - hgt, wd * 2, hgt); ctx.fillRect(x - wd * 0.3, y - hgt, wd * 0.6, hgt);
+    ctx.fillStyle = `rgba(220,252,255,${(0.5 + 0.5 * b).toFixed(3)})`;
+    for (let k = 0; k < 34; k++) { const f = ((k / 34 + t * 0.22 + j * 0.37) % 1), yy = y - f * hgt; if (hash(k, j) > 0.45 + b * 0.4) continue; ctx.globalAlpha = Math.max(0, 1 - f * 1.05); ctx.fillText(k % 3 ? '|' : k % 2 ? ':' : '!', x - 3.5 + (k % 2 ? -4 : 4), yy); }
+    ctx.globalAlpha = 1; }
+}
+function arcs(t, ox, oy) {
+  for (let j = 0; j < 3; j++) { const T = 1.9 + j * 0.7, n = Math.floor(t / T + j * 0.37), p = (t / T + j * 0.37) - n; if (p > 0.38) continue;
+    const o = rocks[Math.floor(hash(n, j) * 9) % 9], al = 1 - p / 0.38, jt = Math.floor(t * 14);
+    let x = ox, y = oy; ctx.beginPath(); ctx.moveTo(x, y);
+    for (let k = 1; k <= 9; k++) { const u = k / 9, nx = ox + (o.x - ox) * u + (k < 9 ? (hash(jt + k, n + j) - 0.5) * 46 * SC : 0), ny = oy + (o.y - oy) * u + (k < 9 ? (hash(jt - k, n + j + 3) - 0.5) * 40 * SC : 0);
+      ctx.lineTo(nx, ny); line(x, y, nx, ny, SPK[al > 0.5 ? 0 : 1]); x = nx; y = ny; }
+    ctx.strokeStyle = `rgba(120,220,255,${(0.35 * al).toFixed(3)})`; ctx.lineWidth = 7; ctx.stroke(); ctx.strokeStyle = `rgba(240,252,255,${al.toFixed(3)})`; ctx.lineWidth = 2; ctx.stroke(); }
+}
+function mage(t) {
+  const s = SC * 1.28, C = COLS, X = x => cx + x * s, Y = y => cy + 8 * s - y * s, w1 = Math.sin(t * 1.3), w2 = Math.sin(t * 1.7 + 1), w3 = Math.sin(t * 1.1 + 2);
+  const pt = (k, x, y) => { px_[k] = X(x); py_[k] = Y(y); };
+  // cloak streaming to the left in the updraft
+  pt(0, -26, 240); pt(1, -66, 206 + w2 * 4); pt(2, -112 + w1 * 10, 150 + w2 * 8); pt(3, -158 + w3 * 16, 96 + w1 * 10); pt(4, -176 + w1 * 18, 44 + w3 * 10); pt(5, -132 + w2 * 12, 26 + w1 * 6); pt(6, -92 + w3 * 8, 40); pt(7, -40, 110); poly(8, 2);
+  // robe with a rippling hem
+  pt(0, -42, 238); pt(1, -38, 150); pt(2, -80 + w1 * 5, 6);
+  for (let k = 0; k <= 8; k++) pt(3 + k, -80 + k * 19.5 + w1 * 5 * (1 - k / 8) + w3 * 4 * (k / 8), -4 + Math.sin(k * 1.3 + t * 2.2) * 6);
+  pt(12, 76 + w3 * 4, 8); pt(13, 36, 150); pt(14, 42, 238); poly(15, 1);
+  // left arm reaching out, palm open, with a drooping sleeve
+  capsule(X(-36), Y(226), X(-80), Y(214), 15 * s, 11 * s, 1); capsule(X(-80), Y(214), X(-120), Y(238), 9 * s, 6 * s, 1);
+  pt(0, -38, 232); pt(1, -122, 244); pt(2, -112 + w2 * 3, 184 + w1 * 4); pt(3, -66, 164); poly(4, 2);
+  // right arm raised with the staff
+  capsule(X(36), Y(226), X(60), Y(252), 16 * s, 13 * s, 1); capsule(X(60), Y(252), X(72), Y(300), 12 * s, 9 * s, 1);
+  pt(0, 30, 232); pt(1, 70, 306); pt(2, 92, 290); pt(3, 78 + w1 * 3, 214 + w2 * 4); pt(4, 50, 186); poly(5, 2);
+  ell(X(0), Y(260), 30 * s, 32 * s, 1); pt(0, -27, 270); pt(1, -8 + w1 * 2, 310); pt(2, 20, 284); poly(3, 1);
+  const ox = X(88), oy = Y(452);
+  capsule(X(64), Y(96), X(86), Y(420), 3.6 * s, 3.2 * s, 3);
+  for (let k = 0; k < 7; k++) { const a0 = -0.9 + k * 0.72, a1 = a0 + 0.72; capsule(ox + Math.cos(a0) * 25 * s, oy + Math.sin(a0) * 25 * s + 4 * s, ox + Math.cos(a1) * 25 * s, oy + Math.sin(a1) * 25 * s + 4 * s, 4 * s, 4 * s, 5); }
+  ell(ox, oy, 12 * s, 12 * s, 4);
+  const fy = cy + 8 * s;
+  shade((i, q, r, id, up, dn, lf, rt) => { const h = hash(q * 0.7, r * 1.3), low = ((r + 0.5) * CH - fy) / (310 * s) + 1;   // low: 0 at the head, 1 at the feet
+    if (id === 4) { chb[i] = '@'; cob[i] = GOLD[2]; } else if (id === 5) { chb[i] = lf ? '(' : rt ? ')' : '='; cob[i] = GOLD[1]; } else if (id === 3) { chb[i] = '|'; cob[i] = GOLD[r % 2]; }
+    else { const E = id === 1 ? ROBE : CLOAK, out = (lf && mask[i - 1] === 0) || (rt && mask[i + 1] === 0) || (dn && (r === ROWS - 1 || mask[i + C] === 0)) || (up && mask[i - C] === 0);
+      if (out) { chb[i] = dn && !lf && !rt ? '~' : lf ? (id === 2 ? '/' : '(') : rt ? (id === 2 ? '\\' : ')') : '^'; cob[i] = E[dn || low > 0.55 ? 3 : 2]; }
+      else if (lf || rt || up || dn) { chb[i] = lf ? '/' : rt ? '\\' : '-'; cob[i] = E[1]; }
+      else { const fold = id === 1 ? ((q * 3 + r) % 8 === 0) : ((q + r * 2) % 6 === 0); chb[i] = fold ? (id === 1 ? '|' : '/') : h < 0.3 ? ':' : ' '; cob[i] = E[fold && low > 0.6 ? 1 : 0]; } } });
+  for (let x = -34; x <= 34; x += 6) pput(X(x), Y(152), '=', GOLD[x > 0 ? 1 : 0]);
+  return [ox, oy];
+}
+function draw(t, dt) {
+  const C = COLS;
+  // night glow: column of light over the circle, pool of light on the ground
+  let gr = ctx.createLinearGradient(0, cy, 0, 0); gr.addColorStop(0, 'rgba(80,190,255,.26)'); gr.addColorStop(0.6, 'rgba(110,100,255,.1)'); gr.addColorStop(1, 'rgba(120,90,255,.03)');
+  ctx.fillStyle = gr; ctx.beginPath(); ctx.moveTo(cx - RX * 0.95, cy); ctx.lineTo(cx - RX * 0.55, 0); ctx.lineTo(cx + RX * 0.55, 0); ctx.lineTo(cx + RX * 0.95, cy); ctx.fill();
+  LDraw(Lb);
+  for (const s of stars) { const b = Math.sin(t * s.w + s.ph); if (b > -0.6) { chb[s.i] = b > 0.85 && s.b > 0.7 ? '*' : s.b > 0.5 ? '+' : '.'; cob[s.i] = STAR[b > 0.85 ? 2 : s.b > 0.5 ? 1 : 0]; } }
+  clouds(0, Math.round(ROWS * 0.2), t, 0.05, 0.03, 0.56, 3, SMK, SMC, cx, H * 0.05, Math.pow(330 * SC, 2));
+  ctx.save(); ctx.translate(cx, cy); ctx.scale(1, RY / RX); gr = ctx.createRadialGradient(0, 0, 0, 0, 0, RX * 1.5); gr.addColorStop(0, 'rgba(70,210,255,.42)'); gr.addColorStop(0.6, 'rgba(70,120,255,.2)'); gr.addColorStop(1, 'rgba(90,70,255,0)'); ctx.fillStyle = gr; ctx.fillRect(-RX * 1.5, -RX * 1.5, RX * 3, RX * 3); ctx.restore();
+  // runes pulsing on the standing stones
+  ctx.lineCap = 'round';
+  for (let k = 0; k < stoneG.length; k++) { const o = stoneG[k], G = glyphs[o.g % glyphs.length], al = 0.45 + 0.4 * Math.sin(t * 0.9 + k * 1.3); ctx.beginPath();
+    for (let j = 0; j < G.length; j += 4) { ctx.moveTo(o.x + G[j] * o.s * 1.6, o.y + G[j + 1] * o.s * 3 - o.s * 1.5); ctx.lineTo(o.x + G[j + 2] * o.s * 1.6, o.y + G[j + 3] * o.s * 3 - o.s * 1.5); }
+    ctx.strokeStyle = `rgba(150,200,255,${al.toFixed(3)})`; ctx.lineWidth = k < 7 ? 1.6 : 3; if (k < 7) ctx.stroke(); else stoneG[k].al = al; }
+  // the circle: smooth vector strokes underneath, characters sampled from a cell-resolution copy on top
+  for (let grp = 0; grp < 3; grp++) { ctx.strokeStyle = PCOL[grp][0]; ctx.lineWidth = 7; pattern(ctx, t, grp); ctx.strokeStyle = PCOL[grp][1]; ctx.lineWidth = 2; pattern(ctx, t, grp); }
+  pcx.setTransform(1, 0, 0, 1, 0, 0); pcx.clearRect(0, 0, C, ROWS); pcx.setTransform(1 / CW, 0, 0, 1 / CH, 0, 0); pcx.lineWidth = 6.5; pcx.globalCompositeOperation = 'lighter';
+  pcx.strokeStyle = '#f00'; pattern(pcx, t, 0); pcx.strokeStyle = '#0f0'; pattern(pcx, t, 1); pcx.strokeStyle = '#00f'; pattern(pcx, t, 2);
+  const q0 = Math.max(0, Math.floor((cx - RX) / CW) - 1), r0 = Math.max(0, Math.floor((cy - RY) / CH) - 1), wq = Math.min(C - q0, Math.ceil(RX * 2 / CW) + 3), hq = Math.min(ROWS - r0, Math.ceil(RY * 2 / CH) + 3), d = pcx.getImageData(q0, r0, wq, hq).data, sh = Math.floor(t * 6);
+  for (let y = 0; y < hq; y++) for (let x = 0; x < wq; x++) { const o = (y * wq + x) * 4, al = d[o + 3]; if (al < 46) continue;
+    const R = d[o], G = d[o + 1], B = d[o + 2], grp = G >= R && G >= B ? 1 : B > R ? 2 : 0, E = grp === 0 ? G0 : grp === 1 ? G1 : G2, i = (r0 + y) * C + q0 + x, hi = hash(x + sh, y) < 0.14;
+    chb[i] = al > 190 ? (grp === 0 ? '#' : grp === 1 ? '*' : '@') : al > 110 ? (grp === 1 ? '+' : '=') : ':'; cob[i] = E[hi ? 2 : al > 110 ? 1 : 0]; }
+  // back half: pillars, rocks; then the figure; then the front half
+  pillars(t, false);
+  for (let k = 0; k < 9; k++) rock(k, t, false); rockShade();
+  // light welling up behind the figure so the silhouette stands out
+  gr = ctx.createRadialGradient(cx, cy - 190 * SC, 10, cx, cy - 190 * SC, 380 * SC); gr.addColorStop(0, 'rgba(190,240,255,.85)'); gr.addColorStop(0.45, 'rgba(100,180,255,.42)'); gr.addColorStop(1, 'rgba(80,110,255,0)');
+  ctx.save(); ctx.translate(cx, cy - 190 * SC); ctx.scale(0.8, 1.15); ctx.translate(-cx, -(cy - 190 * SC)); ctx.fillStyle = gr; ctx.fillRect(cx - 380 * SC, cy - 570 * SC, 760 * SC, 760 * SC); ctx.restore();
+  const orb = mage(t);
+  for (let k = 0; k < 9; k++) rock(k, t, true);
+  rockShade();
+  gr = ctx.createRadialGradient(orb[0], orb[1], 0, orb[0], orb[1], 150 * SC); const pu = 0.75 + 0.25 * Math.sin(t * 2.3);
+  gr.addColorStop(0, `rgba(255,244,200,${(0.75 * pu).toFixed(3)})`); gr.addColorStop(0.25, `rgba(255,214,130,${(0.3 * pu).toFixed(3)})`); gr.addColorStop(1, 'rgba(255,200,120,0)'); ctx.fillStyle = gr; ctx.fillRect(orb[0] - 150 * SC, orb[1] - 150 * SC, 300 * SC, 300 * SC);
+  arcs(t, orb[0], orb[1]);
+  pillars(t, true);
+  LDraw(Lf);
+  for (let k = 7; k < stoneG.length; k++) { const o = stoneG[k], G = glyphs[o.g % glyphs.length]; ctx.beginPath();
+    for (let j = 0; j < G.length; j += 4) { ctx.moveTo(o.x + G[j] * o.s * 1.6, o.y + G[j + 1] * o.s * 3 - o.s * 1.5); ctx.lineTo(o.x + G[j + 2] * o.s * 1.6, o.y + G[j + 3] * o.s * 3 - o.s * 1.5); }
+    ctx.strokeStyle = `rgba(200,150,255,${(o.al || 0.5).toFixed(3)})`; ctx.lineWidth = 3.5; ctx.stroke(); }
+  // sparks drifting up from the whole circle
+  for (let k = 0; k < 150; k++) { const age = (t * (0.05 + hash(k, 1) * 0.06) + hash(k, 2)) % 1, a = hash(k, 3) * 6.2832 + t * 0.05, rr = Math.sqrt(hash(k, 4)) * 1.02;
+    const x = cx + Math.cos(a) * rr * RX * (1 - age * 0.25) + Math.sin(t * 0.8 + k) * 14 * age, y = cy + Math.sin(a) * rr * RY - age * H * (0.45 + 0.4 * hash(k, 5));
+    pput(x, y, age < 0.3 ? '*' : age < 0.65 ? '+' : '.', SPK[age < 0.15 ? 0 : age < 0.45 ? 1 : age < 0.75 ? 2 : 3]); }
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

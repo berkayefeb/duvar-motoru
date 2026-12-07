@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kar Treni</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #02040c; }
+  body { background: linear-gradient(180deg, #02030b 0%, #050c22 28%, #0a1836 46%, #0e2040 58%, #0a1730 70%, #060d1f 86%, #03060f 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .9; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A Christmas steam train at night in ASCII. The camera rides alongside: a red locomotive with spinning
+// wheels and a pumping rod pulls lit coaches through a snowy pine forest and over a long stone viaduct.
+// A smoke plume rolls back over the train, the plough throws up snow, the headlamp cuts the snowfall,
+// trees and hills slide past at different speeds, a faint aurora ripples over far peaks and a stag on
+// the ridge turns its head to watch the train go by.
+const FPS = 20, CW = 7, CH = 11, SPEED = 22;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, ord, TR, RB, MB, stars, flakes, LX, TOP, tsh;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const STAR = [P(120, 135, 200, .5), P(180, 195, 240, .75), P(240, 244, 255, 1)], MOON = P(255, 244, 205);
+const AUR = [[P(50, 215, 140, .34), P(70, 240, 160, .55), P(120, 255, 190, .8)], [P(50, 185, 195, .3), P(70, 212, 222, .5), P(115, 238, 242, .72)], [P(140, 95, 225, .28), P(170, 115, 240, .46), P(205, 155, 255, .66)]];
+const MTN = [P(62, 76, 134, .8), P(84, 100, 168, .9), P(130, 150, 212, 1), P(200, 214, 250, 1)];
+const RSN = [P(70, 88, 150, .7), P(104, 124, 190, .85), P(160, 178, 232, 1)];
+const GFAR = [P(26, 62, 74), P(34, 80, 88), P(46, 100, 104)], SFAR = P(140, 160, 215, .9);
+const GMID = [P(22, 86, 62), P(30, 112, 76), P(44, 140, 92)], SMID = P(200, 214, 245);
+const GNEAR = [P(16, 78, 50), P(24, 110, 66), P(40, 146, 84)], SNEAR = P(244, 248, 255), TRUNK = P(96, 68, 50);
+const VAL = [P(48, 62, 118, .65), P(70, 88, 150, .75), P(120, 160, 220, .8), P(190, 225, 255, .95)];
+const GR = [P(110, 126, 190, .75), P(150, 166, 222, .85), P(196, 208, 244, .95), P(240, 245, 255, 1)], WARMG = [P(255, 214, 140, 1), P(240, 180, 120, .9), P(200, 150, 130, .8)];
+const ROCK = [P(54, 58, 84), P(84, 88, 118), P(124, 128, 158)];
+const STN = [P(70, 72, 98), P(102, 104, 132), P(140, 142, 168), P(186, 188, 208)];
+const RAIL = [P(120, 130, 165), P(74, 64, 62)];
+const RED = P(245, 84, 80), RED2 = P(214, 66, 68), GRN = P(70, 200, 124), GOLD = P(255, 212, 110), STEEL = P(130, 138, 170), STEEL2 = P(214, 220, 244), COAL = P(70, 72, 90);
+const WIN = [P(255, 214, 120), P(255, 236, 170), P(255, 180, 90)], WDARK = P(96, 52, 30), FIRE = [P(255, 120, 40), P(255, 190, 70), P(255, 235, 150)];
+const LH = [[255, 70, 70], [255, 205, 80], [90, 240, 120], [90, 170, 255], [255, 120, 200]];
+const LIGHT = LH.map(h => [P(h[0] * .5, h[1] * .5, h[2] * .5, .8), P(h[0], h[1], h[2], 1)]);
+const SMK = [P(255, 196, 130, 1), P(238, 230, 224, .95), P(204, 208, 224, .85), P(164, 172, 200, .7), P(124, 134, 174, .5), P(98, 108, 152, .32)];
+const SPRAY = [P(255, 255, 255, 1), P(214, 224, 250, .8), P(170, 185, 230, .55)];
+const BEAM = [P(255, 232, 160, .28), P(255, 236, 170, .48), P(255, 242, 190, .72), P(255, 250, 220, .95)];
+const DEER = [P(236, 190, 130), P(255, 240, 215)], FLK = [P(150, 165, 215, .5), P(205, 215, 245, .8), P(250, 252, 255, 1)];
+const cnt = new Int32Array(PAL.length), off = new Int32Array(PAL.length);
+
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const mod = (v, m) => ((v % m) + m) % m;
+const rdg = w => RB + Math.round(Math.sin(w * .031) * 2.2 + Math.sin(w * .011 + 2) * 3 + Math.sin(w * .09) * .8);
+const mt = w => MB - ((1 - Math.abs(Math.sin(w * .017))) * .9 + (1 - Math.abs(Math.sin(w * .041 + 1))) * .45 + Math.sin(w * .13) * .08) * ROWS * .12;
+const PER = 700, VA = 170, AP = 26, VB = VA + 12 * AP + 6;
+
+// '`' is transparent, a space is an opaque blank
+const LOCO = ['``````````````````````````____```', '``_________``````_````_```|  |```', '`|  _____  |____(_)__(_)__|  |_``', '`| |     | |                   \\`', '`| |_____| |   =============    |', '`|_________|____________________|'];
+const TEND = ['``_.oO8O8o._``', '`|          |`', '`|   NOEL   |`', '`|__________|`'];
+const COACH = ['``________________________``', '`/________________________\\`', '`| [##] [##] [##] [##] [] |`', '`| [##] [##] [##] [##] [] |`', '`|========================|`', '`|________________________|`'];
+const DEER_R = ['``````\\|/`', '``````(\'>`', '`,____/|``', '`|/--\\|```', '`||``||```'], MIR = { '/': '\\', '\\': '/', '(': ')', ')': '(', '<': '>', '>': '<' };
+const DEER_L = DEER_R.map(s => s.split('').reverse().map(ch => MIR[ch] || ch).join(''));
+const MOONS = ['  _..', " .' .-'", ' |  ( ', " '. '-.", "   '-.."];
+const SPOKE = '|/-\\';
+
+function pine(q, base, h, G, S) {
+  put(q, base, '#', TRUNK);
+  for (let y = 0; y < h - 1; y++) { const r = base - h + 1 + y, half = y === 0 ? 0 : Math.floor((y % 3) * .7 + y * .42);
+    for (let x = -half; x <= half; x++) { const hs = hash(q * 3.3 + x, y * 1.7 + q), edge = Math.abs(x) === half;
+      put(q + x, r, y === 0 ? '^' : x === -half ? '/' : x === half ? '\\' : hs < .3 ? '*' : hs < .6 ? '^' : hs < .8 ? '"' : '|',
+        (x <= 0 && hs < .42) || (y % 3 === 0 && edge) ? S : G[hs < .3 ? 0 : hs < .7 ? 1 : 2]); } }
+}
+
+// ---- smoke / spray / sparks ----
+const MAXP = 1100, px = new Float32Array(MAXP), py = new Float32Array(MAXP), pvx = new Float32Array(MAXP), pvy = new Float32Array(MAXP),
+  plife = new Int16Array(MAXP), pmax = new Int16Array(MAXP), pkind = new Uint8Array(MAXP);
+let np = 0;
+function spawn(x, y, vx, vy, max, kind) { if (np >= MAXP) return; const i = np++; px[i] = x; py[i] = y; pvx[i] = vx; pvy[i] = vy; plife[i] = 0; pmax[i] = max; pkind[i] = kind; }
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N); ord = new Int32Array(N);
+  TR = Math.floor(ROWS * 0.6); RB = Math.floor(ROWS * 0.43); MB = Math.floor(ROWS * 0.4); LX = Math.floor(COLS * 0.84) - 37; TOP = TR - 8; np = 0;
+  stars = Array.from({ length: 170 }, () => ({ q: Math.random() * COLS | 0, r: Math.random() * ROWS * .42 | 0, p: Math.random() * 6.28, sp: .5 + Math.random() * 2 }));
+  flakes = Array.from({ length: 260 }, () => ({ x: Math.random() * COLS, y: Math.random() * ROWS, z: Math.random(), p: Math.random() * 6.28 }));
+  // solid bodies painted under the train characters
+  const R = (col, q, r, w, h) => { const p = new Path2D(); p.rect(q * CW, r * CH, w * CW, h * CH); tsh.push([col, p]); }; tsh = [];
+  for (let n = 0, x = LX - 42; x > -28; n++, x -= 28) { R("#23263a", x + 1, TOP + 2, 26, 1); R(n % 2 ? "#0f4a2e" : "#74141f", x + 1, TOP + 3, 26, 4); for (let w = 0; w < 5; w++) R("rgba(255,186,84,.6)", x + 3 + w * 5, TOP + 3, w === 4 ? 2 : 4, 2); }
+  R("#74141f", LX - 13, TOP + 3, 12, 3); R("#74141f", LX + 1, TOP + 2, 11, 4); R("#5c1019", LX + 12, TOP + 3, 19, 3); R("#2c2e40", LX + 28, TOP + 3, 4.6, 3); R("#2c2e40", LX + 26, TOP + .4, 4, 2.6); R("rgba(255,120,40,.7)", LX + 4, TOP + 3, 5, 1.4);
+  R("#14151f", 0, TOP + 7, LX - 14, 1); R("#14151f", LX - 14, TOP + 6, 47, 2);
+  { const p = new Path2D(); for (const k of [12, 18, 24]) { const x = (LX + k + 2.5) * CW, y = (TOP + 7) * CH; p.moveTo(x + CH, y); p.arc(x, y, CH * .98, 0, 6.2832); } tsh.push(["#a31d28", p]); }
+}
+
+function train(t) {
+  const sp = SPOKE[Math.floor(t * 13) % 4], ph = t * 13 * Math.PI / 2;
+  // coaches (as many as fit, running off the left edge), tender, locomotive
+  for (let n = 0, x = LX - 14 - 28; x > -28; n++, x -= 28) {
+    const body = n % 2 ? GRN : RED;
+    for (let j = 0; j < 6; j++) for (let k = 0; k < 28; k++) { let ch = COACH[j][k]; if (ch === '`') continue; let col = body; const wi = Math.floor((k - 3) / 5);
+      if (j === 0) { col = SNEAR; if (hash(k + n * 31, 5) < .3) ch = '~'; }
+      else if (j === 1) { if (k % 3 === 2) { const tw = Math.sin(t * 3 + k * 1.7 + n) > 0; ch = tw ? '*' : 'o'; col = LIGHT[(k + n) % 5][tw ? 1 : 0]; } else col = STEEL; }
+      else if (j === 4) col = GOLD;
+      else if (ch === '#') { const fl = hash(n * 13 + wi, Math.floor(t * 2 + wi)) < .12; col = WIN[fl ? 2 : (wi + n) % 2];
+        if (j === 2 && hash(n * 7 + wi, 3) < .5 && (k - 3) % 5 === 1 + (wi & 1)) { ch = 'o'; col = WDARK; } else if (j === 3 && hash(n * 7 + wi, 3) < .5 && (k - 3) % 5 === 1 + (wi & 1)) { ch = '@'; col = WDARK; } }
+      else if (ch === '[' || ch === ']') col = GOLD;
+      put(x + k, TOP + 1 + j, ch, col); }
+    for (const k of [2, 5, 20, 23]) { put(x + k, TR - 1, '(', STEEL); put(x + k + 1, TR - 1, sp, STEEL2); put(x + k + 2, TR - 1, ')', STEEL); }
+    for (let k = 8; k < 20; k++) put(x + k, TR - 1, k % 4 === 0 ? '+' : '=', STEEL);
+    put(x, TOP + 6, '=', STEEL2); put(x + 27, TOP + 6, '=', STEEL2);
+    if (x <= 0 && x > -28 || n > 8) { /* last visible coach */ }
+  }
+  { const x = LX - 14;
+    for (let j = 0; j < 4; j++) for (let k = 0; k < 14; k++) { const ch = TEND[j][k]; if (ch === '`') continue;
+      put(x + k, TOP + 2 + j, ch, j === 0 ? (hash(k, 9) < .3 ? SMID : COAL) : j === 2 && k > 4 && k < 9 ? GOLD : RED); }
+    for (let k = 1; k < 13; k++) put(x + k, TOP + 6, '=', STEEL);
+    for (const k of [2, 9]) { put(x + k, TR - 1, '(', STEEL); put(x + k + 1, TR - 1, sp, STEEL2); put(x + k + 2, TR - 1, ')', STEEL); }
+    put(x, TOP + 6, '=', STEEL2); put(x + 13, TOP + 6, '=', STEEL2); }
+  const x = LX;
+  for (let j = 0; j < 6; j++) for (let k = 0; k < 33; k++) { const ch = LOCO[j][k]; if (ch === '`') continue; let col = RED;
+    if (k >= 26 && k <= 29 && j <= 2) col = STEEL2; else if (j <= 2 && ((k >= 16 && k <= 18) || (k >= 21 && k <= 23))) col = GOLD;
+    else if (j === 1) col = SNEAR; else if (j === 4 && ch === '=') col = GOLD; else if (k >= 30) col = STEEL2; else if (k <= 11) col = RED; else col = j === 2 ? RED : RED2;
+    put(x + k, TOP + j, ch, col); }
+  for (let k = 4; k <= 8; k++) { const f = hash(k, Math.floor(t * 9)); put(x + k, TOP + 3, f < .3 ? '%' : '#', FIRE[f < .3 ? 0 : f < .75 ? 1 : 2]); }
+  put(x + 6, TOP + 3, 'o', WDARK);
+  // running gear: frame, small wheels, three drivers with spokes and the side rod
+  for (let k = 1; k < 33; k++) put(x + k, TOP + 6, '=', STEEL);
+  for (let k = 5; k <= 8; k++) put(x + k, TOP + 6, '#', FIRE[hash(k, Math.floor(t * 7)) < .5 ? 0 : 1]);
+  for (const k of [2, 7, 30]) { put(x + k, TR - 1, '(', STEEL); put(x + k + 1, TR - 1, sp, STEEL2); put(x + k + 2, TR - 1, ')', STEEL); }
+  for (const k of [12, 18, 24]) { put(x + k, TOP + 6, '/', STEEL2); put(x + k + 1, TOP + 6, '-', STEEL2); put(x + k + 2, TOP + 6, sp, GOLD); put(x + k + 3, TOP + 6, '-', STEEL2); put(x + k + 4, TOP + 6, '\\', STEEL2);
+    put(x + k, TOP + 7, '\\', STEEL2); put(x + k + 1, TOP + 7, '_', STEEL2); put(x + k + 2, TOP + 7, sp, GOLD); put(x + k + 3, TOP + 7, '_', STEEL2); put(x + k + 4, TOP + 7, '/', STEEL2); }
+  { const rr = TOP + 6 + (Math.sin(ph) > 0 ? 1 : 0), dx = Math.round(Math.cos(ph)); for (let k = 14; k <= 26; k++) put(x + k + dx, rr, k === 14 || k === 20 || k === 26 ? 'O' : '=', k % 6 === 2 ? GOLD : SPRAY[1]); }
+  // plough, headlamp
+  put(x + 33, TOP + 6, '|', STEEL2); put(x + 34, TOP + 6, '\\', SNEAR); put(x + 33, TOP + 7, '|', STEEL2); put(x + 34, TOP + 7, '_', STEEL2); put(x + 35, TOP + 7, '\\', SNEAR); put(x + 36, TOP + 7, '_', SNEAR);
+  put(x + 31, TOP + 1, '[', STEEL2); put(x + 32, TOP + 1, 'O', BEAM[3]); put(x + 33, TOP + 1, ')', BEAM[3]);
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000, S = t * SPEED, shM = Math.floor(S * .03), sh2 = Math.floor(S * .2), shV = Math.floor(S * .5), sh1 = Math.floor(S), shN = Math.floor(S * 1.7);
+  chb.fill(0);
+  for (const s of stars) { const v = Math.sin(t * s.sp + s.p); put(s.q, s.r, v > .85 ? '+' : v > .5 ? '*' : '.', STAR[v > .7 ? 2 : v > 0 ? 1 : 0]); }
+  for (let j = 0; j < 5; j++) for (let k = 0; k < MOONS[j].length; k++) if (MOONS[j][k] !== ' ') put(Math.floor(COLS * .1) + k, Math.floor(ROWS * .1) + j, MOONS[j][k], MOON);
+
+  // aurora: faint rippling curtains, green at the hem and violet above
+  const tq = Math.floor(t * 4);
+  for (let q = 0; q < COLS; q++) { const v = Math.sin(q * .045 + t * .13 + Math.sin(q * .012 - t * .06) * 2.2), amp = .58 + .42 * Math.sin(q * .014 - t * .09 + 1);
+    const y0 = ROWS * (.07 + .05 * v), L = ROWS * .2 * (.5 + .5 * amp), ray = .78 + .22 * Math.sin(q * .27 + t * .9 + v * 2);
+    for (let k = 0; k < L; k++) { const r = Math.floor(y0 + k), f = k / L, I = Math.sin(f * 3.1416) * (.35 + .65 * f) * amp * ray; if (r < 0 || hash(q, r + tq) > I * 1.5) continue;
+      const i = r * COLS + q; chb[i] = I > .42 ? 124 : I > .2 ? 58 : 46; cob[i] = AUR[f > .62 ? 0 : f > .3 ? 1 : 2][I > .5 ? 2 : I > .25 ? 1 : 0]; } }
+
+  // far peaks, the snowy ridge with its pines, and the valley floor seen under the arches
+  for (let q = 0; q < COLS; q++) {
+    const wm = q + shM, m = Math.round(mt(wm)), sl = mt(wm + 1) - mt(wm - 1);
+    for (let r = Math.max(0, m); r < RB + 8; r++) { const d = r - m, h = hash(wm, r), i = r * COLS + q;
+      if (d === 0) { chb[i] = sl < -.25 ? 47 : sl > .25 ? 92 : 94; cob[i] = MTN[3]; }
+      else if (d < 3 + h * 4) { chb[i] = h < .45 ? (sl < 0 ? 47 : 92) : h < .7 ? 46 : 32; cob[i] = MTN[sl < 0 ? 2 : 1]; }
+      else { chb[i] = h < .22 ? 58 : h < .4 ? 46 : 32; cob[i] = MTN[0]; } }
+    const wr = q + sh2, rg = rdg(wr);
+    for (let r = rg; r < TR + 10 && r < ROWS; r++) { const d = r - rg, h = hash(wr, r * 1.3), i = r * COLS + q;
+      chb[i] = d === 0 ? (h < .5 ? 95 : 126) : h < .1 ? 46 : h < .17 ? 44 : h < .22 ? 39 : h < .26 ? 95 : 32; cob[i] = RSN[d === 0 ? 2 : h < .08 ? 1 : 0]; }
+    const wv = q + shV, vt = TR + 10 + Math.round(Math.sin(wv * .05) * 1.5 + Math.sin(wv * .013) * 2);
+    for (let r = vt; r < ROWS; r++) { const d = r - vt, i = r * COLS + q; if (r >= TR + 19) { const h = hash(wv + Math.floor(t * 2) * 3, r); chb[i] = h < .3 ? 45 : h < .45 ? 61 : h < .55 ? 126 : 32; cob[i] = VAL[h < .04 ? 3 : 2]; }
+      else { const h = hash(wv, r); chb[i] = d === 0 ? 95 : h < .12 ? 46 : h < .2 ? 44 : 32; cob[i] = VAL[d === 0 ? 1 : 0]; } }
+  }
+  const dq = mod(150 - sh2, COLS + 44) - 14;
+  for (let pass = 0; pass < 2; pass++) for (let k = Math.floor(sh2 / 7) - 1, e = k + COLS / 7 + 3; k < e; k++) { const h1 = hash(k, 1), dp = hash(k, 2); if (h1 > .78 || (dp < .5) !== (pass === 0)) continue;
+    const w = k * 7 + Math.floor(h1 * 5), q = w - sh2, rg = rdg(w); if (Math.abs(q - dq - 4) < 10 && dp < .35) continue;
+    pine(q, rg + Math.round(dp * dp * (TR - 5 - rg)), 3 + Math.round(dp * 4) + (h1 * 2.6 | 0), dp < .5 ? GFAR : GMID, dp < .5 ? SFAR : SMID); }
+  for (let k = Math.floor(shV / 9) - 1, e = k + COLS / 9 + 3; k < e; k++) { const h1 = hash(k, 4); if (h1 > .6) continue; const w = k * 9 + Math.floor(h1 * 9);
+    pine(w - shV, TR + 11 + Math.round(Math.sin(w * .05) * 1.5 + Math.sin(w * .013) * 2) + Math.floor(hash(k, 5) * 5), 4 + Math.floor(h1 * 5), GFAR, SFAR); }
+  // the stag on the ridge: faces the locomotive, flicks an ear now and then
+  if (dq > -12 && dq < COLS + 2) { const spr = dq + 5 < LX + 16 ? DEER_R : DEER_L, base = rdg(dq + 4 + sh2) - 1, blink = Math.floor(t * .7) % 5 === 0;
+    for (let j = 0; j < 5; j++) for (let k = 0; k < 10; k++) { let ch = spr[j][k]; if (ch === '`') continue; if (ch === "'" && blink) ch = '-'; put(dq + k, base - 4 + j, ch, j === 0 ? DEER[1] : DEER[0]); } }
+
+  // trackside pines behind the train (not over the gorge)
+  for (let k = Math.floor(sh1 / 11) - 1, e = k + COLS / 11 + 3; k < e; k++) { const h1 = hash(k, 6); if (h1 > .7) continue; const w = k * 11 + Math.floor(h1 * 9), u = mod(w, PER);
+    if (u > VA - 14 && u < VB + 14) continue; pine(w - sh1, TR - 1, 5 + Math.floor(hash(k, 7) * 7), GMID, SMID); }
+
+  // track level: snowy embankment, or the viaduct with its arches over the gorge
+  for (let q = 0; q < COLS; q++) { const wx = q + sh1, u = mod(wx, PER), inV = u >= VA && u < VB, dd = Math.min(u - VA, VB - u);
+    const gt = inV ? TR + 1 + Math.round(Math.pow(Math.min(1, dd / 22), .8) * 70) : TR + 1;
+    let under = 0, lx = 0; if (inV) { lx = (u - VA) % AP; if (lx >= 6) { const a = (lx - 15.5) / 10; under = TR + 3 + (1 - Math.sqrt(Math.max(0, 1 - a * a))) * 6.6; } else under = 999; }
+    for (let r = TR + 1; r < ROWS; r++) { const i = r * COLS + q;
+      if (r >= gt) { const d = r - gt, h = hash(wx, r);
+        if (inV && dd < 24 && d < 5) { chb[i] = d === 0 ? 95 : h < .4 ? 35 : h < .7 ? 37 : 47; cob[i] = d === 0 ? GR[3] : ROCK[h < .3 ? 2 : h < .7 ? 1 : 0]; }
+        else { chb[i] = h < .1 ? 46 : h < .18 ? 44 : h < .25 ? 95 : h < .3 ? 39 : h < .34 ? 45 : 32; cob[i] = GR[d === 0 ? 3 : h < .05 ? 2 : h < .2 ? 1 : 0]; if (d === 0) chb[i] = h < .5 ? 95 : 126; } }
+      else if (r < under) { const d = r - TR;
+        if (d === 1) { chb[i] = hash(wx, 3) < .3 ? 126 : 61; cob[i] = GR[3]; }
+        else if (d === 2) { chb[i] = 35; cob[i] = STN[2]; }
+        else if (lx < 6) { chb[i] = lx === 0 ? 91 : lx === 5 ? 93 : (r % 2 ? wx % 4 === 0 : wx % 4 === 2) ? 124 : 95; cob[i] = STN[lx < 2 ? 3 : lx > 3 ? 0 : (r + wx) % 5 === 0 ? 2 : 1]; if (d === 3 && hash(wx, 8) < .5) { chb[i] = 33; cob[i] = GR[3]; } }
+        else if (r + 1 >= under) { const a = (lx - 15.5) / 10; chb[i] = Math.abs(a) < .3 ? 61 : a < 0 ? 47 : 92; cob[i] = STN[3]; }
+        else { chb[i] = (r % 2 ? wx % 4 === 0 : wx % 4 === 2) ? 124 : 95; cob[i] = STN[(r * 3 + wx) % 7 === 0 ? 2 : 1]; } } }
+    const i = TR * COLS + q; chb[i] = wx % 3 === 0 ? 35 : 61; cob[i] = RAIL[wx % 3 === 0 ? 1 : 0]; }
+  // pines on the slope below the track
+  for (let pass = 0; pass < 2; pass++) for (let k = Math.floor(sh1 / 13) - 1, e = k + COLS / 13 + 3; k < e; k++) { const h1 = hash(k, 11), h2 = hash(k, 12); if (h1 > .62 || (h2 < .5) !== (pass === 0)) continue;
+    const w = k * 13 + Math.floor(h1 * 14), u = mod(w, PER); if (u > VA - 26 && u < VB + 26) continue; const hg = 6 + Math.floor(hash(k, 13) * 7);
+    pine(w - sh1, TR + 2 + hg + Math.floor(h2 * (ROWS - TR - 10 - hg)), hg, GMID, SNEAR); }
+  // warm light from the windows and the firebox falling on the snow beside the rails
+  for (let d = 1; d <= 3; d++) for (let q = 0; q < LX + 12; q++) { const i = (TR + d) * COLS + q - d + 1; if (hash(q + Math.floor(t * 3), d) < .78 - d * .2 && cob[i] >= GR[0] && cob[i] <= GR[3]) { if (chb[i] <= 32) chb[i] = 46; cob[i] = WARMG[d - 1]; } }
+
+  train(t);
+
+  // headlamp beam: lights the air and whatever snow it crosses
+  const bx = LX + 33, br = TOP + 1;
+  for (let s = 1; s < 64 && bx + s < COLS; s++) { const hw = .4 + s * .21, cr = br + s * .06, q = bx + s;
+    for (let r = Math.max(0, Math.floor(cr - hw)); r <= cr + hw && r < TR; r++) { const I = (1 - Math.abs(r - cr) / (hw + .5)) * (1 - s / 66), i = r * COLS + q;
+      if (chb[i] > 32) { if (I > .25 && cob[i] >= RSN[0] && cob[i] <= SMID) cob[i] = BEAM[2]; }
+      else if (hash(q + Math.floor(t * 8), r) < I * .85) { chb[i] = I > .55 ? 61 : I > .3 ? 45 : 58; cob[i] = BEAM[Math.min(3, Math.floor(I * 4.5))]; } } }
+
+  // smoke in chuffs, sparks, plough spray and snow dust under the wheels
+  const chuff = Math.floor(t * 6.5) % 2 === 0 ? 9 : 4;
+  for (let k = 0; k < chuff; k++) spawn(LX + 27.5 + Math.random() * 1.5, TOP - .5, (Math.random() - .5) * .3, -.5 - Math.random() * .35, 70 + Math.random() * 45, 0);
+  if (Math.random() < .35) spawn(LX + 28, TOP - 1, -.3 - Math.random() * .6, -.5 - Math.random() * .5, 16 + Math.random() * 16, 2);
+  for (let k = 0; k < 4; k++) spawn(LX + 35 + Math.random() * 2, TR - 1, -.2 - Math.random() * 1.3, -.25 - Math.random() * .95, 12 + Math.random() * 14, 1);
+  for (let k = 0; k < 3; k++) spawn(Math.random() * (LX + 30), TR + .1, -.5 - Math.random() * .7, -.05 - Math.random() * .3, 6 + Math.random() * 8, 1);
+  if (Math.floor(t * 6.5) % 4 === 0) for (let k = 0; k < 3; k++) spawn(LX + 29, TR - 2 + Math.random(), -.4 - Math.random() * .8, -.1 - Math.random() * .25, 10 + Math.random() * 12, 1);
+  for (let i = 0; i < np; i++) {
+    if (++plife[i] >= pmax[i]) { np--; px[i] = px[np]; py[i] = py[np]; pvx[i] = pvx[np]; pvy[i] = pvy[np]; plife[i] = plife[np]; pmax[i] = pmax[np]; pkind[i] = pkind[np]; i--; continue; }
+    const kind = pkind[i], f = plife[i] / pmax[i];
+    if (kind === 0) { pvx[i] += (-1.0 - pvx[i]) * .1; pvy[i] = pvy[i] * .95 - .004 + Math.sin(plife[i] * .21 + i) * .012; }
+    else if (kind === 1) { pvy[i] += .07; pvx[i] += (-1.0 - pvx[i]) * .06; } else { pvx[i] += (-1.0 - pvx[i]) * .08; pvy[i] += .03; }
+    px[i] += pvx[i]; py[i] += pvy[i];
+    const q = Math.round(px[i]), r = Math.round(py[i]);
+    if (kind === 0) { const lv = f < .05 ? 0 : f < .2 ? 1 : f < .4 ? 2 : f < .6 ? 3 : f < .8 ? 4 : 5, ch = f < .14 ? '@' : f < .3 ? (i & 1 ? '#' : '%') : f < .5 ? (i & 1 ? 'O' : '8') : f < .7 ? (i & 1 ? 'o' : '*') : f < .86 ? ':' : '.';
+      put(q, r, ch, SMK[lv]); if (f > .08 && f < .62) put(q + (i & 2 ? 1 : -1), r + (i & 4 ? 1 : 0), ch, SMK[Math.min(5, lv + 1)]); }
+    else if (kind === 1) { if (r < TR + 1) put(q, r, f < .3 ? '*' : f < .6 ? "'" : '.', SPRAY[f < .35 ? 0 : f < .7 ? 1 : 2]); }
+    else put(q, r, f < .5 ? '*' : '.', FIRE[f < .3 ? 2 : f < .6 ? 1 : 0]);
+  }
+
+  // big foreground pines sweeping past, then the snowfall streaming by
+  for (let k = Math.floor(shN / 44) - 1, e = k + COLS / 44 + 3; k < e; k++) { const h1 = hash(k, 21); if (h1 > .62) continue;
+    pine(k * 44 + Math.floor(h1 * 30) - shN, ROWS + 1, 17 + Math.floor(hash(k, 22) * 12), GNEAR, SNEAR); }
+  for (const f of flakes) { f.y += .16 + f.z * .38; f.x -= .25 + f.z * 1.0 + Math.sin(t + f.p) * .06;
+    if (f.y >= ROWS) { f.y = -1; f.x = Math.random() * (COLS + 60); } if (f.x < 0) f.x += COLS + 30;
+    put(Math.floor(f.x), Math.floor(f.y), f.z < .45 ? '.' : f.z < .85 ? '*' : '-', FLK[f.z < .45 ? 0 : f.z < .85 ? 1 : 2]); }
+
+  ctx.clearRect(0, 0, W, H);
+  { const mx = (COLS * .1 + 3) * CW, my = (ROWS * .1 + 2.5) * CH, gr = ctx.createRadialGradient(mx, my, 0, mx, my, 110); gr.addColorStop(0, 'rgba(255,240,190,.22)'); gr.addColorStop(1, 'rgba(255,240,190,0)'); ctx.fillStyle = gr; ctx.fillRect(mx - 110, my - 110, 220, 220);
+    const x0 = (bx + .5) * CW, y0 = (br + .5) * CH, x1 = Math.min(W, x0 + 64 * CW), gb = ctx.createLinearGradient(x0, 0, x1, 0); gb.addColorStop(0, 'rgba(255,236,170,.26)'); gb.addColorStop(1, 'rgba(255,236,170,0)');
+    ctx.fillStyle = gb; ctx.beginPath(); ctx.moveTo(x0, y0 - 3); ctx.lineTo(x1, y0 - 9 * CH); ctx.lineTo(x1, Math.min(TR * CH, y0 + 17 * CH)); ctx.lineTo(x0 + 8 * CW, TR * CH); ctx.lineTo(x0, y0 + 3); ctx.fill();
+    const gw = ctx.createLinearGradient(0, (TR - 4) * CH, 0, (TR + 5) * CH); gw.addColorStop(0, 'rgba(255,180,90,0)'); gw.addColorStop(.45, 'rgba(255,180,90,.16)'); gw.addColorStop(1, 'rgba(255,180,90,0)'); ctx.fillStyle = gw; ctx.fillRect(0, (TR - 4) * CH, (LX + 12) * CW, 9 * CH);
+    for (const s of tsh) { ctx.fillStyle = s[0]; ctx.fill(s[1]); }
+    const fxp = (LX + 6.5) * CW, fyp = (TR - 2) * CH, gf = ctx.createRadialGradient(fxp, fyp, 0, fxp, fyp, 70); gf.addColorStop(0, `rgba(255,130,50,${(.3 + Math.random() * .08).toFixed(3)})`); gf.addColorStop(1, 'rgba(255,130,50,0)'); ctx.fillStyle = gf; ctx.fillRect(fxp - 70, fyp - 70, 140, 140); }
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i] > 32) cnt[cob[i]]++;
+  for (let p = 0, s = 0; p < PAL.length; p++) { off[p] = s; s += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i] > 32) ord[off[cob[i]]++] = i;
+  for (let p = 0, k = 0; p < PAL.length; p++) { const n = cnt[p]; if (!n) continue; ctx.fillStyle = PAL[p];
+    for (const e = k + n; k < e; k++) { const i = ord[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

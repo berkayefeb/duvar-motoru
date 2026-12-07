@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Astronot</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020208; }
+  body { background: linear-gradient(180deg, #020208 0%, #04040e 50%, #071226 78%, #050a18 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.8) saturate(1.4); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A spacewalk above the night side of Earth, in ASCII. The planet's curved limb is shaded per cell:
+// continents sprinkled with golden city lights, drifting clouds with lightning, two shimmering aurora
+// rings and a thin blue atmosphere line. An astronaut (built from shaded capsule/box shapes, so it can
+// rotate freely) tumbles slowly on a waving tether, the visor mirroring Earth's horizon. A space station
+// with blinking lights and shimmering solar wings hangs top-left, and every so often the sun climbs
+// over the limb, setting the atmosphere on fire before sinking again.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, cnt, off, order;
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:-~=+*#%@", s => s.charCodeAt(0)), RL = RAMP.length;
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+// explicit glyph in a cell (wins over the light buffer)
+function glyph(q, r, ch, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; chb[i] = typeof ch === 'string' ? ch.charCodeAt(0) : ch; cob[i] = ci(R, G, B); }
+// additive light into a cell; resolved to a ramp character + colour at the end of the frame
+function light(q, r, R, G, B) { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return;
+  const i = r * COLS + q; fr[i] += R; fg[i] += G; fb[i] += B; }
+// seeded random + value noise
+let seed = 1234567; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const gauss = () => { let u = 0; for (let k = 0; k < 4; k++) u += rnd(); return (u - 2) / 0.577; };
+const NT = new Float32Array(65536); for (let k = 0; k < 65536; k++) NT[k] = rnd();
+function vnoise(x, y) { const xi = Math.floor(x), yi = Math.floor(y); let fx = x - xi, fy = y - yi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
+  const r0 = (yi & 255) << 8, r1 = ((yi + 1) & 255) << 8, x0 = xi & 255, x1 = (xi + 1) & 255;
+  const a = NT[r0 | x0], b = NT[r0 | x1], cc = NT[r1 | x0], d = NT[r1 | x1];
+  return a + (b - a) * fx + (cc - a) * fy + (a - b - cc + d) * fx * fy; }
+function fbm(x, y, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * vnoise(x, y); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; a *= 0.5; } return s / (1 - 2 * a); }
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Uint8Array(N); cob = new Uint16Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+const STN = [
+  "  |##|##|##|##|                         |##|##|##|##|  ",
+  "  |##|##|##|##|                         |##|##|##|##|  ",
+  "  |##|##|##|##|            !            |##|##|##|##|  ",
+  "  |##|##|##|##|           _|_           |##|##|##|##|  ",
+  "  |##|##|##|##|     ____ /___\\ ____     |##|##|##|##|  ",
+  "o=+==+==+==+==+==<[|_O__|=|_|=|__O_|]>==+==+==+==+==+=o",
+  "  |##|##|##|##|     (____)\\^/(____)     |##|##|##|##|  ",
+  "  |##|##|##|##|       ||   |   ||       |##|##|##|##|  ",
+  "  |##|##|##|##|      [==]  '  [==]      |##|##|##|##|  ",
+  "  |##|##|##|##|                         |##|##|##|##|  ",
+  "  |##|##|##|##|                         |##|##|##|##|  "];
+
+const SUIT = Array.from("=+*#%@", ch => ch.charCodeAt(0));
+const AUR = [[-0.2, 0.36, 0.14], [0.13, 0.2, 0.065]];
+const SUN_T = 75, ANG_S = 0.34;
+let starCh, starPh, flashes = [];
+let gX = 0, gY = 0, gN = 0;
+function cap(x, y, ax, ay, bx, by, r) { const pax = x - ax, pay = y - ay, bax = bx - ax, bay = by - ay; let h = (pax * bax + pay * bay) / (bax * bax + bay * bay + 1e-6); h = h < 0 ? 0 : h > 1 ? 1 : h;
+  const ex = pax - bax * h, ey = pay - bay * h, d = Math.sqrt(ex * ex + ey * ey); if (d >= r) return false; const inv = d > 1e-4 ? 1 / d : 0; gX = ex * inv; gY = ey * inv; gN = d / r; return true; }
+function box(x, y, cx, cy, hx, hy, rad) { const ax = Math.abs(x - cx), ay = Math.abs(y - cy), qx = ax - hx + rad, qy = ay - hy + rad, ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
+  if (Math.sqrt(ox * ox + oy * oy) + Math.min(Math.max(qx, qy), 0) - rad >= 0) return false;
+  const nx = (x - cx) / hx, ny = (y - cy) / hy, l = Math.hypot(nx, ny) || 1; gN = Math.max(Math.abs(nx), Math.abs(ny)); gN *= gN; gX = nx / l; gY = ny / l; return true; }
+function init() {
+  starCh = new Uint8Array(N); starPh = new Float32Array(N);
+  for (let k = 0; k < 520; k++) { const i = (Math.random() * N) | 0, b = Math.random(); starCh[i] = (b > 0.9 ? '*' : b > 0.6 ? '+' : b > 0.25 ? '.' : ',').charCodeAt(0); starPh[i] = Math.random() * 6.3; }
+}
+
+function scene(t, dt) {
+  const Re = H * 1.7, ecx = W * 0.42, ecy = H * 0.6 + Re, iRe = 1 / Re;
+  // sun cycle: night, then the sun rises over the limb and sets again
+  const sp = (t % SUN_T) / SUN_T, ss = sp > 0.4 ? Math.sin(Math.PI * (sp - 0.4) / 0.6) : 0, arcI = Math.sqrt(ss), sunAlt = -28 + 78 * ss, sunVis = sstep(-14, 6, sunAlt) * (ss > 0 ? 1 : 0);
+  const sunX = ecx + (Re + sunAlt) * Math.sin(ANG_S), sunY = ecy - (Re + sunAlt) * Math.cos(ANG_S);
+  if (Math.random() < 0.04) flashes.push({ x: Math.random() * W, y: H * (0.66 + Math.random() * 0.3), life: 1 });
+  for (let k = flashes.length - 1; k >= 0; k--) { flashes[k].life -= dt * 4; if (flashes[k].life <= 0) flashes.splice(k, 1); }
+
+  for (let r = 0; r < ROWS; r++) {
+    const py = (r + 0.5) * CH, dy = py - ecy;
+    for (let q = 0; q < COLS; q++) {
+      const i = r * COLS + q, px = (q + 0.5) * CW, dx = px - ecx, dist = Math.sqrt(dx * dx + dy * dy), alt = dist - Re, ang = Math.atan2(dx, -dy);
+      const sa = (ang - ANG_S) / 0.19, sunW = arcI > 0 ? Math.exp(-sa * sa) * arcI : 0;
+      let R, G, B;
+      if (alt > 0) {                                     // ---- space + atmosphere seen edge-on
+        const a1 = Math.exp(-alt / 9), a2 = Math.exp(-alt / 48);
+        R = a1 * 0.4 + a2 * 0.03; G = a1 * 0.95 + a2 * 0.1; B = a1 * 1.6 + a2 * 0.28;
+        if (alt < CH) { R += 0.5; G += 0.8; B += 0.9; }
+        if (sunW > 0.01) { const b1 = Math.exp(-alt / 9), b2 = Math.exp(-alt / 55); R += sunW * (b1 * 2.4 + b2 * 0.55); G += sunW * (b1 * 1.25 + b2 * 0.3); B += sunW * (Math.exp(-alt / 16) * 0.7 + b2 * 0.45); }
+        if (sunVis > 0) { const ex = px - sunX, ey = py - sunY, d2 = ex * ex + ey * ey, an = Math.atan2(ey, ex), c4 = Math.cos(an * 2 + 0.9), c6 = Math.cos(an * 3 + t * 0.05);
+          const dd = Math.sqrt(d2), sun = (9 / (1 + d2 / 420) + Math.exp(-Math.abs(ey) / 6) * Math.exp(-Math.abs(ex) / 260) * 1.5 + Math.pow(c4 * c4, 40) * Math.exp(-dd / 130) * 1.3 + Math.pow(c6 * c6, 24) * Math.exp(-dd / 110) * 1.2 + 0.7 * Math.exp(-dd / 120)) * sunVis;
+          R += sun; G += sun * 0.9; B += sun * 0.7; }
+        if (starCh[i] && R + G + B < 0.25) { const tw = Math.sin(t * 1.5 + starPh[i] * 4); if (tw > -0.6) { const b = 0.5 + 0.35 * tw; chb[i] = starCh[i]; cob[i] = ci(b, b, b + 0.12); } }
+      } else {                                           // ---- night surface
+        const phi = Math.acos(dist * iRe), U = ang * 7 + t * 0.004, V = phi * 7 - t * 0.007;
+        const land = fbm(U * 1.6, V * 1.6, 4), cl = sstep(0.5, 0.72, fbm(U * 2.4 + 50 + t * 0.006, V * 2.4 + 20, 4));
+        const cd = sstep(0.5, 0.58, land), cityN = fbm(U * 6 + 9, V * 6 + 3, 3), spk = vnoise(U * 60, V * 60);
+        const city = cd * (sstep(0.44, 0.66, cityN) * sstep(0.5, 0.82, spk) * 1.7 + sstep(0.52, 0.75, cityN) * 0.3) * (1 - 0.88 * cl);
+        const hz = Math.exp(alt / 16);
+        R = 0.02 + cd * 0.04 + cl * 0.2 + city * 1.0 + hz * 0.12; G = 0.06 + cd * 0.02 + cl * 0.26 + city * 0.7 + hz * 0.4; B = 0.15 - cd * 0.06 + cl * 0.42 + city * 0.28 + hz * 0.8;
+        for (let k = 0; k < 2; k++) { const A = AUR[k], da = ang - A[0] - Math.sin(t * 0.05 + k) * 0.02, dp = phi - A[1], d = Math.sqrt(da * da + dp * dp), e1 = (d - A[2]) / 0.02;
+          if (e1 > -4 && e1 < 5) { const sh = 0.35 + 0.65 * fbm(Math.atan2(dp, da) * 4 + t * 0.25 + k * 9, d * 40 - t * 0.3, 2), au = Math.exp(-e1 * e1) * sh * 1.5, e2 = e1 - 1.6, fr2 = Math.exp(-e2 * e2) * sh * 0.8;
+            R += au * 0.2 + fr2 * 0.9; G += au * 1.0 + fr2 * 0.1; B += au * 0.45 + fr2 * 0.7; } }
+        for (let k = 0; k < flashes.length; k++) { const f = flashes[k], ex = px - f.x, ey = (py - f.y) * 2.2, e = (ex * ex + ey * ey) / 1600; if (e < 1) { const a = (1 - e) * f.life * cl * 1.6; R += a * 0.8; G += a * 0.85; B += a; } }
+        if (sunW > 0.01) { const day = sunW * Math.exp(alt / 80) * (1 + cl); R += day * 0.25; G += day * 0.45; B += day * 0.85; }
+      }
+      fr[i] = R; fg[i] = G; fb[i] = B;
+    }
+  }
+
+  // ---- station
+  const stq = ((W * 0.04) / CW + Math.sin(t * 0.05) * 3) | 0, str = ((H * 0.085) / CH + Math.cos(t * 0.04) * 1.5) | 0, warm = arcI * 0.3;
+  for (let y = 0; y < STN.length; y++) for (let x = 0; x < STN[y].length; x++) {
+    const ch = STN[y][x]; if (ch === ' ') continue;
+    const pan = (x >= 2 && x <= 14) || (x >= 40 && x <= 52);
+    if (ch === '#') { const sh = 0.55 + 0.45 * Math.sin(t * 0.8 + x * 0.6 - y * 0.9); glyph(stq + x, str + y, '#', 0.15 + 0.25 * sh + warm, 0.3 + 0.35 * sh + warm * 0.6, 0.75 + 0.25 * sh); }
+    else if (pan && ch === '|') glyph(stq + x, str + y, '|', 0.85, 0.68, 0.3);
+    else if (ch === 'o') { const on = Math.floor(t * 1.4 + (x ? 0.5 : 0)) % 2; if (x) glyph(stq + x, str + y, on ? '@' : 'o', on ? 0.2 : 0.05, on ? 1 : 0.3, on ? 0.3 : 0.1); else glyph(stq + x, str + y, on ? '@' : 'o', on ? 1 : 0.3, on ? 0.15 : 0.05, on ? 0.15 : 0.05); }
+    else if (ch === '!') { const on = (t * 1.1) % 1 < 0.12; glyph(stq + x, str + y, on ? '*' : '|', on ? 1 : 0.5, on ? 1 : 0.5, on ? 1 : 0.55); }
+    else if (ch === 'O') glyph(stq + x, str + y, 'O', 1, 0.85, 0.45);
+    else if (ch === '^') { const on = Math.floor(t * 0.7) % 2; glyph(stq + x, str + y, '^', on ? 1 : 0.4, on ? 0.6 : 0.25, 0.1); }
+    else glyph(stq + x, str + y, ch, 0.78 + warm, 0.82 + warm * 0.6, 0.9);
+  }
+
+  // ---- astronaut pose
+  const sc = H / 232, acx = W * 0.62 + Math.sin(t * 0.07) * W * 0.03, acy = H * 0.33 + Math.cos(t * 0.09) * H * 0.03;
+  const th = t * 0.055 + Math.sin(t * 0.13) * 0.35 - 0.3, c = Math.cos(th), s = Math.sin(th);
+  // tether: a slack, waving curve from the backpack to the station hatch
+  { const ax = acx + (-14 * c - 4 * s) * sc, ay = acy + (-14 * s + 4 * c) * sc, bx = (stq + 27.5) * CW, by = (str + 9) * CH;
+    const mx = (ax + bx) / 2 + Math.sin(t * 0.3) * 50, my = (ay + by) / 2 + H * 0.16 + Math.cos(t * 0.21) * 30;
+    let pq = -1, pr = -1;
+    for (let k = 0; k <= 140; k++) { const u = k / 140, v = 1 - u, x = v * v * ax + 2 * v * u * mx + u * u * bx, y = v * v * ay + 2 * v * u * my + u * u * by;
+      const tx = 2 * v * (mx - ax) + 2 * u * (bx - mx), ty = (2 * v * (my - ay) + 2 * u * (by - my)) * CW / CH, sl = Math.abs(ty) / (Math.abs(tx) + 1e-3);
+      const qq = (x / CW) | 0, rr = (y / CH) | 0; if (qq === pq && rr === pr) continue; pq = qq; pr = rr;
+      const b = 0.75 + 0.2 * Math.sin(k * 0.5 - t * 2);
+      glyph(qq, rr, sl < 0.4 ? "=" : sl > 2.4 ? "|" : tx * ty > 0 ? "\\" : "/", b, b * 0.85, b * 0.5); } }
+  // astronaut body: front-most part wins, each part shaded like a rounded solid
+  const Kx = 0.5, Ky = -0.48, Kz = 0.72, sunK = sunVis * 0.5, ext = 62 * sc;
+  for (let r = ((acy - ext) / CH) | 0; r <= (acy + ext) / CH; r++) for (let q = ((acx - ext) / CW) | 0; q <= (acx + ext) / CW; q++) {
+    if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue;
+    const wx = (q + 0.5) * CW - acx, wy = (r + 0.5) * CH - acy, x = (wx * c + wy * s) / sc, y = (-wx * s + wy * c) / sc;
+    let part = 0;
+    const vx0 = x / 9.5, vy0 = (y + 27) / 8;
+    if (vx0 * vx0 + vy0 * vy0 < 1) part = 1;                                        // visor
+    else if (box(x, y, 0, 3, 6.5, 4.5, 1.5)) part = 2;                             // chest pack
+    else if (cap(x, y, 0, -27, 0, -27, 13)) part = 3;                              // helmet
+    else if (cap(x, y, -37, 9, -37, 9, 6.2) || cap(x, y, 33, -20, 33, -20, 6.2)) part = 4;   // gloves
+    else if (cap(x, y, -13, -12, -27, -2, 5.8) || cap(x, y, -27, -2, -36, 8, 5.4) || cap(x, y, 13, -12, 27, -5, 5.8) || cap(x, y, 27, -5, 32, -18, 5.4)) part = 5;   // arms
+    else if (box(x, y, 0, 0, 13.5, 17, 6)) part = 6;                               // torso
+    else if (cap(x, y, -9, 51, -13, 53, 6.8) || cap(x, y, 21, 46, 26, 46, 6.8)) part = 7;      // boots
+    else if (cap(x, y, -6, 16, -11, 34, 6.8) || cap(x, y, -11, 34, -8, 50, 6.2) || cap(x, y, 6, 16, 13, 31, 6.8) || cap(x, y, 13, 31, 20, 45, 6.2)) part = 8;   // legs
+    else if (box(x, y, 0, -6, 18, 22, 5)) part = 9;                                // life-support backpack
+    if (!part) continue;
+    const i = r * COLS + q; chb[i] = 0;
+    if (part === 1) {
+      // visor mirrors the world: Earth's glowing horizon below, dark sky with a glint above
+      const vx = (wx - (27 * s) * sc) / sc, vy = (wy + (27 * c) * sc) / sc, hor = 1.2 - vx * vx * 0.03, e = vy - hor;
+      let R2 = 0.22 + sunK * 0.6, G2 = 0.14 + sunK * 0.4, B2 = 0.04 + sunK * 0.1;
+      if (e > 0) { const ct = hash(q, r) > 0.8 ? 0.7 : 0; R2 = 0.05 + ct; G2 = 0.2 + ct * 0.7; B2 = 0.55 - e * 0.04 + ct * 0.2; }
+      const ln = Math.exp(-e * e * 0.9); R2 += ln * 0.4; G2 += ln * 0.9; B2 += ln * 1.3;
+      const gx2 = vx + 3.5 - sunVis * 7, gy2 = vy + 3.5, gl = Math.exp(-(gx2 * gx2 + gy2 * gy2) / 4) * (1.1 + sunVis); R2 += gl; G2 += gl; B2 += gl * 0.9;
+      fr[i] = R2; fg[i] = G2; fb[i] = B2; continue;
+    }
+    const nx = (gX * c - gY * s) * gN, ny = (gX * s + gY * c) * gN, nz = Math.sqrt(Math.max(0, 1 - gN * gN));
+    const key = Math.max(0, nx * Kx + ny * Ky + nz * Kz), fill = Math.max(0, ny) * 0.45 + 0.1, sunL = Math.max(0, nx * 0.6 + ny * 0.5 + nz * 0.3) * sunVis;
+    const base = part === 9 ? 0.6 : part === 4 || part === 7 ? 0.55 : part === 2 ? 0.42 : 0.95, edge = gN > 0.86 ? 0.72 : 1;
+    const li = (0.12 + 1.0 * key * key) * base * edge;
+    const R3 = li * 0.95 + fill * 0.12 * base + sunL * 1.0, G3 = li * 0.96 + fill * 0.3 * base + sunL * 0.75, B3 = li * 1.0 + fill * 0.75 * base + sunL * 0.4, L3 = Math.min(1, Math.max(R3, G3, B3)), k3 = (0.42 + 0.58 * L3) / Math.max(R3, G3, B3);
+    chb[i] = SUIT[(L3 * 5.99) | 0]; cob[i] = ci(R3 * k3, G3 * k3, B3 * k3);
+  }
+  // chest lights + helmet lamp
+  const lp = (lx, ly, ch, R, G, B) => glyph((acx + (lx * c - ly * s) * sc) / CW, (acy + (lx * s + ly * c) * sc) / CH, ch, R, G, B);
+  if (Math.floor(t * 1.2) % 2) lp(-3, 3, '*', 1, 0.2, 0.2); else lp(-3, 3, '.', 0.5, 0.1, 0.1);
+  lp(3, 3, '+', 0.2, 1, 0.4); lp(-12, -36, '*', 1, 1, 0.85);
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000, dt);
+  // resolve the light buffer: brightness picks the ramp character, hue is kept, overbright drifts to white
+  for (let i = 0; i < N; i++) {
+    if (chb[i]) continue;
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

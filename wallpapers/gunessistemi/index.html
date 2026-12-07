@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Güneş Sistemi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020208; }
+  body { background: radial-gradient(ellipse at 50% 50%, #1c1420 0%, #0d0b18 35%, #05050c 70%, #010103 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #under { right: auto; bottom: auto; }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.45); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="under"></canvas>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// The solar system as an ASCII orrery, seen from 30 degrees above the ecliptic: the granulated, glowing Sun
+// in the middle and all eight planets as small sun-lit spheres (cratered Mercury, cream Venus, blue Earth
+// with its Moon, red Mars, banded Jupiter, ringed Saturn, cyan Uranus, azure Neptune) gliding along dotted
+// orbit lines at Kepler-like speeds, each dragging a fading trail. Hundreds of asteroids drift in the main
+// belt, and a comet on a long tilted ellipse swings round the Sun, its ion and dust tails always blown
+// away from it and growing as it comes close.
+const FPS = 20, CW = 7, CH = 11, QL = 10;
+const c = document.getElementById('c'), g = document.getElementById('glow'), ub = document.getElementById('under');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d'), uctx = ub.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, fr, fg, fb, mk, cnt, off, order, uimg, ud;
+let starCh, starPh, starB, nbR, nbG, nbB;
+let UG = 0.5, UGL = 0.3;       // underlay gain, and how much of the underlay feeds the bloom
+// palette: QL^3 colour cube; cells hold an index into it and are drawn bucketed by colour
+const PAL = [];
+for (let r = 0; r < QL; r++) for (let gg = 0; gg < QL; gg++) for (let b = 0; b < QL; b++)
+  PAL.push(`rgb(${Math.round(r * 255 / (QL - 1))},${Math.round(gg * 255 / (QL - 1))},${Math.round(b * 255 / (QL - 1))})`);
+const GLYPH = []; for (let k = 0; k < 128; k++) GLYPH.push(String.fromCharCode(k));
+const RAMP = Array.from(".,:;+*x%#@", s => s.charCodeAt(0)), RL = RAMP.length;
+const q1 = v => v <= 0 ? 0 : v >= 1 ? QL - 1 : (v * (QL - 1) + 0.5) | 0;
+const ci = (r, gg, b) => (q1(r) * QL + q1(gg)) * QL + q1(b);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = (v - a) / (b - a); v = v < 0 ? 0 : v > 1 ? 1 : v; return v * v * (3 - 2 * v); };
+// seeded random + 3D value noise (seamless on a sphere when fed unit vectors)
+let seed = 20261125; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const PM = new Uint16Array(512), NV = new Float32Array(256);
+for (let k = 0; k < 256; k++) { PM[k] = k; NV[k] = rnd(); }
+for (let k = 255; k > 0; k--) { const j = (rnd() * (k + 1)) | 0, s = PM[k]; PM[k] = PM[j]; PM[j] = s; }
+for (let k = 0; k < 256; k++) PM[k + 256] = PM[k];
+function n3(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z); let fx = x - xi, fy = y - yi, fz = z - zi;
+  fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy); fz = fz * fz * (3 - 2 * fz);
+  const X = xi & 255, Y = yi & 255, Z = zi & 255, A = PM[X] + Y, B = PM[X + 1] + Y;
+  const AA = PM[A] + Z, AB = PM[A + 1] + Z, BA = PM[B] + Z, BB = PM[B + 1] + Z;
+  const a0 = NV[PM[AA]], b0 = NV[PM[BA]], c0 = NV[PM[AB]], d0 = NV[PM[BB]];
+  const a1 = NV[PM[AA + 1]], b1 = NV[PM[BA + 1]], c1 = NV[PM[AB + 1]], d1 = NV[PM[BB + 1]];
+  const p0 = a0 + (b0 - a0) * fx, q0 = c0 + (d0 - c0) * fx, p1 = a1 + (b1 - a1) * fx, q1_ = c1 + (d1 - c1) * fx;
+  const r0 = p0 + (q0 - p0) * fy, r1 = p1 + (q1_ - p1) * fy;
+  return r0 + (r1 - r0) * fz;
+}
+function fbm3(x, y, z, o) { let s = 0, a = 0.5; for (let k = 0; k < o; k++) { s += a * n3(x, y, z); x = x * 2.03 + 17.1; y = y * 2.03 + 9.7; z = z * 2.03 + 4.3; a *= 0.5; } return s / (1 - 2 * a); }
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  ub.width = COLS; ub.height = ROWS; ub.style.width = COLS * CW + 'px'; ub.style.height = ROWS * CH + 'px';
+  uimg = uctx.createImageData(COLS, ROWS); ud = uimg.data;
+  chb = new Uint8Array(N); cob = new Uint16Array(N); mk = new Uint8Array(N);
+  fr = new Float32Array(N); fg = new Float32Array(N); fb = new Float32Array(N);
+  cnt = new Int32Array(PAL.length); off = new Int32Array(PAL.length); order = new Int32Array(N);
+  init();
+}
+// star field with a denser Milky Way band, plus a very dim nebula tint that only the underlay shows
+function initSky(nr, ng, nb, ang) {
+  starCh = new Uint8Array(N); starPh = new Float32Array(N); starB = new Float32Array(N);
+  nbR = new Float32Array(N); nbG = new Float32Array(N); nbB = new Float32Array(N);
+  const ca = Math.cos(ang), sa = Math.sin(ang);
+  for (let k = 0; k < 2600; k++) {
+    const x = Math.random(), y = Math.random(), d = ((x - 0.5) * sa * W - (y - 0.5) * ca * H) / H;
+    if (Math.random() > 0.2 + 0.8 * Math.exp(-d * d / 0.02)) continue;
+    const i = ((y * ROWS) | 0) * COLS + ((x * COLS) | 0), b = Math.pow(Math.random(), 2.4);
+    starCh[i] = (b > 0.75 ? '*' : b > 0.4 ? '+' : b > 0.12 ? '.' : ',').charCodeAt(0); starPh[i] = Math.random() * 6.3; starB[i] = 0.28 + b * 0.72;
+  }
+  for (let r = 0; r < ROWS; r++) for (let q = 0; q < COLS; q++) {
+    const x = q * CW / H, y = r * CH / H, d = ((q * CW - W / 2) * sa - (r * CH - H / 2) * ca) / H;
+    const n = fbm3(x * 2.2 + 3, y * 2.2 + 7, 0.5, 4), m = fbm3(x * 5 + 40, y * 5, 2.5, 3);
+    const band = Math.exp(-d * d / 0.03) * (0.35 + 0.9 * m), cl = sstep(0.45, 0.8, n) * 0.6 + band * 0.55, i = r * COLS + q;
+    nbR[i] = cl * nr * (0.6 + 0.8 * m); nbG[i] = cl * ng; nbB[i] = cl * nb * (1.4 - 0.8 * m);
+  }
+}
+function drawStars(t) {
+  for (let i = 0; i < N; i++) { if (!starCh[i] || mk[i] || chb[i]) continue;
+    const L = fr[i] + fg[i] + fb[i]; if (L > 0.5) continue;
+    const tw = Math.sin(t * 1.3 + starPh[i] * 5); if (tw < -0.75) continue;
+    const b = starB[i] * (0.75 + 0.25 * tw), p = starPh[i];
+    chb[i] = starCh[i]; cob[i] = ci(b * (p < 1.3 ? 1 : 0.8), b * 0.86, b * (p < 1.3 ? 0.68 : p > 4.6 ? 1 : 0.9)); }
+}
+UG = 0.55; UGL = 0.45;
+const K = 0.5, CT = Math.sqrt(1 - K * K), ROT = -0.1, cR = Math.cos(ROT), sR = Math.sin(ROT), TAU = Math.PI * 2;
+// planets: orbit radius (Neptune = 1), period (s), start phase, radius (px at reference scale), texture kind, spin
+const PL = [{ a: 0.14, T: 29, ph: 0.6, r: 8.5, k: 0, rot: 0.2 }, { a: 0.19, T: 47, ph: 3.9, r: 12.5, k: 1, rot: -0.1 }, { a: 0.245, T: 60, ph: 2.3, r: 13.5, k: 2, rot: 0.5 }, { a: 0.3, T: 82, ph: 5.3, r: 10.5, k: 3, rot: 0.45 },
+  { a: 0.52, T: 207, ph: 0.35, r: 39, k: 4, rot: 0.6 }, { a: 0.68, T: 326, ph: 2.75, r: 31, k: 5, rot: 0.55 }, { a: 0.84, T: 550, ph: 4.4, r: 22, k: 6, rot: 0.3 }, { a: 1, T: 770, ph: 1.55, r: 21, k: 7, rot: 0.3 }];
+const NA = 560, aA = new Float32Array(NA), aP = new Float32Array(NA), aS = new Float32Array(NA), aZ = new Float32Array(NA), aB = new Float32Array(NA);
+for (let i = 0; i < NA; i++) { const gq = (rnd() + rnd() + rnd()) / 3; aA[i] = 0.345 + 0.085 * gq + (rnd() < 0.08 ? (rnd() - 0.5) * 0.08 : 0); aP[i] = rnd() * TAU; aS[i] = TAU / (60 * Math.pow(aA[i] / 0.245, 1.5) * 0.9); aZ[i] = (rnd() - 0.5) * 0.02; aB[i] = 0.1 + 0.36 * Math.pow(rnd(), 2.5); }
+const CE = 0.86, CAX = 0.66, CB = CAX * Math.sqrt(1 - CE * CE), CW0 = 2.5, CINC = 0.42, CPER = 260;
+let S = 1, cx = 0, cy = 0, U = 1, oI, oTh, oK, oN = 0, oR = 0, oG = 0, oB = 0;
+const ORD = PL.map((p, i) => i);
+function proj(X, Y, Z) { const x0 = X * S, y0 = (Y * K - Z * CT) * S; return [cx + x0 * cR - y0 * sR, cy + x0 * sR + y0 * cR]; }
+function init() {
+  initSky(0.04, 0.035, 0.08, 0.45);
+  S = Math.min(W * 0.468, H * 0.7); U = S / 708; cx = W * 0.5; cy = H * 0.492;
+  // orbit lines: the cells each ellipse passes through, with their orbital angle (for the trails)
+  const cells = [], seen = new Int32Array(N).fill(-1);
+  for (let k = 0; k < PL.length; k++) { const n = Math.ceil(PL[k].a * S * TAU / 3);
+    for (let j = 0; j < n; j++) { const th = j / n * TAU, p = proj(PL[k].a * Math.cos(th), PL[k].a * Math.sin(th), 0), q = (p[0] / CW) | 0, r = (p[1] / CH) | 0;
+      if (q < 0 || r < 0 || q >= COLS || r >= ROWS) continue; const i = r * COLS + q; if (seen[i] === k) continue; seen[i] = k; cells.push(i, th, k); } }
+  oN = cells.length / 3; oI = new Int32Array(oN); oTh = new Float32Array(oN); oK = new Uint8Array(oN);
+  for (let j = 0; j < oN; j++) { oI[j] = cells[j * 3]; oTh[j] = cells[j * 3 + 1]; oK[j] = cells[j * 3 + 2]; }
+}
+// soft additive dot spread over the four nearest cells, so slow things glide instead of hopping
+function splat(x, y, r, g, b) { const fx = x / CW - 0.5, fy = y / CH - 0.5, q = Math.floor(fx), w = Math.floor(fy), tx = fx - q, ty = fy - w;
+  for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) { const qq = q + dx, rr = w + dy; if (qq < 0 || rr < 0 || qq >= COLS || rr >= ROWS) continue;
+    const i = rr * COLS + qq; if (mk[i]) continue; const wt = (dx ? tx : 1 - tx) * (dy ? ty : 1 - ty); fr[i] += r * wt; fg[i] += g * wt; fb[i] += b * wt; } }
+function tex(k, x, y, z) {
+  if (k === 0) { const n = 0.55 + 0.7 * fbm3(x * 2.2 + 1, y * 2.2, z * 2.2, 2); oR = 0.8 * n; oG = 0.76 * n; oB = 0.72 * n; }
+  else if (k === 1) { const n = 0.8 + 0.35 * n3(x * 1.5 + 4, y * 4 + x, z * 1.5); oR = n; oG = 0.86 * n; oB = 0.5 * n; }
+  else if (k === 2) { const n = fbm3(x * 1.8 + 3, y * 1.8 + 1, z * 1.8, 3), cl = sstep(0.52, 0.7, fbm3(x * 2.6 + 9, y * 4, z * 2.6, 2));
+    if (n > 0.53) { oR = 0.3; oG = 0.62; oB = 0.2; } else { oR = 0.08; oG = 0.32; oB = 1; }
+    if (y > 0.82 || y < -0.82) oR = oG = oB = 1; oR += (1 - oR) * cl; oG += (1 - oG) * cl; oB += (1 - oB) * cl; }
+  else if (k === 3) { const n = fbm3(x * 2 + 6, y * 2, z * 2, 2), d = sstep(0.5, 0.65, n); oR = 1 - 0.5 * d; oG = 0.46 - 0.24 * d; oB = 0.22 - 0.08 * d; if (y < -0.8) oR = oG = oB = 1; }
+  else if (k === 4) { const n = n3(x * 2 + 2, y * 6, z * 2), b = 0.5 + 0.5 * Math.sin(y * 10.5 + (n - 0.5) * 1.6), g = Math.hypot((Math.atan2(x, z) - 0.3) / 0.5, (y - 0.33) / 0.2);
+    oR = 0.98 - 0.36 * b; oG = 0.9 - 0.5 * b; oB = 0.76 - 0.56 * b; if (g < 1 && z > 0) { oR = 0.95; oG = 0.36; oB = 0.2; } }
+  else if (k === 5) { const b = 0.5 + 0.5 * Math.sin(y * 9 + 0.5); oR = 1 - 0.16 * b; oG = 0.88 - 0.2 * b; oB = 0.6 - 0.22 * b; }
+  else if (k === 6) { const b = 0.5 + 0.5 * Math.sin(x * 7); oR = 0.55 + 0.08 * b; oG = 0.92; oB = 0.95; }
+  else { const n = n3(x * 2 + 3, y * 7, z * 2); oR = 0.16 + 0.1 * n; oG = 0.36 + 0.14 * n; oB = 1.05; if (n > 0.72) { oR = oG = 0.9; } }
+}
+function scene(t) {
+  // ---- the Sun: granulated disc, glow and soft rays
+  const RS = 46 * U, ext = 230 * U;
+  for (let r = Math.max(0, ((cy - ext) / CH) | 0); r <= (cy + ext) / CH && r < ROWS; r++) for (let q = Math.max(0, ((cx - ext) / CW) | 0); q <= (cx + ext) / CW && q < COLS; q++) {
+    const dx = (q + 0.5) * CW - cx, dy = (r + 0.5) * CH - cy, d = Math.sqrt(dx * dx + dy * dy), i = r * COLS + q;
+    if (d < RS) { const ex = dx / RS, ey = dy / RS, mu = Math.sqrt(1 - ex * ex - ey * ey), gr = n3(ex * 4.5 + t * 0.12, ey * 4.5 - t * 0.07, t * 0.1) * n3(ex * 4.5 - t * 0.09 + 7, ey * 4.5 + t * 0.1, 3 + t * 0.07);
+      const T = (0.72 + 1.5 * gr) * (0.4 + 0.6 * Math.pow(mu, 0.6)); fr[i] = T * 1.3 + 0.15; fg[i] = Math.pow(T, 1.5) * 0.95 + 0.04; fb[i] = T * T * T * 0.3; mk[i] = 2; }
+    else if (d < ext) { const h = (d - RS) / U, an = Math.atan2(dy, dx), ry = n3(Math.cos(an) * 5 + 9, Math.sin(an) * 5, t * 0.05);
+      const gl = 1.25 * Math.exp(-h / 14) + (0.3 + 0.5 * ry * ry) * Math.exp(-h / 55) * (1 - d / ext); fr[i] += gl; fg[i] += gl * 0.72; fb[i] += gl * 0.34; }
+  }
+  // ---- planet positions, orbit lines with a fading trail behind each planet
+  for (let k = 0; k < PL.length; k++) { const p = PL[k]; p.th = p.ph + t * TAU / p.T; p.X = p.a * Math.cos(p.th); p.Y = p.a * Math.sin(p.th); const s = proj(p.X, p.Y, 0); p.sx = s[0]; p.sy = s[1]; }
+  for (let j = 0; j < oN; j++) { const i = oI[j]; if (mk[i]) continue; const p = PL[oK[j]]; let d = (p.th - oTh[j]) % TAU; if (d < 0) d += TAU;
+    const near = 0.75 + 0.35 * Math.sin(oTh[j]), b = 0.085 * near + 0.5 * Math.exp(-d / (0.5 + 0.05 / p.a)) * (d > 0.02 ? 1 : 0); fr[i] += b * 0.62; fg[i] += b * 0.74; fb[i] += b; }
+  // ---- asteroid belt
+  for (let i = 0; i < NA; i++) { const th = aP[i] + t * aS[i], p = proj(aA[i] * Math.cos(th), aA[i] * Math.sin(th), aZ[i]), b = aB[i] * (0.85 + 0.25 * Math.sin(th)); splat(p[0], p[1], b, b * 0.9, b * 0.8); }
+  // ---- comet: Kepler ellipse, coma, straight blue ion tail and a curved pale dust tail
+  { let M = (t / CPER * TAU + 2.2) % TAU, E = M + CE * Math.sin(M); for (let k = 0; k < 6; k++) E -= (E - CE * Math.sin(E) - M) / (1 - CE * Math.cos(E));
+    const xo = CAX * (Math.cos(E) - CE), yo = CB * Math.sin(E), cw = Math.cos(CW0), sw = Math.sin(CW0), yi = yo * Math.cos(CINC), zi = yo * Math.sin(CINC);
+    const X = xo * cw - yi * sw, Y = xo * sw + yi * cw, rr = Math.hypot(X, Y, zi), p = proj(X, Y, zi);
+    // direction of travel (for the lagging dust tail) from a slightly earlier point
+    const E0 = E - 0.02, x1 = CAX * (Math.cos(E0) - CE), y1 = CB * Math.sin(E0), p0 = proj(x1 * cw - y1 * Math.cos(CINC) * sw, x1 * sw + y1 * Math.cos(CINC) * cw, y1 * Math.sin(CINC));
+    let ax = p[0] - cx, ay = p[1] - cy; const al = Math.hypot(ax, ay) + 1e-6; ax /= al; ay /= al;
+    let vx = p[0] - p0[0], vy = p[1] - p0[1]; const vl = Math.hypot(vx, vy) + 1e-6; vx /= vl; vy /= vl;
+    const act = Math.min(1, 0.16 / rr), len = (60 + 330 * act) * U, br = 0.35 + 0.65 * act;
+    for (let k = 0; k < 110; k++) { const s = (k + 0.5) / 110, jt = Math.sin(k * 12.9898) * 43758.5453, j1 = jt - Math.floor(jt), j2 = (j1 * 7.13) % 1, fl = 0.75 + 0.25 * Math.sin(t * 1.3 + k * 2.4);
+      const w1 = (j1 - 0.5) * (3 + 26 * s) * U, e1 = (1 - s) * (1 - s) * br * 0.5 * fl;                               // ion tail
+      splat(p[0] + ax * len * s - ay * w1 * 0.5, p[1] + ay * len * s + ax * w1 * 0.5, e1 * 0.45, e1 * 0.75, e1 * 1.1);
+      const s2 = s * 0.72, bend = s2 * s2 * len * 0.55, w2 = (j2 - 0.5) * (5 + 60 * s2) * U, e2 = (1 - s) * br * 0.42 * fl;   // dust tail
+      splat(p[0] + ax * len * s2 - vx * bend - ay * w2, p[1] + ay * len * s2 - vy * bend + ax * w2, e2, e2 * 0.9, e2 * 0.68); }
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) { const e = Math.exp(-(dx * dx + dy * dy) / 2.2) * (0.5 + 0.5 * br); splat(p[0] + dx * 3.5, p[1] + dy * 3.5, e * 0.7, e * 0.85, e * 0.9); }
+  }
+  // ---- the planets: small spheres lit from the Sun's direction, far ones first
+  ORD.sort((a, b) => PL[a].Y - PL[b].Y);
+  for (let o = 0; o < ORD.length; o++) { const p = PL[ORD[o]];
+    const rad = p.r * U * (1 + 0.12 * p.Y / p.a * (0.5 + p.a * 0.5)), ring = p.k === 5, ext = (ring ? rad * 2.35 : rad) + 5;
+    const l0 = -p.X / p.a, l1 = -p.Y * K / p.a, lx = l0 * cR - l1 * sR, ly = l0 * sR + l1 * cR, lz = -p.Y * CT / p.a;
+    const a = t * p.rot, ca = Math.cos(a), sa = Math.sin(a);
+    if (p.k === 2) { const ma = t * 0.5, mp = [p.sx + Math.cos(ma) * 27 * U, p.sy + Math.sin(ma) * 27 * U * K]; if (Math.sin(ma) < 0) splat(mp[0], mp[1], 0.75, 0.75, 0.72); p.moon = mp; p.moonF = Math.sin(ma) >= 0; }
+    for (let r = Math.max(0, ((p.sy - ext) / CH) | 0); r <= (p.sy + ext) / CH && r < ROWS; r++) for (let q = Math.max(0, ((p.sx - ext) / CW) | 0); q <= (p.sx + ext) / CW && q < COLS; q++) {
+      const i = r * COLS + q, ex = ((q + 0.5) * CW - p.sx) / rad, ey = ((r + 0.5) * CH - p.sy) / rad, e2 = ex * ex + ey * ey, e1 = Math.sqrt(e2);
+      let al = (1 - e1) * rad / 5 + 0.5; al = al < 0 ? 0 : al > 1 ? 1 : al;
+      let ra = 0, rb = 0, rp = 0;
+      if (ring) { ra = ex * 0.94 + ey * 0.34; rb = (-ex * 0.34 + ey * 0.94) / 0.42; rp = Math.sqrt(ra * ra + rb * rb); }
+      if (al > 0 && !(ring && rb > 0 && rp > 1.32 && rp < 2.25 && e2 > 0.5)) {
+        const ez = e2 < 1 ? Math.sqrt(1 - e2) : 0, dif = ex * lx + ey * ly + ez * lz;
+        tex(p.k, ex * ca + ez * sa, ey, -ex * sa + ez * ca);
+        const hl = 0.5 + 0.5 * dif, li = (0.3 + 0.95 * hl * Math.sqrt(hl)) * (0.6 + 0.4 * ez);
+        fr[i] = fr[i] * (1 - al) + oR * li * al; fg[i] = fg[i] * (1 - al) + oG * li * al; fb[i] = fb[i] * (1 - al) + oB * li * al; if (al > 0.5) mk[i] = 3;
+      }
+      if (ring && rp > 1.3 && rp < 2.27 && !(e2 < 1 && rb < 0)) { const dn = (rp < 1.5 ? 0.35 : rp < 1.9 ? 0.95 : rp < 1.98 ? 0.2 : 0.65) * sstep(1.3, 1.36, rp) * sstep(2.27, 2.2, rp), li = 0.9 + 0.25 * lz * (rb > 0 ? 1 : -1) * 0;
+        fr[i] = fr[i] * (1 - dn) + 0.95 * li * dn; fg[i] = fg[i] * (1 - dn) + 0.85 * li * dn; fb[i] = fb[i] * (1 - dn) + 0.62 * li * dn; if (dn > 0.5 && !mk[i]) mk[i] = 1; }
+    }
+    if (p.k === 2 && p.moonF) splat(p.moon[0], p.moon[1], 0.75, 0.75, 0.72);
+  }
+  drawStars(t);
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  chb.fill(0); mk.fill(0); fr.fill(0); fg.fill(0); fb.fill(0);
+  scene(now / 1000 + T0, dt);
+  // resolve the light buffer: the underlay gets the solid colour, brightness picks the ramp character,
+  // hue is kept and overbright drifts to white
+  for (let i = 0, j = 0; i < N; i++, j += 4) {
+    let R = fr[i], G = fg[i], B = fb[i]; const L = R > G ? (R > B ? R : B) : (G > B ? G : B);
+    if (mk[i] >= 2) { ud[j] = R * UG * 255; ud[j + 1] = G * UG * 255; ud[j + 2] = B * UG * 255; ud[j + 3] = 255; }
+    else { const ur = R * UG + nbR[i], ug = G * UG + nbG[i], ubl = B * UG + nbB[i], m = ur > ug ? (ur > ubl ? ur : ubl) : (ug > ubl ? ug : ubl);
+      if (m < 0.004) ud[j + 3] = 0; else { const a = m * 3 > 1 ? 1 : m * 3, k = 255 / a; ud[j] = ur * k; ud[j + 1] = ug * k; ud[j + 2] = ubl * k; ud[j + 3] = a * 255; } }
+    if (chb[i]) continue;
+    if (L < 0.045) continue;
+    const v = L > 1 ? 1 : L, k = (0.3 + 0.7 * v) / L; R *= k; G *= k; B *= k;
+    if (L > 1) { const w = L > 2.4 ? 0.7 : (L - 1) * 0.5; R += (1 - R) * w; G += (1 - G) * w; B += (1 - B) * w; }
+    chb[i] = RAMP[(v * (RL - 0.01)) | 0]; cob[i] = ci(R, G, B);
+  }
+  uctx.putImageData(uimg, 0, 0);
+  // draw: counting-sort cells by colour, one fillStyle per palette entry
+  ctx.clearRect(0, 0, W, H);
+  cnt.fill(0);
+  for (let i = 0; i < N; i++) if (chb[i]) cnt[cob[i]]++;
+  let acc = 0; for (let p = 0; p < PAL.length; p++) { off[p] = acc; acc += cnt[p]; }
+  for (let i = 0; i < N; i++) if (chb[i]) order[off[cob[i]]++] = i;
+  let s = 0;
+  for (let p = 0; p < PAL.length; p++) {
+    const n = cnt[p]; if (!n) continue;
+    ctx.fillStyle = PAL[p];
+    for (let e = s + n; s < e; s++) { const i = order[s]; ctx.fillText(GLYPH[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); }
+  }
+  gctx.globalCompositeOperation = 'source-over'; gctx.clearRect(0, 0, g.width, g.height);
+  if (UGL > 0) { gctx.globalAlpha = UGL; gctx.drawImage(ub, 0, 0, COLS, ROWS, 0, 0, COLS * CW / 5, ROWS * CH / 5); gctx.globalAlpha = 1; gctx.globalCompositeOperation = 'lighter'; }
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+// ?t=seconds starts the clock later (handy for looking at another moment of the slow rotation)
+const T0 = +(new URLSearchParams(location.search).get('t') || 0);
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

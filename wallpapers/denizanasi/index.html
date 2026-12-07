@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Denizanasi Bulutu</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #010109; }
+  body { background: linear-gradient(180deg, #0c1640 0%, #080d2c 35%, #04061c 70%, #01020c 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.9) saturate(1.5); mix-blend-mode: screen; opacity: .95; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A bloom of bioluminescent jellyfish in dark water: three depth tiers of cyan, pink and violet bells
+// pulse upward trailing long wavy tentacles and frilled oral arms, one giant jellyfish hovers close to
+// the viewer with glowing rings inside its translucent dome, plankton sparks twinkle and soft
+// coloured fog drifts through the deep.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, chb, cob, order, cnt, jellies, giant, sparks, fog, wisps;
+
+const PAL = []; const pal = s => (PAL.push(s), PAL.length - 1);
+const rgb = (r, g, b, a = 1) => pal(`rgba(${r},${g},${b},${a})`);
+const CHS = []; for (let i = 0; i < 128; i++) CHS[i] = String.fromCharCode(i);
+// per hue: bright rim, mid, dim, faint, accent, accent dim
+const HUES = [
+  [[160, 250, 255], [60, 222, 250], [40, 150, 215], [30, 100, 175], [255, 140, 222], [200, 90, 180]],   // cyan
+  [[255, 195, 238], [255, 112, 208], [212, 72, 172], [150, 52, 132], [255, 226, 140], [220, 170, 90]],  // pink
+  [[218, 194, 255], [168, 122, 255], [122, 82, 218], [86, 58, 164], [120, 240, 255], [70, 170, 212]],   // violet
+  [[200, 252, 255], [96, 205, 255], [136, 114, 244], [86, 74, 186], [255, 122, 212], [214, 84, 172]]];  // giant: cyan rim, violet body, pink heart
+const AL = [1, 1, 0.8, 0.55, 1, 0.75];
+const mkP = (h, a) => HUES[h].map((v, i) => rgb(v[0], v[1], v[2], +(AL[i] * a).toFixed(2)));
+const TIER = [[mkP(0, 0.42), mkP(1, 0.42), mkP(2, 0.42)], [mkP(0, 0.78), mkP(1, 0.78), mkP(2, 0.78)], [mkP(0, 1), mkP(1, 1), mkP(2, 1)]];
+const GP = mkP(3, 1);
+const SPK = [rgb(70, 170, 190, .45), rgb(110, 235, 230, .8), rgb(215, 255, 240), rgb(190, 150, 255, .8)];
+const WISP = [rgb(70, 90, 170, .22), rgb(90, 120, 200, .3)];
+const GLOWC = ['60,200,255', '255,90,200', '150,100,255', '110,150,255'];
+const glowSpr = GLOWC.map(cs => { const o = document.createElement('canvas'); o.width = o.height = 128; const x = o.getContext('2d'), gr = x.createRadialGradient(64, 64, 2, 64, 64, 64);
+  gr.addColorStop(0, `rgba(${cs},.55)`); gr.addColorStop(0.4, `rgba(${cs},.2)`); gr.addColorStop(1, `rgba(${cs},0)`); x.fillStyle = gr; x.fillRect(0, 0, 128, 128); return o; });
+
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { q = Math.round(q); r = Math.round(r); if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+
+function spawn(j, anyY) {
+  const k = j.tier;
+  j.S = k === 0 ? 2 + Math.random() * 2 : k === 1 ? 5 + Math.random() * 3.5 : 10.5 + Math.random() * 4.5;
+  j.x = k === 2 ? COLS * (0.05 + Math.random() * 0.4) : Math.random() * COLS;
+  j.y = anyY ? Math.random() * (ROWS + 20) - 10 : ROWS + 3;
+  j.rate = (k === 0 ? 2.1 : k === 1 ? 1.6 : 1.2) * (0.85 + Math.random() * 0.3); j.ph = Math.random() * 6.3; j.hue = Math.floor(Math.random() * 3);
+}
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH);
+  chb = new Uint8Array(COLS * ROWS); cob = new Uint8Array(COLS * ROWS); order = new Int32Array(COLS * ROWS); cnt = new Int32Array(PAL.length + 1);
+  jellies = [];
+  [18, 10, 3].forEach((n, tier) => { for (let i = 0; i < n; i++) { const j = { tier }; spawn(j, true); j.hue = i % 3; if (tier === 2) { j.x = COLS * (0.07 + i * 0.16 + Math.random() * 0.05); j.y = ROWS * (0.12 + ((i * 2) % 3) * 0.3); } jellies.push(j); } });
+  giant = { S: Math.min(31, COLS * 0.15), ph: 1 };
+  sparks = Array.from({ length: 300 }, () => ({ x: Math.random() * COLS, y: Math.random() * ROWS, vx: (Math.random() - 0.5) * 0.04, vy: -0.01 - Math.random() * 0.03, sp: 0.6 + Math.random() * 2.4, ph: Math.random() * 6.3, k: Math.random() < 0.15 ? 3 : 1 }));
+  fog = Array.from({ length: 6 }, (_, i) => ({ x: Math.random(), y: 0.15 + Math.random() * 0.7, r: 0.25 + Math.random() * 0.2, h: i % 3, ph: Math.random() * 6.3 }));
+  wisps = Array.from({ length: 7 }, (_, i) => ({ r: Math.floor(ROWS * (0.1 + i * 0.13)), ph: Math.random() * 20 }));
+}
+
+// one jellyfish: S = bell half-width in columns, th = pulse phase; everything scales from S
+function jelly(x, y, S, th, P, t, ph) {
+  const cn = Math.pow(0.5 + 0.5 * Math.sin(th), 1.5), bw = S * (1 - 0.16 * cn), bh = Math.max(2, Math.round(S * 0.9 / ASP * (1 + 0.14 * cn)));
+  const X = Math.round(x), Y = Math.round(y), big = S >= 9, K = Math.max(3, Math.round(S / 2.3));
+  if (Y > ROWS + 2 || Y + bh + S * 2.4 < -2) return;
+  // trailing tentacles from the rim
+  const nt = Math.min(36, Math.max(3, Math.round(S * 1.05)));
+  for (let i = 0; i < nt; i++) { const o = (i / (nt - 1)) * 2 - 1, xb = x + o * bw * 0.97, L = S * (1.0 + 1.25 * hash(i, ph)) + 2; let px = xb;
+    for (let k = 0; k < L; k++) { const f = k / L, wx = xb - o * bw * 0.34 * Math.min(1, k / (S * 0.9)) + Math.sin(t * 1.7 - k * 0.3 + i * 1.3 + ph) * (0.25 + k * 0.06) + Math.sin(t * 0.35 + ph) * k * 0.07, d = wx - px; px = wx;
+      if (hash(i + 7, k) < f * 0.3) continue;
+      put(wx, Y + bh + 1 + k, d > 0.45 ? '\\' : d < -0.45 ? '/' : k % 4 === 3 ? ':' : '|', f < 0.22 ? P[1] : f < 0.6 ? P[2] : P[3]); } }
+  // frilled oral arms from the centre
+  if (S >= 4.5) { const na = S >= 20 ? 5 : big ? 4 : 2, La = S * (big ? 1.45 : 1.15);
+    for (let i = 0; i < na; i++) { const o = (i - (na - 1) / 2) / na, xa = x + o * bw * 1.15;
+      for (let k = 0; k < La; k++) { const f = k / La, cx = xa + Math.sin(t * 1.2 - k * 0.22 + i * 2.1 + ph) * (0.6 + k * 0.13) + Math.sin(t * 0.35 + ph) * k * 0.05;
+        if (!big) { put(cx, Y + bh + k, k & 1 ? '{' : '}', f < 0.5 ? P[4] : P[5]); continue; }
+        const wr = Math.max(0.6, S * 0.075 * (1 - f * 0.7)), wi = Math.ceil(wr);
+        for (let d = -wi; d <= wi; d++) { if (Math.abs(d) > wr + 0.3) continue; const e = Math.abs(d) >= wi || Math.abs(d) > wr - 0.7;
+          put(cx + d, Y + bh + k, e ? (d < 0 ? '{' : d > 0 ? '}' : (k & 1 ? '{' : '}')) : (k + d) & 1 ? 'S' : '%', e ? (f < 0.6 ? P[4] : P[5]) : P[5]); } } } }
+  // the bell: bright rim, translucent dome with meridian ribs, glowing rings inside
+  const G = S >= 20 ? 4 : 3, gy = bh * 0.5, gR = bw * 0.115;
+  for (let r = 0; r <= bh; r++) { const n = (r + 0.6) / (bh + 0.6); let w = bw * Math.sqrt(1 - (1 - n) * (1 - n)); if (n > 0.8) w *= 1 - 0.14 * cn * (n - 0.8) * 5; const wi = Math.round(w);
+    for (let dx = -wi; dx <= wi; dx++) { const u = dx / (w + 0.01), au = Math.abs(dx); let ch = null, col = P[0];
+      if (r === bh) { ch = big ? (au % 3 === 0 ? 'W' : au % 3 === 1 ? 'v' : 'w') : dx & 1 ? 'w' : 'v'; }
+      else if (au === wi) ch = r === 0 ? '.' : n < 0.42 ? (dx < 0 ? '/' : '\\') : dx < 0 ? '(' : ')';
+      else if (r === 0) ch = S < 4 ? '-' : '_';
+      else if (big && au === wi - 1) { ch = n < 0.42 ? (dx < 0 ? '/' : '\\') : ':'; col = P[1]; }
+      else { const fr = u * K * 0.5 + 0.5, rib = fr - Math.floor(fr) < (big ? 0.15 : 0.3);
+        if (big) { let ring = 0; for (let i = 0; i < G; i++) { const d = Math.hypot(dx - (i - (G - 1) / 2) * bw * 0.4, (r - gy) * ASP); if (Math.abs(d - gR) < 0.8) ring = 2; else if (d < gR && !ring) ring = 1; }
+          if (ring === 2) { ch = (dx + r) & 1 ? 'o' : 'O'; col = P[4]; } else if (ring === 1 && (dx + r) & 1) { ch = '.'; col = P[5]; } }
+        else if (S >= 4.5 && r === Math.round(bh * 0.5) && au <= 2 && au !== 1) { ch = 'O'; col = P[4]; }
+        if (!ch) { if (rib) { ch = n < 0.3 ? '.' : ':'; col = P[2]; }
+          else if (u < -0.22 && u > -0.72 && n > 0.1 && n < 0.45 && (dx + r) & 1) { ch = "'"; col = P[1]; }
+          else if (hash(dx, r) < (big ? 0.14 : 0.2)) { ch = '.'; col = P[3]; } } }
+      if (ch) put(X + dx, Y + r, ch, col); } }
+  if (big) for (let dx = -Math.round(bw) + 1; dx < bw; dx += 3) put(X + dx, Y + bh + 1, 'o', P[1]);
+}
+
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.fill(0);
+
+  // drifting fog wisps
+  for (const w of wisps) for (let q = 0; q < COLS; q++) { const v = Math.sin(q * 0.05 + t * 0.08 + w.ph) + Math.sin(q * 0.13 - t * 0.05 + w.ph * 2);
+    if (v > 1.15) put(q, w.r + Math.sin(q * 0.07 + w.ph) * 2, v > 1.6 ? '~' : '-', WISP[v > 1.6 ? 1 : 0]); }
+  const sparkle = (i0, i1) => { for (let i = i0; i < i1; i++) { const s = sparks[i]; s.x += s.vx + Math.sin(t * 0.3 + s.ph) * 0.02; s.y += s.vy;
+    if (s.y < -1) { s.y = ROWS; s.x = Math.random() * COLS; } if (s.x < 0) s.x += COLS; if (s.x >= COLS) s.x -= COLS;
+    const b = Math.sin(t * s.sp + s.ph); put(s.x, s.y, b > 0.92 ? '*' : b > 0.6 ? '+' : b > -0.2 ? '.' : "'", b > 0.92 ? SPK[2] : b > 0.6 ? SPK[s.k] : b > -0.2 ? SPK[1] : SPK[0]); } };
+  const tierDraw = k => { for (const j of jellies) { if (j.tier !== k) continue; const th = t * j.rate + j.ph;
+    j.y -= (0.012 + 0.075 * Math.max(0, Math.cos(th))) * (k === 0 ? 0.5 : k === 1 ? 0.85 : 1.1); j.x += Math.sin(t * 0.15 + j.ph) * 0.03;
+    if (j.y < -(j.S * 3 + 8)) spawn(j, false);
+    jelly(j.x, j.y, j.S, th, TIER[k][j.hue], t, j.ph); } };
+  tierDraw(0);
+  sparkle(0, 180);
+  tierDraw(1);
+  // the giant, hovering close to the viewer
+  const gth = t * 0.85 + giant.ph, gx = COLS * 0.67 + Math.sin(t * 0.07) * 4, gy0 = ROWS * 0.11 + Math.sin(t * 0.11) * 2.5 - Math.sin(gth - 0.9) * 1.3;
+  jelly(gx, gy0, giant.S, gth, GP, t, giant.ph);
+  tierDraw(2);
+  sparkle(180, sparks.length);
+
+  // under-glow: fog blobs and a soft halo for each mid/near bell, then characters bucketed by colour
+  ctx.clearRect(0, 0, W, H);
+  for (const f of fog) { const R = f.r * W, x = (f.x + 0.08 * Math.sin(t * 0.03 + f.ph)) * W, y = (f.y + 0.06 * Math.sin(t * 0.045 + f.ph * 2)) * H;
+    ctx.globalAlpha = 0.12 + 0.05 * Math.sin(t * 0.2 + f.ph); ctx.drawImage(glowSpr[f.h === 1 ? 3 : f.h], x - R, y - R, R * 2, R * 2); }
+  for (const j of jellies) { if (j.tier === 0) continue; const R = j.S * CW * (j.tier === 2 ? 2.6 : 3), p = 0.5 + 0.5 * Math.sin(t * j.rate + j.ph);
+    ctx.globalAlpha = (j.tier === 2 ? 0.55 : 0.4) + 0.3 * p; ctx.drawImage(glowSpr[j.hue], j.x * CW - R, (j.y + j.S * 0.3) * CH - R, R * 2, R * 2); }
+  { const R = giant.S * CW * 2.3, p = 0.5 + 0.5 * Math.sin(gth); ctx.globalAlpha = 0.55 + 0.35 * p; ctx.drawImage(glowSpr[3], gx * CW - R, (gy0 + giant.S * 0.3) * CH - R, R * 2, R * 2);
+    ctx.globalAlpha = 0.35 + 0.3 * p; ctx.drawImage(glowSpr[1], gx * CW - R * 0.5, (gy0 + giant.S * 0.28) * CH - R * 0.4, R, R * 0.8); }
+  ctx.globalAlpha = 1;
+  cnt.fill(0); const n = chb.length;
+  for (let i = 0; i < n; i++) if (chb[i]) cnt[cob[i] + 1]++;
+  for (let p = 0; p < PAL.length; p++) cnt[p + 1] += cnt[p];
+  for (let i = 0; i < n; i++) if (chb[i]) order[cnt[cob[i]]++] = i;
+  for (let p = 0, k = 0; p < PAL.length; p++) { const end = cnt[p]; if (end === k) continue; ctx.fillStyle = PAL[p];
+    for (; k < end; k++) { const i = order[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

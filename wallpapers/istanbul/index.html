@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>İstanbul Gün Batımı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #170f33; }
+  body { background: linear-gradient(180deg, #1a1040 0%, #3c1c5c 14%, #7c2c6c 28%, #c4466a 40%, #f07c50 50%, #ffc266 57.6%, #e8905a 58.4%, #a8486c 66%, #55296a 78%, #221446 90%, #120b2c 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(7px) brightness(1.7) saturate(1.4); mix-blend-mode: screen; opacity: .8; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Istanbul at sunset seen from the Bosphorus, in ASCII: the sun sinks behind the domes and minarets of
+// the historic peninsula, Galata Tower glows on its hill, the Maiden's Tower sits on its islet with a
+// waving flag, ferries cross trailing foam and smoke, the suspension bridge lights up in shifting
+// colours, city windows switch on, gulls wheel overhead and the water shimmers gold.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const bg = document.createElement('canvas'), bgx = bg.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, sbg, hz, wins, gulls, sunQ, sunR, br, mt;
+
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const CLOUD = [P(150, 90, 170, .45), P(226, 100, 140, .55), P(255, 140, 100, .7), P(255, 206, 130, .85)], STAR = P(240, 225, 255, .6);
+const SUN = [P(255, 252, 230), P(255, 236, 160), P(255, 196, 100), P(255, 150, 80)];
+const FAR = [P(196, 110, 140, .9), P(150, 80, 126, .9)], FARL = P(255, 210, 150, .8);
+const SIL = P(92, 50, 96), SIL2 = P(64, 34, 76), RIM = P(255, 170, 100), RIMD = P(200, 100, 100), DOME = P(120, 66, 112);
+const WIN = [P(255, 196, 100), P(255, 232, 160), P(255, 150, 80), P(170, 220, 255)];
+const STONE = [P(255, 214, 150), P(226, 160, 110), P(160, 100, 96)], ROOF = [P(200, 96, 80), P(130, 60, 70)];
+const WAT = [P(255, 214, 140, .8), P(255, 160, 110, .75), P(226, 110, 130, .7), P(150, 86, 160, .7), P(96, 70, 150, .7), P(60, 52, 120, .75)];
+const GOLD = [P(255, 170, 80, .8), P(255, 206, 110, .9), P(255, 232, 160), P(255, 252, 228)];
+const REFL = P(60, 30, 76, .85), FOAM = [P(255, 240, 225), P(240, 200, 210, .8), P(200, 160, 200, .6)];
+const HULL = [P(250, 244, 232), P(210, 196, 200), P(40, 30, 60), P(214, 60, 60)], SMOKE = [P(250, 220, 225, .9), P(230, 180, 205, .7), P(200, 150, 200, .5)];
+const GULL = [P(255, 248, 236), P(60, 30, 60)], FLAG = [P(240, 40, 50), P(255, 250, 245)], ROCK = [P(110, 80, 110), P(70, 46, 80)];
+const BRL = [P(255, 90, 160), P(190, 110, 255), P(90, 170, 255), P(255, 210, 110)], CAR = [P(255, 250, 220), P(255, 70, 60)], BEACON = P(255, 80, 60);
+const BK = PAL.map(() => []);
+// solid colour classes painted under static cells: 1 far hills, 2 silhouette, 3 lit stone, 4 rock, 5 dome
+const SOLID = [null, [142, 72, 116, 235], [44, 22, 58, 255], [150, 96, 84, 255], [48, 30, 60, 255], [84, 44, 92, 255]];
+
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const S = (q, r, ch, col, k = 2) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; sch[i] = ch; sco[i] = col; sbg[i] = k; };
+const win = (q, r, ch, k) => { if (q >= 0 && q < COLS && r >= 0) wins.push({ i: r * COLS + q, ch, k, th: rnd(), ph: rnd() * 6.3 }); };
+
+function dome(cx, base, R, fin) {
+  const Ry = Math.max(2, Math.round(R / ASP * 1.3));
+  for (let y = 0; y <= Ry; y++) {
+    const w = y === Ry ? Math.max(1, Math.round(R * 0.22)) : Math.round(R * Math.pow(1 - Math.pow(y / Ry, 2.2), 0.5));
+    for (let x = -w; x <= w; x++) {
+      const e = Math.abs(x) === w, top = y === Ry;
+      S(cx + x, base - y, top ? '_' : e ? (x < 0 ? '(' : ')') : (y % 2 ? '=' : hash(x, y) < 0.5 ? ':' : '-'), top || e ? RIM : (y % 2 ? DOME : SIL), top ? 0 : 5);
+    }
+    if (y === Ry) for (let x = -w; x <= w; x++) S(cx + x, base - y, '_', RIM, 0);
+  }
+  if (fin) { S(cx, base - Ry - 1, '|', RIM, 0); S(cx, base - Ry - 2, '*', WIN[1], 0); }
+  return Ry;
+}
+function minaret(cx, base, h) {
+  for (let y = 0; y <= h; y++) {
+    const r = base - y, bal = y === Math.round(h * 0.48) || y === Math.round(h * 0.7) || (h > 20 && y === Math.round(h * 0.28));
+    if (y >= h - 1) S(cx, r, y === h ? '\'' : 'A', RIM, 0);
+    else if (bal) { S(cx - 1, r, '<', RIM, 0); S(cx, r, '#', RIM); S(cx + 1, r, '>', RIM, 0); }
+    else S(cx, r, '|', y > h - 5 ? RIMD : SIL);
+  }
+}
+function mosque(cx, base, R, hB, mins) {
+  const wB = R + 4, top = base - hB;
+  for (let r = top; r <= base; r++) for (let x = -wB; x <= wB; x++) S(cx + x, r, r === top ? '=' : x % 4 === 0 ? '|' : ':', r === top ? RIMD : SIL);
+  for (let x = -wB + 2; x <= wB - 2; x += 4) win(cx + x, top + 2, 'n', 0);
+  for (let x = -wB + 1; x <= wB - 1; x += 3) { S(cx + x, top - 1, 'n', RIM, 0); }
+  const sr = Math.round(R * 0.5);
+  dome(cx - Math.round(R * 0.98), top - 1, sr, false); dome(cx + Math.round(R * 0.98), top - 1, sr, false);
+  const dr = Math.round(R * 0.72);
+  for (let y = 1; y <= 2; y++) for (let x = -dr; x <= dr; x++) S(cx + x, top - y, x % 2 ? '|' : ':', x % 2 ? SIL : DOME, 5);
+  for (let x = -dr + 1; x <= dr - 1; x += 2) win(cx + x, top - 2, ':', 1);
+  dome(cx, top - 3, dr, true);
+  for (const [dx, h] of mins) minaret(cx + dx, base, h);
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); sbg = new Uint8Array(N);
+  hz = Math.round(ROWS * 0.58); seed = 99; wins = [];
+  const C = COLS;
+  sunQ = Math.round(C * 0.585); sunR = hz - 19;
+  // far shore hills with a sprinkle of lights
+  for (let q = 0; q < C; q++) {
+    const h = Math.round(2.6 + Math.sin(q * 0.035 + 1) * 1.5 + Math.sin(q * 0.11) * 0.8 + Math.sin(q * 0.31) * 0.4);
+    for (let y = 0; y <= h; y++) S(q, hz - 1 - y, y === h ? (hash(q, 3) < 0.3 ? '^' : '_') : hash(q, y) < 0.5 ? ':' : '.', y === h ? FAR[0] : FAR[1], 1);
+    if (hash(q, 9) < 0.16) win(q, hz - 1 - Math.floor(hash(q, 5) * h), '.', 0);
+  }
+  // ground profile: Galata hill on the left, the historic peninsula in the middle, the bridge shores on the right
+  const gnd = new Int16Array(C);
+  for (let q = 0; q < C; q++) {
+    const f = q / C; let h = 0;
+    const a = Math.abs(f - 0.13) / 0.17; if (a < 1) h = Math.max(h, 9.5 * Math.pow(Math.cos(a * 1.5708), 0.9));
+    const b = Math.abs(f - 0.57) / 0.25; if (b < 1) h = Math.max(h, 5.5 * Math.pow(Math.cos(b * 1.5708), 0.6));
+    const d = Math.abs(f - 0.82) / 0.04; if (d < 1) h = Math.max(h, 3.5 * Math.cos(d * 1.5708));
+    if (f > 0.975) h = Math.max(h, (f - 0.975) * 160);
+    gnd[q] = h > 0.4 ? Math.round(h) : -1;
+  }
+  // houses stacked on the hills
+  for (let q = 0; q < C;) {
+    const w = 3 + Math.floor(rnd() * 4);
+    if (gnd[q] < 0) { q++; continue; }
+    const hh = q < C * 0.3 ? 2 + Math.floor(rnd() * 3.2) : 1 + Math.floor(rnd() * 2.2), gr = gnd[Math.min(C - 1, q + (w >> 1))], top = hz - 1 - gr - hh, roof = rnd() < 0.4;
+    for (let x = 0; x < w && q + x < C; x++) {
+      if (gnd[q + x] < 0) continue;
+      for (let r = top; r < hz; r++) S(q + x, r, r === top ? (roof ? (x === 0 ? '/' : x === w - 1 ? '\\' : '^') : '_') : x === 0 || x === w - 1 ? '|' : ':', r === top ? RIM : r < top + hh ? SIL : SIL2);
+      for (let r = top + 1; r < hz - 1; r += 2) if (x > 0 && x < w - 1 && rnd() < 0.5) win(q + x, r, rnd() < 0.5 ? 'o' : '.', rnd() < 0.8 ? 0 : rnd() < 0.5 ? 2 : 3);
+    }
+    q += w;
+  }
+  // Galata bridge across the Golden Horn gap
+  for (let q = Math.round(C * 0.29); q <= Math.round(C * 0.335); q++) { S(q, hz - 1, q % 4 === 0 ? 'n' : '=', SIL, 2); S(q, hz - 2, '_', RIMD, 0); if (q % 3 === 0) win(q, hz - 2, '.', 1); }
+  // the three great mosques of the skyline
+  const m1 = Math.round(C * 0.415), m2 = Math.round(C * 0.585), m3 = Math.round(C * 0.728);
+  mosque(m1, hz - 1 - gnd[m1], 15, 4, [[-24, 23], [24, 23], [-19, 31], [19, 31]]);
+  mosque(m3, hz - 1 - gnd[m3], 12, 3, [[-20, 19], [20, 19], [-16, 25], [16, 25], [-12, 21], [12, 21]]);
+  mosque(m2, hz - 1 - gnd[m2], 9, 5, [[-16, 17], [16, 17], [-12, 15], [12, 15]]);
+  for (const s of [-1, 1]) for (let y = 0; y < 5; y++) for (let x = 0; x < 3; x++) S(m2 + s * (11 + x), hz - 2 - gnd[m2] - y, y === 4 ? '_' : '#', y === 4 ? RIMD : SIL2);
+  // Galata Tower, floodlit
+  const gq = Math.round(C * 0.135), gb = hz - 1 - gnd[gq];
+  for (let y = 0; y < 14; y++) for (let x = -3; x <= 3; x++) S(gq + x, gb - y, x === -3 ? '[' : x === 3 ? ']' : y % 3 === 2 ? '=' : '#', STONE[x < -1 ? 2 : x > 1 ? 0 : 1], 3);
+  for (let y = 3; y < 13; y += 3) { win(gq - 1, gb - y, 'n', 1); win(gq + 1, gb - y, 'n', 1); }
+  for (let x = -5; x <= 5; x++) { S(gq + x, gb - 14, '=', STONE[0], 3); S(gq + x, gb - 15, Math.abs(x) === 5 ? '|' : 'T', STONE[1], 0); }
+  for (let y = 15; y < 18; y++) for (let x = -3; x <= 3; x++) S(gq + x, gb - y, x === -3 ? '[' : x === 3 ? ']' : '#', STONE[1], 3);
+  for (let x = -2; x <= 2; x += 2) win(gq + x, gb - 16, 'A', 1);
+  for (let x = -4; x <= 4; x++) S(gq + x, gb - 18, '=', STONE[0], 3);
+  for (let y = 0; y < 5; y++) { const w = 4 - y; for (let x = -w; x <= w; x++) S(gq + x, gb - 19 - y, x === -w ? '/' : x === w ? '\\' : w === 0 ? 'A' : '%', ROOF[x > 0 ? 0 : 1], w ? 5 : 0); }
+  S(gq, gb - 24, '|', RIM, 0); S(gq, gb - 25, '*', WIN[1], 0);
+  // suspension bridge on the right
+  const t1 = Math.round(C * 0.86), t2 = Math.round(C * 0.965), deck = hz - 4, th = 13, a0 = Math.round(C * 0.815);
+  br = { t1, t2, deck, th, a0, pts: [] };
+  for (let q = a0; q < C; q++) { S(q, deck, '=', SIL, 2); if (q % 6 === 0 && q > a0 + 3) for (let r = deck + 1; r < hz; r++) if (sch[r * C + q] === undefined || sbg[r * C + q] === 1) S(q, r, '|', SIL, 2); }
+  for (const tq of [t1, t2]) for (let y = -3; y <= th; y++) { S(tq, deck - y, y === th ? 'A' : 'H', y > th - 2 ? RIM : SIL, y === th ? 0 : 2); if (y === th - 3 || y === 4) { S(tq - 1, deck - y, '=', RIMD, 0); S(tq + 1, deck - y, '=', RIMD, 0); } }
+  for (let q = a0; q < C; q++) {
+    let y;
+    if (q < t1) y = (q - a0) / (t1 - a0) * (th - 1); else if (q <= t2) { const u = (q - t1) / (t2 - t1) * 2 - 1; y = 1.5 + (th - 2.5) * u * u; } else y = (th - 1) * (1 - (q - t2) / (C * 1.04 - t2));
+    const r = deck - Math.round(y), prev = br.pts.length ? br.pts[br.pts.length - 1].r : r;
+    br.pts.push({ q, r, ch: r < prev ? '/' : r > prev ? '\\' : '_' });
+    if (q % 2 === 0 && q !== t1 && q !== t2) for (let rr = r + 1; rr < deck; rr++) S(q, rr, ':', SIL, 0);
+  }
+  // Maiden's Tower on its islet
+  const mq = Math.round(C * 0.285), mb = hz + Math.round((ROWS - hz) * 0.36);
+  mt = { q: mq, b: mb };
+  for (let x = -15; x <= 15; x++) { const hgt = Math.abs(x) > 12 ? 1 : 2; for (let y = 0; y < hgt; y++) S(mq + x, mb - y, hash(x, y) < 0.4 ? '%' : hash(x, y) < 0.7 ? '&' : '#', ROCK[y ? 0 : 1], 4); }
+  for (let y = 2; y < 6; y++) for (let x = -10; x <= 6; x++) S(mq + x, mb - y, y === 5 ? '=' : x === -10 || x === 6 ? '|' : ':', y === 5 ? ROOF[0] : STONE[x < -4 ? 2 : 1], 3);
+  for (let x = -8; x <= 4; x += 3) win(mq + x, mb - 3, 'n', 1);
+  for (let y = 6; y < 8; y++) for (let x = -9 + (y - 5) * 2; x <= 5 - (y - 5) * 2; x++) S(mq + x, mb - y, '^', ROOF[y === 6 ? 1 : 0], 5);
+  for (let y = 2; y < 13; y++) for (let x = 1; x <= 7; x++) S(mq + x, mb - y, x === 1 ? '[' : x === 7 ? ']' : y % 3 === 0 ? '=' : '#', STONE[x < 3 ? 2 : x > 5 ? 0 : 1], 3);
+  for (let y = 4; y < 12; y += 3) win(mq + 4, mb - y, 'n', 1);
+  for (let x = -1; x <= 9; x++) { S(mq + x, mb - 13, '=', STONE[0], 3); S(mq + x, mb - 14, x === -1 || x === 9 ? '|' : 'T', STONE[1], 0); }
+  for (let y = 14; y < 17; y++) for (let x = 2; x <= 6; x++) S(mq + x, mb - y, x === 2 ? '[' : x === 6 ? ']' : '#', STONE[1], 3);
+  win(mq + 4, mb - 15, 'O', 1);
+  for (let y = 0; y < 3; y++) { const w = 3 - y; for (let x = -w; x <= w; x++) S(mq + 4 + x, mb - 17 - y, w === 0 ? 'A' : x === -w ? '(' : x === w ? ')' : '=', ROOF[x > 0 ? 0 : 1], w ? 5 : 0); }
+  for (let y = 20; y < 25; y++) S(mq + 4, mb - y, '|', STONE[1], 0);
+
+  bg.width = COLS; bg.height = ROWS;
+  const im = bgx.createImageData(COLS, ROWS);
+  for (let i = 0; i < N; i++) { const s = SOLID[sbg[i]]; if (!s) continue; im.data[i * 4] = s[0]; im.data[i * 4 + 1] = s[1]; im.data[i * 4 + 2] = s[2]; im.data[i * 4 + 3] = s[3]; }
+  bgx.putImageData(im, 0, 0);
+
+  gulls = Array.from({ length: 16 }, (_, k) => ({ cx: rnd() * C, cy: ROWS * (0.12 + rnd() * 0.62), rx: 8 + rnd() * 26, ry: 2 + rnd() * 6, w: (0.25 + rnd() * 0.4) * (rnd() < 0.5 ? 1 : -1), ph: rnd() * 6.3, big: k < 6, drift: (rnd() - 0.5) * 1.6 }));
+}
+
+const FERRY = [
+  "                      __          ",
+  "               ______|##|__       ",
+  "         _____|_o_o_o|##|_o|_____      ",
+  "    ____/_o__o__o__o__o__o__o__o_\\_______",
+  "   |  [] [] [] [] [] [] [] [] [] [] []   \\____",
+  "   |==========================================/",
+  "    \\_______________________________________/"];
+const FERRY2 = ["    _|_   ", " __/ooo\\__", " \\_______/"];
+const flip = s => s.split('').reverse().map(ch => ch === '/' ? '\\' : ch === '\\' ? '/' : ch === '[' ? ']' : ch === ']' ? '[' : ch).join('');
+const FERRYL = FERRY.map(flip), FERRY2L = FERRY2.map(flip);
+const rects = new Float32Array(40); let rectN = 0;
+function ferry(spr, x, base, dir, big, t) {
+  const w = spr[spr.length - 1].length, x0 = Math.round(x), n = spr.length;
+  // wake: a spreading foam trail behind the stern and a bow wave
+  const stern = dir > 0 ? x0 + 3 : x0 + w - 3, len = big ? 95 : 30, dk = big ? 2 : 1;
+  for (let d = 0; d < len; d++) {
+    const q = stern - dir * d, sp = (big ? 0.9 : 0.3) + d * (big ? 0.07 : 0.04), k = d / len;
+    for (let y = -Math.ceil(sp); y <= Math.ceil(sp) + 0; y++) {
+      const e = Math.abs(y) / (sp + 0.6), n2 = hash(q + Math.floor(t * 5), y + 7);
+      if (e <= 1 && n2 > k * 0.85 + (e < 0.6 ? 0.2 : -0.1)) put(q, base + y + (big ? 1 : 0), d < 8 ? (n2 > 0.6 ? "#" : "%") : e > 0.6 ? "~" : n2 > 0.7 ? "=" : "o", FOAM[k < 0.4 ? 0 : k < 0.7 ? 1 : 2]);
+    }
+  }
+  for (let j = 0; j < n; j++) {
+    const row = spr[j], r = base - (n - 1 - j); let a = -1, b = -1;
+    for (let k = 0; k < row.length; k++) {
+      const ch = row[k]; if (ch === ' ') continue; if (a < 0) a = k; b = k;
+      const lit = ch === 'o' || ch === '[' || ch === ']' || ch === '#';
+      put(x0 + k, r, ch, lit ? WIN[ch === '#' ? 0 : 1] : j >= n - dk ? (ch === "=" ? HULL[3] : HULL[1]) : HULL[0]);
+    }
+    if (a >= 0 && j > 0) { rects[rectN * 4] = (x0 + a) * CW; rects[rectN * 4 + 1] = r * CH; rects[rectN * 4 + 2] = (b - a + 1) * CW; rects[rectN * 4 + 3] = j >= n - dk ? 1 : 0; rectN++; }
+  }
+  for (let q = 0; q < 4; q++) put(dir > 0 ? x0 + w + q : x0 - 1 - q, base + (big ? 1 : 0), q < 2 ? '=' : '~', FOAM[0]);
+  // funnel smoke drifting back
+  const fq = x0 + spr[0].search(/\S/) + (big ? 0.5 : 0);
+  for (let k = 0; k < (big ? 10 : 5); k++) {
+    const age = (t * 0.35 + k / (big ? 10 : 5)) % 1, q = Math.round(fq - dir * age * (big ? 26 : 12) + Math.sin(age * 9 + k) * 1.2), r = Math.round(base - n - age * (big ? 7 : 3.5));
+    put(q, r, age < 0.3 ? 'o' : age < 0.65 ? '*' : '.', SMOKE[age < 0.3 ? 0 : age < 0.65 ? 1 : 2]);
+    if (big && age < 0.6) put(q + 1, r, age < 0.3 ? 'O' : 'o', SMOKE[age < 0.3 ? 0 : 1]);
+  }
+}
+
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0;   // optional time offset (?t=seconds) for previewing
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000 + 50 + T0, C = COLS;
+  for (let i = 0; i < N; i++) chb[i] = sch[i];
+  cob.set(sco);
+
+  // sky: long clouds lit from below, first stars near the top
+  for (let r = 2; r < hz; r++) {
+    const f = r / hz;
+    for (let q = 0; q < C; q++) {
+      const i = r * C + q; if (chb[i] !== undefined) continue;
+      const n = Math.sin(q * 0.026 + t * 0.018 + Math.sin(r * 0.31 + q * 0.004) * 1.8) + Math.sin(q * 0.012 - t * 0.011 + r * 0.6) * 0.9 + Math.sin(q * 0.085 + r * 1.2 + t * 0.03) * 0.25;
+      const th = 1.12 - Math.sin(f * 3.1) * 0.22;
+      if (n > th) { const k = n - th; chb[i] = k > 0.42 ? '=' : k > 0.2 ? '~' : '-'; cob[i] = CLOUD[Math.min(3, Math.floor(f * 3.4 + k * 1.3))]; }
+      else if (f < 0.4 && hash(q, r) > 0.991 + f * 0.02) { chb[i] = hash(q + Math.floor(t * 1.5), r) < 0.5 ? '.' : '+'; cob[i] = STAR; }
+    }
+  }
+  // the sun, sinking behind the domes
+  const SR = 15;
+  for (let y = -10; y <= 10; y++) for (let x = -SR; x <= SR; x++) {
+    const d = Math.hypot(x, y * ASP) / SR, i = (sunR + y) * C + sunQ + x;
+    if (d < 1 && sunQ + x >= 0 && sunQ + x < C && chb[i] === undefined) { chb[i] = d < 0.6 ? '@' : d < 0.85 ? '#' : '*'; cob[i] = SUN[d < 0.45 ? 0 : d < 0.7 ? 1 : d < 0.9 ? 2 : 3]; }
+  }
+  // city windows switching on in waves
+  const level = 0.3 + 0.7 * (0.5 - 0.5 * Math.cos(t * 0.07));
+  for (const w of wins) if (w.th < level && Math.sin(t * 0.9 + w.ph) > -0.93) { chb[w.i] = w.ch; cob[w.i] = WIN[w.k === 0 && Math.sin(t * 3 + w.ph) > 0.8 ? 1 : w.k]; }
+  // bridge: cable lights chase across in shifting colours, cars cross the deck
+  const on = (t * 9) % (br.pts.length * 2.2);
+  for (let k = 0; k < br.pts.length; k++) { const p = br.pts[k], lit = k < on;
+    put(p.q, p.r, lit && k % 2 === 0 ? '*' : p.ch, lit ? BRL[Math.floor(((k * 0.03 + t * 0.12) % 1) * 3) % 3 + (k % 2 ? 0 : 0)] : RIMD); }
+  for (let k = 0; k < 12; k++) { const q = br.a0 + ((t * (k % 2 ? 3 : -2.4) + k * 9.7) % (C - br.a0) + (C - br.a0)) % (C - br.a0); put(Math.floor(q), br.deck, k % 2 ? '.' : ',', CAR[k % 2]); }
+  put(br.t1, br.deck - br.th, '*', Math.sin(t * 3) > 0 ? BEACON : RIMD); put(br.t2, br.deck - br.th, '*', Math.sin(t * 3 + 1) > 0 ? BEACON : RIMD);
+
+  // water: perspective ripples, a golden sun path, sparkles, and the skyline mirrored in dark streaks
+  const WR = ROWS - hz, tick = Math.floor(t * 6);
+  for (let r = hz; r < ROWS; r++) {
+    const d = r - hz, f = d / WR, kx = 0.55 - 0.42 * Math.sqrt(f), pathW = 5 + f * C * 0.2, mr = hz - 1 - Math.round(d * 1.7);
+    for (let q = 0; q < C; q++) {
+      const i = r * C + q; if (chb[i] !== undefined) continue;
+      const n = Math.sin(q * kx + t * (1.6 - f) + r * 2.1) * 0.6 + Math.sin(q * 0.06 + r * 0.9 - t * 0.5) * 0.5 + Math.sin(q * 0.19 - r * 0.4 + t * 0.8) * 0.3;
+      const dx = (q - sunQ + Math.sin(r * 1.3 + t * 1.5) * (1 + f * 5)) / pathW, pth = Math.exp(-dx * dx * 2.2), h = hash(q + tick * 13, r);
+      if (mr >= 0 && d < 16) { const mi = mr * C + q + Math.round(Math.sin(r * 1.9 + t * 1.4) * (0.6 + d * 0.12));
+        if (sbg[mi] > 1 && h > d * 0.05) { const lit = d < 9 && chb[mi] !== sch[mi] && h > 0.35; chb[i] = lit ? ':' : n > 0.2 ? '=' : '-'; cob[i] = lit ? GOLD[1] : REFL; continue; } }
+      if (pth > 0.12 && n + pth * 1.4 > 0.75 + h * 0.5) { chb[i] = h > 0.93 ? '*' : n > 0.55 ? '=' : n > 0.1 ? '~' : '-'; cob[i] = GOLD[Math.min(3, Math.floor(pth * 2.6 + (h > 0.86 ? 1.4 : 0) + n * 0.6))]; }
+      else if (n > 0.38 - f * 0.3) { chb[i] = n > 0.95 ? '=' : n > 0.62 ? '~' : '-'; cob[i] = WAT[Math.min(5, Math.max(0, Math.floor(f * 5.6 + 0.6 - (n > 0.95 ? 1 : 0))))]; }
+      else if (h > 0.9975) { chb[i] = '*'; cob[i] = GOLD[3]; }
+      else if (n < -0.95 && f > 0.15) { chb[i] = '_'; cob[i] = WAT[Math.min(5, Math.floor(f * 5.6 + 1.6))]; }
+    }
+  }
+  // Maiden's Tower: waving flag, blinking beacon, foam on the rocks
+  for (let k = 0; k < 6; k++) for (let y = 0; y < 2; y++) put(mt.q + 5 + k, mt.b - 24 + y + Math.round(Math.sin(t * 4 - k * 0.9) * 0.6), k === 2 && y === 0 ? 'C' : k === 3 && y === 0 ? '*' : '~', k > 1 && k < 4 && y === 0 ? FLAG[1] : FLAG[0]);
+  put(mt.q + 4, mt.b - 20, Math.sin(t * 2.5) > 0.2 ? '@' : 'o', Math.sin(t * 2.5) > 0.2 ? BEACON : ROOF[0]);
+  for (let x = -17; x <= 17; x++) if (hash(x + Math.floor(t * 3), 1) < 0.6) put(mt.q + x, mt.b + 1, hash(x, tick) < 0.5 ? '~' : '=', FOAM[Math.abs(x) > 13 ? 1 : 0]);
+  for (let d = 2; d < 9; d++) for (let x = -9; x <= 8; x++) if (hash(x + tick, d) < 0.5 - d * 0.045) put(mt.q + x + Math.round(Math.sin(d * 2 + t * 2)), mt.b + d, x > 0 && x < 8 && d < 7 ? ':' : '=', x > 0 && x < 8 && d < 7 ? GOLD[1] : REFL);
+
+  // ferries
+  const span = C + 130, fx2 = span - ((t * 1.1) % span) - 40, fx1 = ((t * 2.3 + 60) % span) - 50;
+  rectN = 0; ferry(FERRY2L, fx2, hz + 3, -1, false, t);
+  ctx.clearRect(0, 0, W, H);
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(bg, 0, 0, COLS * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  ferry(FERRY, fx1, hz + Math.round(WR * 0.66), 1, true, t);
+  for (let k = 0; k < rectN; k++) { ctx.fillStyle = rects[k * 4 + 3] ? "#2a1c44" : "#8f7c94"; ctx.fillRect(rects[k * 4], rects[k * 4 + 1], rects[k * 4 + 2], CH); }
+
+  // gulls wheeling
+  for (const s of gulls) {
+    const a = t * s.w + s.ph, q = Math.round(((s.cx + t * s.drift + Math.cos(a) * s.rx) % (C + 20) + C + 20) % (C + 20) - 10), r = Math.round(s.cy + Math.sin(a) * s.ry + Math.sin(t * 0.21 + s.ph) * 3);
+    const glide = Math.sin(t * 0.5 + s.ph * 2) > 0.3, fl = glide ? 0 : Math.sin(t * 9 + s.ph), col = GULL[!s.big && r < hz - 12 ? 1 : 0];
+    if (s.big) { const sp = fl > 0.35 ? "\\.v./" : fl > -0.35 ? "--v--" : ",/^\\,"; for (let k = 0; k < 5; k++) put(q - 2 + k, r, sp[k], col); }
+    else { put(q, r, fl > 0.35 ? 'v' : fl > -0.35 ? '-' : '^', col); put(q - 1, r, fl > 0.35 ? '\\' : fl > -0.35 ? '-' : '/', col); put(q + 1, r, fl > 0.35 ? '/' : fl > -0.35 ? '-' : '\\', col); }
+  }
+
+  // sun bloom and sun-path sheen under the characters
+  let gr = ctx.createRadialGradient(sunQ * CW, sunR * CH, 20, sunQ * CW, sunR * CH, W * 0.4);
+  gr.addColorStop(0, 'rgba(255,220,140,.42)'); gr.addColorStop(0.3, 'rgba(255,150,90,.16)'); gr.addColorStop(1, 'rgba(255,120,90,0)');
+  ctx.globalCompositeOperation = 'destination-over'; ctx.fillStyle = gr; ctx.fillRect(0, 0, W, hz * CH);
+  ctx.save(); ctx.translate(sunQ * CW, hz * CH); ctx.scale(1, 2.6); gr = ctx.createRadialGradient(0, 0, 0, 0, 0, W * 0.16);
+  gr.addColorStop(0, "rgba(255,214,130,.38)"); gr.addColorStop(1, "rgba(255,170,110,0)"); ctx.fillStyle = gr; ctx.fillRect(-W * 0.16, 0, W * 0.32, W * 0.16); ctx.restore();
+  ctx.globalCompositeOperation = 'source-over';
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) {
+    const b = BK[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); }
+  }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

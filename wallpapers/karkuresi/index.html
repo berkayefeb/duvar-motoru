@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kar Küresi</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0608; }
+  body { background: radial-gradient(ellipse 80% 70% at 50% 40%, #2a1420 0%, #1a0e1c 40%, #0e0810 75%, #080508 100%); }
+  #glow { filter: blur(7px) brightness(1.75) saturate(1.45); mix-blend-mode: screen; opacity: .85; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// A big glass snow globe on a wooden table, in ASCII. Inside: a snowy hill village - a stone church with a
+// spire, clock and stained-glass windows, three cottages with glowing windows, icicles and smoking chimneys,
+// a tall decorated tree with gifts, street lamps and a snowman - ringed by a model railway on which a steam
+// train circles smoothly (it shrinks and passes behind the village on the far side of the loop).
+// The glass is painted as a real sphere: dark thick rim, fresnel edge light, a curved window reflection,
+// a hot spot, bounce light and refracted fairy lights along the edge. Dense snow drifts in a slow swirl and
+// every so often whirls up as if the globe had been shaken. Ornate brass base with a turning music-box key.
+// Scenery lives on two character grids (behind / in front of the far track); train, smoke and snow are drawn
+// at fractional pixel positions so nothing steps from cell to cell.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const mk = () => { const cv = document.createElement('canvas'); return [cv, cv.getContext('2d')]; };
+const [under, uctx] = mk(), [vm, vctx] = mk(), [over, octx] = mk();   // soft light layer, solid village masses, glass sheen
+let W, H, DPR, COLS, ROWS, N, S, chb, cob, sA, cA, sB, cB, dA, dcA, dB, dcB, order, cnt;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1), a0 = a[3] === undefined ? 1 : a[3], b0 = b[3] === undefined ? 1 : b[3];
+  return P(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, +(a0 + (b0 - a0) * k).toFixed(2)); });
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const putE = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (chb[i]) return; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') put(q + i, r, s[i], col); };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const sstep = (a, b, v) => { v = clamp((v - a) / (b - a), 0, 1); return v * v * (3 - 2 * v); };
+const R = Math.round, rnd = Math.random;
+function glow(x, y, r, rgb, a) { const gr = uctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); uctx.fillStyle = gr; uctx.fillRect(x - r, y - r, r * 2, r * 2); }
+const vrect = (q, r, w, h, col) => { vctx.fillStyle = col; vctx.fillRect(q * CW, r * CH, w * CW, h * CH); };
+let gq, gr, GR, RX, cxp, cyp, RP, gmask, baseTop, tableTop, bokeh, tree, wins, sgl, chim, track, cand, refl, keyQ, keyR, shakeAt = 14, shakeT = -99, shakeDir = 1;
+
+const BOK = [[255, 190, 90], [255, 120, 80], [255, 220, 150], [120, 200, 255], [255, 130, 200], [150, 255, 170]];
+const BOKP = BOK.map(k => [P(k[0], k[1], k[2], .16), P(k[0], k[1], k[2], .32), P(k[0], k[1], k[2], .6)]);
+const GLASS = ramp([70, 100, 150, .5], [225, 240, 255, 1], 5), TINT = P(120, 160, 230, .55), FARH = [P(60, 84, 150), P(96, 124, 190)];
+const SNOW = ramp([70, 96, 156], [244, 249, 255], 6), SNT = [P(60, 86, 150), P(104, 134, 196), P(170, 196, 240), P(244, 249, 255)], FLK = [P(175, 200, 240, .85), P(220, 234, 252, .95), P(255, 255, 255, 1)];
+const ICE = P(190, 228, 255), PINE = ramp([14, 70, 46], [50, 170, 92], 4), FPINE = [P(22, 60, 70), P(34, 84, 86)], TRUNK = P(120, 80, 50);
+const LCOL = [[255, 70, 60], [255, 210, 70], [90, 200, 255], [255, 110, 220]].map(k => [P(k[0] * .45, k[1] * .45, k[2] * .45), P(k[0], k[1], k[2]), P((k[0] + 255) / 2, (k[1] + 255) / 2, (k[2] + 255) / 2)]);
+const STARC = [P(255, 215, 90), P(255, 248, 180)], GOLD = P(255, 210, 90), GOLDD = P(190, 140, 50);
+const WIN = [P(255, 176, 70), P(255, 208, 110), P(255, 236, 170)], BRICK = P(186, 92, 70), DOORC = P(150, 96, 56), IRON = P(86, 90, 120);
+const SG = [[255, 90, 90], [90, 180, 255], [255, 214, 90], [120, 232, 150], [232, 130, 255]].map(k => [P(k[0] * .7, k[1] * .7, k[2] * .7), P(k[0], k[1], k[2])]);
+const ST = [   // cottage styles: wall glyph colours, solid fill colours, roof colours
+  { wall: ramp([236, 214, 176], [255, 240, 210], 2), beam: P(124, 74, 44), wbg: '#6e5236', roof: [P(196, 62, 60), P(244, 104, 92)], rbg: '#5c181c', timber: 1 },
+  { wall: ramp([104, 134, 190], [176, 204, 244], 2), beam: P(210, 226, 250), wbg: '#27375e', roof: [P(150, 84, 170), P(206, 132, 226)], rbg: '#3e1f4c' },
+  { wall: ramp([214, 170, 96], [250, 218, 150], 2), beam: P(255, 236, 190), wbg: '#6a4a1c', roof: [P(50, 130, 150), P(96, 190, 204)], rbg: '#12404c' }];
+const STONE = ramp([112, 116, 150], [196, 202, 232], 3), SLATE = [P(70, 96, 160), P(116, 146, 214)];
+const TRKC = [P(40, 44, 76), P(70, 60, 70), P(30, 30, 52)];
+const BRASS = ramp([92, 60, 22], [255, 232, 140], 6), ENGR = P(255, 244, 190), ENAM = [P(120, 24, 34), P(190, 44, 54)];
+const WOOD = ramp([46, 25, 16], [150, 94, 50], 5), WOODHI = P(200, 140, 80);
+const CWAX = ramp([150, 40, 44], [235, 80, 76], 3), FLAME = [P(255, 150, 40), P(255, 215, 110), P(255, 250, 220)];
+const SPRIG = ramp([18, 80, 50], [60, 170, 96], 3), BERRY = P(235, 40, 50), CANE = [P(245, 245, 250), P(230, 40, 50)];
+const REFL = P(255, 255, 255, .85), WHITE = P(250, 250, 255), COALC = P(70, 70, 90);
+// train sprites (facing right). Free-layer colours: [glyph, solid backing]
+const LOCO = ["  ____   _  ", "  |[]|___H_ ", " _|__|=====D", "'(O)-(O)(o)\\"], TEND = ["  .::::.", " |######|", "'-o----o"], COACH = [" ______ ", "|[][][]|", "'o----o-"];
+const TC = { red: ['#ff6a62', '#6e1218'], grn: ['#58d890', '#0f4a34'], blu: ['#7cb4ff', '#1b3a7a'], yel: ['#ffd66e', '#6a4a10'], win: ['#fff0b0', '#c9861c'], gold: ['#ffdc78', '#3a2a10'], whl: ['#d6dcf0', '#20222e'], dark: ['#9aa0c0', '#1a1c2a'], snow: ['#f4f8ff', '#8aa0d0'], lamp: ['#ffffe0', '#b88a20'], coal: ['#8088a8', '#16161e'] };
+const CARS = [{ s: LOCO, b: 'red' }, { s: TEND, b: 'red' }, { s: COACH, b: 'grn' }, { s: COACH, b: 'blu' }, { s: COACH, b: 'yel' }];
+
+const inG = (q, r) => { const dx = (q - gq) / ASP, dy = r - gr; return dx * dx + dy * dy < GR * GR; };
+const ground = q => gr + GR * .47 - Math.cos((q - gq) / RX * 1.5) * GR * .1 + Math.sin(q * .21) * .4;
+
+function win(q, r, w, h, id) { vrect(q, r, w, h, '#c47a1e'); wins.push({ q, r, w, h, id }); for (let x = 0; x < w; x++) put(q + x, r + h, '~', SNOW[5]); }
+function cottage(cx, base, w, wh, rh, st, id) {
+  const x0 = cx - (w >> 1), top = base - wh, WL = st.wall, RF = st.roof;
+  vrect(x0, top, w, wh + .7, st.wbg);
+  vctx.fillStyle = st.rbg; vctx.beginPath(); vctx.moveTo((cx + .5) * CW, (top - rh) * CH); vctx.lineTo((x0 - 2) * CW, top * CH); vctx.lineTo((x0 + w + 2) * CW, top * CH); vctx.fill();
+  for (let y = 0; y < wh; y++) for (let x = 0; x < w; x++) { const edge = x === 0 || x === w - 1; let ch, col;
+    if (st.timber) { const bm = edge || y === 0 || (x + y) % 5 === 0 || (x - y + 50) % 5 === 0; ch = edge ? '|' : y === 0 ? '=' : (x + y) % 5 === 0 ? '/' : (x - y + 50) % 5 === 0 ? '\\' : (x + y) % 2 ? '.' : ':'; col = bm ? st.beam : WL[x < w * .5 ? 1 : 0]; }
+    else { ch = edge ? '|' : y % 2 ? (x % 4 === 0 ? '|' : '_') : (x % 4 === 2 ? '|' : '_'); col = edge ? st.beam : WL[x < w * .5 ? 1 : 0]; }
+    put(x0 + x, top + y, ch, col); }
+  for (let k = 0; k < rh; k++) { const half = R((k + 1) * (w / 2 + 2) / rh), r = top - rh + k;
+    for (let x = -half; x <= half; x++) { const e = half - Math.abs(x), sn = e < 2 || k === 0, n = hash(cx + x, r);
+      put(cx + x, r, sn ? (e === 0 ? (x < 0 ? '/' : '\\') : n < .5 ? '#' : '@') : (x + k) % 2 ? '^' : 'v', sn ? SNOW[x <= 0 ? 5 : 4] : RF[(x + k * 2) % 3 === 0 ? 1 : 0]); } }
+  for (let x = -2; x < w + 2; x++) { const n = hash(x0 + x, id + 3); if (x < 0 || x >= w) put(x0 + x, top, n < .5 ? "'" : ':', ICE); else if (n < .3) put(x0 + x, top, n < .15 ? "'" : '!', ICE); }
+  const cq = cx + R(w * .24), cr = top - rh + Math.max(1, R(rh * .3)); vrect(cq, cr, 2, 2.6, '#4a2018');
+  for (let y = 0; y < 3; y++) { put(cq, cr + y, 'H', BRICK); put(cq + 1, cr + y, 'H', BRICK); } text(cq - 1, cr - 1, '.@@.', SNOW[5]); chim.push({ x: (cq + 1) * CW, y: (cr - 1) * CH });
+  const dq = cx - 1; vrect(dq, base - 3, 3, 3, '#2c160a'); text(dq, base - 3, '.-.', DOORC); for (let y = 1; y <= 2; y++) { put(dq, base - y, '|', DOORC); put(dq + 2, base - y, '|', DOORC); put(dq + 1, base - y, y === 1 ? '.' : ':', y === 1 ? GOLD : DOORC); }
+  if (wh >= 5) { put(dq + 1, base - 4, '@', PINE[3]); }
+  const ww = w >= 14 ? 4 : 3, wy = top + (wh >= 6 ? 2 : 1); win(x0 + 1 + (w >= 16 ? 1 : 0), wy, ww, 2, id * 7 + 1); win(x0 + w - 1 - ww - (w >= 16 ? 1 : 0), wy, ww, 2, id * 7 + 2);
+  for (let x = -2; x <= w + 1; x++) put(x0 + x, base, hash(x, id) < .5 ? '~' : '_', SNOW[5]);
+}
+function church(cx, base) {
+  const tw = Math.max(5, R(7 * S) | 1), w = Math.max(9, R(15 * S)), wh = Math.max(4, R(8 * S)), rh = Math.max(3, R(5 * S)), tx0 = cx - R(9 * S), x0 = tx0 + tw - 1, top = base - wh;
+  const tH = wh + rh + Math.max(3, R(6 * S)), sh = Math.max(4, R(9 * S)), tt = base - tH, tcx = tx0 + (tw >> 1);
+  // nave with a long snow-covered roof and three stained-glass windows
+  vrect(x0, top, w, wh + .7, '#3a3f5e'); vrect(x0 - .5, top - rh, w + 1.5, rh, '#1d2c50');
+  for (let y = 0; y < wh; y++) for (let x = 0; x < w; x++) put(x0 + x, top + y, x === w - 1 ? '|' : y % 2 ? (x % 4 === 0 ? '|' : '_') : (x % 4 === 2 ? '|' : '_'), STONE[x === w - 1 ? 2 : x < w * .5 ? 1 : 0]);
+  for (let k = 0; k < rh; k++) for (let x = 0; x <= w - (rh - 1 - k > 1 ? 1 : 0); x++) { const n = hash(x0 + x, k + 40), sn = k === 0 || (k === 1 && n < .6);
+    put(x0 + x, top - rh + k, sn ? (n < .5 ? '#' : '@') : k === rh - 1 ? '=' : (x + k) % 2 ? '/' : '\\', sn ? SNOW[n < .7 ? 5 : 4] : SLATE[(x + k) % 3 === 0 ? 1 : 0]); }
+  for (let x = 0; x <= w; x++) { const n = hash(x0 + x, 77); if (n < .4) put(x0 + x, top, n < .2 ? "'" : '!', ICE); }
+  const nw = w >= 13 ? 3 : 2; for (let k = 0; k < nw; k++) { const q = x0 + 2 + R(k * (w - 5) / Math.max(1, nw - 1) * (nw > 1 ? 1 : 0)), r = top + Math.max(1, R(2 * S)), hh = Math.max(2, wh - R(2 * S) - 2);
+    vrect(q, r - .5, 2, hh + .5, '#3a2a5c'); put(q, r - 1, '/', STONE[2]); put(q + 1, r - 1, '\\', STONE[2]); for (let y = 0; y < hh; y++) for (let x = 0; x < 2; x++) sgl.push({ q: q + x, r: r + y, k: (k * 3 + y * 2 + x) }); }
+  for (let x = -1; x <= w; x++) put(x0 + x, base, hash(x, 5) < .5 ? '~' : '_', SNOW[5]);
+  // tower: belfry, clock, arrow slits, arched door
+  vrect(tx0, tt, tw, tH + .7, '#353a5a');
+  for (let y = 0; y < tH; y++) for (let x = 0; x < tw; x++) { const e = x === 0 || x === tw - 1; put(tx0 + x, tt + y, y === 0 ? '=' : e ? '|' : y % 2 ? (x % 4 === 1 ? '|' : '_') : (x % 4 === 3 ? '|' : '_'), STONE[y === 0 || x === 0 ? 2 : x < tw * .5 ? 1 : 0]); }
+  vrect(tcx - 1, tt + 1, 3, 2, '#141627'); text(tcx - 1, tt + 1, '/^\\', STONE[2]); put(tcx - 1, tt + 2, '|', STONE[2]); put(tcx + 1, tt + 2, '|', STONE[2]); put(tcx, tt + 2, 'A', GOLD);
+  vrect(tcx - 1, tt + 4, 3, 1, '#c9a23a'); put(tcx - 1, tt + 4, '(', GOLD); put(tcx, tt + 4, '@', WIN[2]); put(tcx + 1, tt + 4, ')', GOLD);
+  for (let y = tt + 7; y < base - 5; y += 3) { vrect(tcx, y, 1, 1, '#c47a1e'); put(tcx, y, '|', WIN[2]); }
+  vrect(tcx - 1, base - 3, 3, 3, '#2c160a'); text(tcx - 1, base - 4, '.-.', STONE[2]); for (let y = 1; y <= 3; y++) { put(tcx - 1, base - y, '|', DOORC); put(tcx + 1, base - y, '|', DOORC); put(tcx, base - y, y === 2 ? 'o' : ':', y === 2 ? GOLD : DOORC); }
+  for (let x = -1; x <= tw; x++) put(tx0 + x, base, hash(x, 9) < .5 ? '~' : '_', SNOW[5]);
+  // spire with snow on the windward side, cross on top
+  vctx.fillStyle = '#1d2c50'; vctx.beginPath(); vctx.moveTo((tcx + .5) * CW, (tt - sh) * CH); vctx.lineTo((tx0 - .6) * CW, tt * CH); vctx.lineTo((tx0 + tw + .6) * CW, tt * CH); vctx.fill();
+  for (let k = 0; k < sh; k++) { const half = Math.floor((k + .6) * (tw / 2 + .6) / sh), r = tt - sh + k;
+    for (let x = -half; x <= half; x++) { const n = hash(tcx + x, r); put(tcx + x, r, x === -half ? '/' : x === half ? '\\' : x < -half * .2 ? (n < .5 ? '#' : '@') : (k + x) % 2 ? '=' : '#', x === -half || x < -half * .2 ? SNOW[x === -half ? 5 : 4] : SLATE[x === half ? 1 : 0]); } }
+  put(tcx, tt - sh - 1, '+', GOLD); put(tcx, tt - sh - 2, '|', GOLD);
+}
+function lamp(q, base) { for (let y = 1; y <= 5; y++) put(q, base - y, '|', IRON); put(q - 1, base - 6, '(', IRON); put(q + 1, base - 6, ')', IRON); put(q, base - 6, '@', WIN[2]); put(q, base - 7, '^', IRON); put(q, base, '~', SNOW[5]);
+  vrect(q - .2, base - 6, 1.4, 1, '#d99a30'); lamps.push({ x: (q + .5) * CW, y: (base - 5.5) * CH }); }
+function snowman(q, b) { vrect(q - 2, b - 1, 5, 2, '#cfdcf6'); vrect(q - 1, b - 3, 3, 2, '#cfdcf6'); vrect(q - 1, b - 4, 3, 1, '#1c1c2c');
+  text(q - 1, b - 4, '[_]', IRON); text(q - 1, b - 3, '(")', WHITE); put(q + 1, b - 3, '>', GOLD); text(q - 1, b - 2, '~~~', LCOL[0][1]); text(q - 2, b - 1, '( : )', WHITE); text(q - 2, b, '(___)', WHITE); put(q - 3, b - 2, '\\', TRUNK); put(q + 3, b - 2, '/', TRUNK); }
+let lamps = [];
+
+function build() {
+  gq = R(COLS * .5); gr = R(ROWS * .4); GR = 30 * S; RX = GR * ASP; baseTop = R(gr + GR * .8); tableTop = R(ROWS * .79); wins = []; sgl = []; chim = []; lamps = []; tree = [];
+  cxp = (gq + .5) * CW; cyp = (gr + .5) * CH; RP = GR * CH;
+  uctx.clearRect(0, 0, W, H); vctx.clearRect(0, 0, W, H);
+  chb = sA; cob = cA;
+  // table: planks in perspective with grain, a soft sheen under the globe
+  for (let r = tableTop; r < ROWS; r++) { const d = r - tableTop;
+    for (let q = 0; q < COLS; q++) { const n = hash(q, r), px = (q - COLS / 2) / (1 + d * .06), seam = Math.abs(((px + 400) % 26) - 13) < .5 / (1 + d * .06) + .4;
+      const sheen = Math.max(0, 1 - Math.hypot((q - gq) / (RX * 1.5), (d - 3) / 9));
+      if (d === 0) put(q, r, '=', WOOD[4]); else if (d === 1) put(q, r, n < .5 ? '_' : '-', WOOD[2]);
+      else if (seam) put(q, r, '|', WOOD[0]);
+      else { const gn = Math.sin(r * 1.9 + Math.sin(px * .11 + r * .7) * 2.2 + px * .05); if (gn > .25 || n < .12) put(q, r, gn > .8 ? '~' : gn > .5 ? '-' : n < .4 ? '_' : '.', sheen > .5 && gn > .4 ? WOODHI : WOOD[clamp(Math.floor(1.2 + gn * 1.6 + sheen * 1.8 + (n - .5)), 0, 4)]); } } }
+  uctx.fillStyle = 'rgba(30,16,10,.55)'; uctx.fillRect(0, tableTop * CH, W, H);
+  { const y = (tableTop + 1.5) * CH; uctx.save(); uctx.translate(cxp, y); uctx.scale(1, .16); let rg = uctx.createRadialGradient(0, 0, 0, 0, 0, RP * 1.25); rg.addColorStop(0, 'rgba(0,0,0,.75)'); rg.addColorStop(.7, 'rgba(0,0,0,.4)'); rg.addColorStop(1, 'rgba(0,0,0,0)'); uctx.fillStyle = rg; uctx.fillRect(-RP * 1.3, -RP * 1.3, RP * 2.6, RP * 2.6);
+    uctx.restore(); uctx.save(); uctx.translate(cxp + RP * 1.05, y + CH * 3); uctx.scale(1, .2); rg = uctx.createRadialGradient(0, 0, 0, 0, 0, RP * .7); rg.addColorStop(0, 'rgba(190,220,255,.3)'); rg.addColorStop(.4, 'rgba(255,230,180,.14)'); rg.addColorStop(1, 'rgba(255,230,180,0)'); uctx.fillStyle = rg; uctx.fillRect(-RP, -RP, RP * 2, RP * 2); uctx.restore(); }   // contact shadow + light focused through the glass
+  // ---- globe interior backdrop: night air, far hills, snow mound (painted solid), far pines and cottages
+  glow(cxp, cyp, RP * 1.12, '90,140,220', .2);
+  uctx.save(); uctx.beginPath(); uctx.arc(cxp, cyp, RP, 0, 6.2832); uctx.clip();
+  let lg = uctx.createLinearGradient(0, cyp - RP, 0, cyp + RP * .5); lg.addColorStop(0, 'rgba(8,16,46,.94)'); lg.addColorStop(.55, 'rgba(22,44,96,.94)'); lg.addColorStop(1, 'rgba(58,92,150,.94)'); uctx.fillStyle = lg; uctx.fillRect(cxp - RP, cyp - RP, RP * 2, RP * 2);
+  const gy0 = R(ground(gq)), hill = q => gy0 - 4.5 * S - Math.sin(q * .09 + 1) * 2.2 * S - Math.sin(q * .23) * S;
+  uctx.fillStyle = '#1b2c62'; uctx.beginPath(); uctx.moveTo(cxp - RP, cyp + RP); for (let q = Math.floor(gq - RX); q <= gq + RX + 1; q++) uctx.lineTo(q * CW, hill(q) * CH); uctx.lineTo(cxp + RP, cyp + RP); uctx.fill();
+  lg = uctx.createLinearGradient(0, (gy0 - 1) * CH, 0, baseTop * CH); lg.addColorStop(0, '#93aee2'); lg.addColorStop(.35, '#6a88c8'); lg.addColorStop(1, '#3a5290'); uctx.fillStyle = lg;
+  uctx.beginPath(); uctx.moveTo(cxp - RP, cyp + RP); for (let q = Math.floor(gq - RX); q <= gq + RX + 1; q++) uctx.lineTo(q * CW, ground(q) * CH); uctx.lineTo(cxp + RP, cyp + RP); uctx.fill();
+  let rg = uctx.createRadialGradient(cxp, cyp, RP * .7, cxp, cyp, RP); rg.addColorStop(0, 'rgba(3,6,20,0)'); rg.addColorStop(1, 'rgba(3,6,20,.62)'); uctx.fillStyle = rg; uctx.fillRect(cxp - RP, cyp - RP, RP * 2, RP * 2);
+  uctx.restore();
+  gmask = new Uint8Array(N);
+  for (let r = Math.floor(gr - GR); r <= gr + GR; r++) for (let q = Math.floor(gq - RX); q <= gq + RX; q++) { if (!inG(q, r) || r >= baseTop) continue; const i = r * COLS + q, n = hash(q, r), gy = ground(q), hy = hill(q);
+    gmask[i] = 1; chb[i] = 32;
+    if (r >= gy) { const d = r - gy; if (d < 1) put(q, r, n < .5 ? '~' : '_', SNT[3]); else if (n < .34) put(q, r, n < .05 ? '*' : n < .16 ? '.' : n < .25 ? ':' : '~', SNT[n < .05 ? 3 : n < .2 ? 2 : d > 5 ? 0 : 1]); }
+    else if (r >= hy) { if (r - hy < 1) put(q, r, n < .5 ? '^' : '~', FARH[1]); else if (n < .3) put(q, r, n < .1 ? '^' : n < .2 ? ':' : '.', FARH[0]); }
+    else if (n < .035) put(q, r, n < .008 ? '+' : '.', TINT); }
+  for (let k = 0; k < 19; k++) { const dx = -.86 + k * .096 + (hash(k, 1) - .5) * .05, x = R(gq + dx * RX), b = R(ground(x)), hh = Math.max(3, R((6 + hash(k, 2) * 8) * S));
+    for (let y = 0; y < hh; y++) { const half = (y * .45) | 0; for (let j = -half; j <= half; j++) if (inG(x + j, b - hh + y)) put(x + j, b - hh + y, y === 0 ? '^' : half - Math.abs(j) === 0 ? (j < 0 ? '/' : '\\') : (j + y) % 2 ? '#' : '*', y % 3 === 2 || y === 0 ? SNOW[3] : FPINE[j < 0 ? 1 : 0]); } }
+  for (const dx of [-.74, .12, .76]) { const x = R(gq + dx * RX), b = R(ground(x)) - 1; text(x - 2, b - 2, ' /^\\ ', SNOW[4]); text(x - 2, b - 1, '/###\\', SNOW[3]); text(x - 1, b, '|#|', FARH[1]); put(x, b, '#', WIN[1]); }
+  // the railway loop round the village
+  track = { cx: gq, cy: gy0 + 4.5 * S, rx: RX * .74, ry: 5 * S };
+  for (let a = 0; a < 6.283; a += .008) { const sn = Math.sin(a), q = R(track.cx + Math.cos(a) * track.rx), r = R(track.cy + sn * track.ry); put(q, r, sn > .1 ? (q % 3 === 0 ? '#' : '=') : (q % 4 === 0 ? '+' : '-'), TRKC[sn > .1 ? (q % 3 === 0 ? 1 : 0) : 2]); }
+  // ---- brass base: collar, pearl ring, fluted neck, engraved drum with enamel band and plate, torus, plinth, feet
+  const bh = tableTop - baseTop + 1, prof = f => f < .08 ? .62 : f < .17 ? .665 : f < .33 ? .6 + (f - .25) * (f - .25) * 4 : f < .7 ? .7 + (f - .33) * .1 : f < .86 ? .8 : .86;
+  for (let y = 0; y < bh; y++) { const r = baseTop + y, f = y / bh, half = R(RX * prof(f)), zone = f < .08 ? 0 : f < .17 ? 1 : f < .33 ? 2 : f < .7 ? 3 : f < .86 ? 4 : 5;
+    const lgb = uctx.createLinearGradient((gq - half) * CW, 0, (gq + half + 1) * CW, 0); lgb.addColorStop(0, '#1c1006'); lgb.addColorStop(.2, '#6e4712'); lgb.addColorStop(.3, '#b98a34'); lgb.addColorStop(.42, '#6a4310'); lgb.addColorStop(.75, '#4a2c0a'); lgb.addColorStop(.9, '#6e4a16'); lgb.addColorStop(1, '#170d05');
+    uctx.fillStyle = lgb; uctx.fillRect((gq - half) * CW, r * CH, (2 * half + 1) * CW, CH + .5);
+    for (let x = -half; x <= half; x++) { const u = x / half, sh = Math.cos(u * 1.45) * .7 + Math.pow(Math.max(0, 1 - Math.abs(u + .48) * 3.4), 2) * .8 + Math.pow(Math.max(0, 1 - Math.abs(u - .72) * 6), 2) * .3 + (hash(x, y) - .5) * .1, e = Math.abs(x) === half;
+      let ch, lv = sh * 4.4, col = -1;
+      if (zone === 0) { ch = e ? (x < 0 ? '[' : ']') : '='; lv += 1; }
+      else if (zone === 1) { ch = e ? (x < 0 ? '(' : ')') : (x & 1) ? 'o' : '@'; lv += (x & 1) ? .4 : 1.2; }
+      else if (zone === 2) { ch = e ? (x < 0 ? '(' : ')') : x % 3 === 0 ? '|' : x % 3 === 1 ? ')' : '('; lv += x % 3 === 0 ? .8 : -.4; }
+      else if (zone === 3) { const top3 = baseTop + Math.ceil(bh * .33), yy = r - top3, hh3 = Math.ceil(bh * .7) - Math.ceil(bh * .33), m = ((x + 400) % 10);
+        if (yy === 0 || yy === hh3 - 1) { ch = e ? (x < 0 ? '{' : '}') : '='; lv += 1; }
+        else if (e) ch = x < 0 ? '(' : ')';
+        else if (yy === 1 || yy === hh3 - 2) { ch = "~-.,*.,-~o"[m]; lv += m === 4 || m === 9 ? 1.4 : .3; }
+        else { ch = (x + yy) % 4 === 0 ? '*' : (x + yy) % 2 ? ':' : '.'; col = ENAM[(x + yy) % 4 === 0 ? 1 : 0]; if ((x + yy) % 4 === 0 && sh > .6) col = GOLD; } }
+      else if (zone === 4) { ch = e ? (x < 0 ? '(' : ')') : (x + y) % 2 ? '/' : '%'; lv += .5; }
+      else { ch = y === bh - 1 ? (e ? (x < 0 ? '\\' : '/') : '_') : e ? '|' : x % 6 === 0 ? 'o' : '='; lv += x % 6 === 0 ? 1.3 : 0; }
+      put(gq + x, r, ch, col >= 0 ? col : BRASS[clamp(Math.floor(lv), 0, 5)]); } }
+  const pr = baseTop + R(bh * .515), msg = ' MUTLU YILLAR ', pw = (msg.length >> 1) + 2;
+  uctx.fillStyle = '#2a1608'; uctx.fillRect((gq - pw) * CW, (pr - 1) * CH + 4, (pw * 2 + 1) * CW, CH * 3 - 8);
+  for (let y = -1; y <= 1; y++) for (let x = -pw; x <= pw; x++) put(gq + x, pr + y, y ? (Math.abs(x) === pw ? (y < 0 ? '.' : "'") : y < 0 ? '_' : '~') : Math.abs(x) === pw ? '|' : Math.abs(x) === pw - 1 ? '*' : ' ', BRASS[5]);
+  text(gq - (msg.length >> 1), pr, msg, ENGR);
+  for (const fx of [-.8, -.3, .3, .8]) text(gq + R(fx * RX) - 2, tableTop + 1, '(__)', BRASS[2]);
+  keyQ = gq + R(RX * prof(.5)) + 1; keyR = baseTop + R(bh * .5);
+  // glass rim ring
+  for (let r = Math.floor(gr - GR - 1); r <= gr + GR + 1; r++) for (let q = Math.floor(gq - RX - 2); q <= gq + RX + 2; q++) { if (r >= baseTop) continue;
+    const dx = (q - gq) / ASP, dy = r - gr, d = Math.hypot(dx, dy) / GR, a = Math.atan2(dy, dx);
+    if (d > .965 && d < 1.03) { const lit = Math.cos(a + 2.25) * .5 + .5; put(q, r, Math.abs(dy) < GR * .45 ? (dx < 0 ? '(' : ')') : Math.abs(dx) < GR * .5 ? (dy < 0 ? '_' : '-') : dx * dy > 0 ? '\\' : '/', GLASS[clamp(Math.floor(lit * 4.4 + .6), 0, 4)]); gmask[r * COLS + q] = 0; } }
+  // table things: a candle, a pine sprig with berries, a candy cane
+  const cq = R(COLS * .17), cb = tableTop + R(4 * S), chh = R(13 * S);
+  uctx.fillStyle = '#5a1418'; uctx.fillRect((cq - 4) * CW, (cb - chh) * CH, 9 * CW, (chh + 1) * CH);
+  for (let y = 0; y < chh; y++) for (let x = -4; x <= 4; x++) put(cq + x, cb - y, Math.abs(x) === 4 ? (x < 0 ? '(' : ')') : (x + y) % 5 === 0 ? ':' : '#', CWAX[x < -1 ? 2 : x < 2 ? 1 : 0]);
+  for (let x = -4; x <= 4; x++) put(cq + x, cb - chh, x === 0 ? '|' : '~', x === 0 ? WOOD[0] : CWAX[2]);
+  text(cq - 2, cb - chh + 1, "'.", CWAX[2]); text(cq - 6, cb + 1, '(___________)', BRASS[4]); text(cq - 7, cb, '\\', BRASS[3]); text(cq + 7, cb, '/', BRASS[3]);
+  cand = { q: cq, r: cb - chh - 1 }; glow((cq + .5) * CW, (cb - chh - 2) * CH, 150 * S, '255,180,80', .3);
+  const sq = R(COLS * .8), sr = tableTop + R(5 * S);
+  for (let k = 0; k < 34; k++) { const q = sq - 17 + k, r = sr - R(Math.sin(k / 34 * 3.1) * 2.5);
+    put(q, r, '=', TRUNK); for (let j = 1; j <= 3; j++) { if (hash(k, j) < .8) put(q + (j >> 1), r - j, '/', SPRIG[j % 3]); if (hash(k, j + 9) < .7) put(q - (j >> 1), r + j - (j > 2 ? 1 : 0), '\\', SPRIG[(j + 1) % 3]); } if (k % 7 === 3) { put(q, r - 1, '@', BERRY); put(q + 1, r, 'o', BERRY); } }
+  const kq = R(COLS * .665), kr = tableTop + R(5 * S);
+  for (let k = 0; k < 11; k++) { put(kq + k, kr - k * .6, '/', CANE[k % 2]); put(kq + k + 1, kr - k * .6, '/', CANE[k % 2]); }
+  text(kq + 10, R(kr - 7.2), '.-.', CANE[0]); text(kq + 9, R(kr - 6.2), '(', CANE[1]); text(kq + 13, R(kr - 6.2), ')', CANE[1]); text(kq + 13, R(kr - 5.2), "'", CANE[0]);
+  // bokeh fairy lights: big soft discs on a sagging wire behind everything
+  bokeh = [];
+  for (let i = 0; i < 26; i++) { const u = (i + .5) / 26, q = u * COLS, wire = ROWS * (.1 + .12 * Math.pow(Math.sin(u * Math.PI * 3), 2)) + (hash(i, 3) - .5) * ROWS * .12 + (i % 3 === 0 ? ROWS * .32 : 0);
+    bokeh.push({ q, r: wire, rad: (3 + hash(i, 1) * 4.5) * S, c: i % 6, ph: hash(i, 2) * 6.3, sp: .4 + hash(i, 5) * .9 }); }
+  for (const b of bokeh) { const k = BOK[b.c]; glow(b.q * CW, b.r * CH, b.rad * CW * 2.2, `${k[0]},${k[1]},${k[2]}`, .2); }
+
+  // ---- the village (front grid + solid masses)
+  chb = sB; cob = cB;
+  const gb = (dx, off) => R(ground(gq + dx * RX) + off * S), oddw = v => Math.max(9, R(v * S) | 1);
+  church(gq - R(.27 * RX), gb(-.3, 1));
+  cottage(gq + R(.4 * RX), gb(.4, 1.5), oddw(16), Math.max(4, R(6 * S)), Math.max(3, R(6 * S)), ST[1], 1);
+  cottage(gq - R(.6 * RX), gb(-.6, 3), oddw(14), Math.max(4, R(6 * S)), Math.max(3, R(6 * S)), ST[0], 0);
+  cottage(gq + R(.62 * RX), gb(.62, 3.5), oddw(12), Math.max(4, R(5 * S)), Math.max(3, R(5 * S)), ST[2], 2);
+  // the big tree: tiered boughs with snow on the tips, garlands, baubles, gifts at its foot
+  const tx = gq + R(.07 * RX), tb = gy0 + R(6 * S), th = R(26 * S), tier = Math.max(3, R(6 * S));
+  for (let y = 0; y < th; y++) { const saw = (y % tier) / tier, half = R(12 * S * (y / th) * (.62 + .38 * saw)), r = tb - th + y;
+    vrect(tx - half, r, half * 2 + 1, 1.05, '#0b2c20');
+    for (let x = -half; x <= half; x++) { const e = half - Math.abs(x), n = hash(tx + x, r), gar = Math.abs(saw - .5 - x * .012) < .09 && e > 0;
+      put(tx + x, r, e === 0 ? (x < 0 ? '/' : '\\') : gar ? ((x & 1) ? '~' : 'o') : n < .35 ? '*' : n < .7 ? '#' : '^', saw > .78 && e < 3 ? SNOW[5] : gar ? ((x & 1) ? GOLDD : GOLD) : PINE[clamp(Math.floor(n * 2 + (x < 0 ? 1.2 : .2)), 0, 3)]);
+      if (e > 0 && !gar && hash(x * 3.1, y * 1.7) < .14) tree.push({ q: tx + x, r, k: tree.length }); } }
+  vrect(tx - 1, tb, 2, 1, '#3a2414'); put(tx, tb, '|', TRUNK); put(tx - 1, tb, '|', TRUNK); tree.top = tb - th; tree.q = tx;
+  for (const [dx, col, bg] of [[-7, LCOL[0][1], '#6a1414'], [-3, LCOL[2][1], '#12406a'], [3, LCOL[1][1], '#6a5210'], [7, LCOL[3][1], '#5a1a50']]) { vrect(tx + dx - 1, tb, 3, 1, bg); text(tx + dx - 1, tb, '[+]', col); put(tx + dx, tb, '+', WHITE); put(tx + dx, tb - 1, '%', GOLD); }
+  lamp(gq - R(.13 * RX), gy0 + R(6.5 * S)); lamp(gq + R(.27 * RX), gy0 + R(7 * S));
+  snowman(gq - R(.3 * RX), gy0 + R(7 * S));
+  for (const l of lamps) { glow(l.x, l.y, 46 * S, '255,205,120', .5); uctx.save(); uctx.translate(l.x, l.y + 6 * CH); uctx.scale(1, .3); const lgp = uctx.createRadialGradient(0, 0, 0, 0, 0, 60 * S); lgp.addColorStop(0, 'rgba(255,214,140,.5)'); lgp.addColorStop(1, 'rgba(255,214,140,0)'); uctx.fillStyle = lgp; uctx.fillRect(-70, -70, 140, 140); uctx.restore(); }
+  // sparse glyph sparkle on the big reflection
+  for (let r = Math.floor(gr - GR); r <= gr; r++) for (let q = Math.floor(gq - RX); q <= gq; q++) { const dx = (q - gq) / ASP, dy = r - gr, d = Math.hypot(dx, dy) / GR, a = Math.atan2(dy, dx) + 6.2832;
+    if (((d > .6 && d < .72) || (d > .74 && d < .86)) && ((a > 3.45 && a < 3.78) || (a > 3.82 && a < 4.15)) && hash(q, r) < .3) put(q, r, hash(q, r) < .1 ? '/' : "'", REFL); }
+  refl = [[-.93, -.2, 0], [-.9, .12, 3], [.93, -.3, 4], [.9, .1, 1], [.84, .42, 5]].map(([x, y, cI]) => ({ q: R(gq + x * RX), r: R(gr + y * GR), c: cI }));
+  chb = dA; cob = dcA;
+  paintGlass(); initSnow();
+}
+// the glass itself, painted once: fresnel rim, broad sky sheen, curved window reflection, hot spot, bounce light, refracted lights
+function paintGlass() { const o = octx; o.clearRect(0, 0, W, H); o.save(); o.beginPath(); o.arc(cxp, cyp, RP - 1, 0, 6.2832); o.clip();
+  let rg = o.createRadialGradient(cxp, cyp, RP * .78, cxp, cyp, RP); rg.addColorStop(0, 'rgba(170,205,255,0)'); rg.addColorStop(.7, 'rgba(170,205,255,.09)'); rg.addColorStop(.95, 'rgba(214,234,255,.36)'); rg.addColorStop(1, 'rgba(255,255,255,.12)'); o.fillStyle = rg; o.fillRect(cxp - RP, cyp - RP, RP * 2, RP * 2);
+  rg = o.createRadialGradient(cxp - RP * .42, cyp - RP * .52, 0, cxp - RP * .42, cyp - RP * .52, RP * .8); rg.addColorStop(0, 'rgba(200,225,255,.2)'); rg.addColorStop(1, 'rgba(200,225,255,0)'); o.fillStyle = rg; o.fillRect(cxp - RP, cyp - RP, RP * 2, RP * 2);
+  o.shadowColor = 'rgba(255,255,255,.5)'; o.shadowBlur = 10;
+  for (const [r0, r1, al] of [[.6, .72, .2], [.74, .86, .34]]) for (const [a0, a1] of [[3.45, 3.78], [3.82, 4.15]]) { o.beginPath(); o.arc(cxp, cyp, RP * r1, a0, a1); o.arc(cxp, cyp, RP * r0, a1, a0, true); o.closePath(); o.fillStyle = `rgba(235,244,255,${al})`; o.fill(); }
+  o.shadowBlur = 0;
+  rg = o.createRadialGradient(cxp - RP * .5, cyp - RP * .6, 0, cxp - RP * .5, cyp - RP * .6, RP * .1); rg.addColorStop(0, 'rgba(255,255,255,.95)'); rg.addColorStop(.4, 'rgba(255,255,255,.4)'); rg.addColorStop(1, 'rgba(255,255,255,0)'); o.fillStyle = rg; o.fillRect(cxp - RP, cyp - RP, RP * 2, RP * 2);
+  o.lineCap = "round"; o.lineWidth = RP * .028; o.strokeStyle = "rgba(255,228,176,.34)"; o.beginPath(); o.arc(cxp, cyp, RP * .925, .22, .86); o.stroke();
+  o.lineWidth = RP * .014; o.strokeStyle = "rgba(255,255,255,.3)"; o.beginPath(); o.arc(cxp, cyp, RP * .885, .3, .7); o.stroke();
+  o.lineWidth = RP * .024; o.strokeStyle = "rgba(255,170,90,.26)"; o.beginPath(); o.arc(cxp, cyp, RP * .93, 2.32, 2.78); o.stroke();
+  o.lineWidth = RP * .02;
+  for (let k = 0; k < 14; k++) { const a = 3.3 + k * .45 + hash(k, 8) * .2, col = BOK[k % 6]; if (Math.sin(a) > .75) continue; o.strokeStyle = `rgba(${col[0]},${col[1]},${col[2]},.6)`; o.beginPath(); o.arc(cxp, cyp, RP * (.955 - (k % 2) * .03), a, a + .05 + hash(k, 2) * .09); o.stroke(); }
+  o.restore();
+  o.strokeStyle = 'rgba(220,236,255,.6)'; o.lineWidth = 1.5; o.beginPath(); o.arc(cxp, cyp, RP, 0, 6.2832); o.stroke();
+  o.clearRect(0, baseTop * CH, W, H);
+}
+// ---- snow: a few hundred flakes in px space; slow convection swirl, gravity, and a whirl after each shake
+const NS = 860; let fx, fy, fvx, fvy, fph;
+function initSnow() { fx = new Float32Array(NS); fy = new Float32Array(NS); fvx = new Float32Array(NS); fvy = new Float32Array(NS); fph = new Float32Array(NS);
+  for (let i = 0; i < NS; i++) { const a = rnd() * 6.283, d = Math.sqrt(rnd()) * .93; fx[i] = cxp + Math.cos(a) * d * RP; fy[i] = Math.min(cyp + Math.sin(a) * d * RP, ground(fx[i] / CW) * CH - rnd() * 30); fph[i] = rnd() * 6.3; } }
+function stepSnow(t, dt) {
+  if (t > shakeAt) { shakeAt = t + 24 + rnd() * 8; shakeT = t; shakeDir = rnd() < .5 ? 1 : -1; for (let i = 0; i < NS; i++) { fvx[i] += (rnd() - .5) * 260; fvy[i] += (rnd() - .7) * 220; } }
+  const turb = Math.max(0, 1 - (t - shakeT) / 7), K = 24 * Math.sin(t * .11) + 300 * turb * turb * shakeDir, dr = Math.exp(-1.5 * dt), gv = 36 * (1 - .6 * turb), base = baseTop * CH - 8, n1 = NS * .42 | 0, n2 = NS * .8 | 0;
+  for (let i = 0; i < NS; i++) { const nx = (fx[i] - cxp) / RP, ny = (fy[i] - cyp) / RP, zf = i < n1 ? .8 : i < n2 ? 1 : 1.25;
+    fvx[i] = fvx[i] * dr + (-ny * K + Math.sin(t * 1.3 + fph[i] + fy[i] * .02) * 16) * dt; fvy[i] = fvy[i] * dr + (nx * K * .7 + gv * zf + Math.cos(t * 1.1 + fph[i]) * 7) * dt;
+    fx[i] += fvx[i] * dt; fy[i] += fvy[i] * dt;
+    const ex = (fx[i] - cxp) / RP, ey = (fy[i] - cyp) / RP, d = Math.hypot(ex, ey);
+    if (d > .95) { const ux = ex / d, uy = ey / d, vn = fvx[i] * ux + fvy[i] * uy; fx[i] = cxp + ux * .95 * RP; fy[i] = cyp + uy * .95 * RP; if (vn > 0) { fvx[i] -= 1.5 * vn * ux; fvy[i] -= 1.5 * vn * uy; } }
+    const gy = Math.min(base, ground(fx[i] / CW) * CH + 4);
+    if (fy[i] > gy) { if (turb < .45 && fvy[i] > 0) { const a = -rnd() * 3.1416, dd = Math.sqrt(rnd()) * .92; fx[i] = cxp + Math.cos(a) * dd * RP; fy[i] = cyp + Math.sin(a) * dd * RP; fvx[i] = 0; fvy[i] = 8; } else { fy[i] = gy; fvy[i] = -Math.abs(fvy[i]) * .4; } } }
+}
+function drawSnow() { const n1 = NS * .42 | 0, n2 = NS * .8 | 0; ctx.fillStyle = PAL[FLK[0]]; for (let i = 0; i < n1; i++) ctx.fillText('.', fx[i] - 3, fy[i] - 8);
+  ctx.fillStyle = PAL[FLK[1]]; for (let i = n1; i < n2; i++) ctx.fillText(i & 1 ? '.' : "'", fx[i] - 3, fy[i] - (i & 1 ? 8 : 3));
+  ctx.fillStyle = PAL[FLK[2]]; for (let i = n2; i < NS; i++) ctx.fillText(i % 3 ? '*' : '+', fx[i] - 3, fy[i] - 5); }
+// ---- train: each vehicle sits on the loop at its own angle, foreshortened as it turns towards / away from us
+let ta = 1.2; const carA = new Float32Array(5), carO = [0, 1, 2, 3, 4], puffs = Array.from({ length: 46 }, () => ({ x: 0, y: 0, vx: 0, vy: 0, l: 0, far: 0, s: 1 })); let pI = 0, pT = 0, chT = 0;
+const tcol = (ch, y, v) => ch === '[' || ch === ']' ? TC.win : ch === 'O' || ch === 'o' || ch === '\\' ? TC.gold : ch === '(' || ch === ')' || ch === '-' || ch === "'" ? TC.whl : ch === 'D' ? TC.lamp : ch === 'H' ? TC.dark : ch === '.' || ch === ':' ? TC.coal : ch === '=' ? (v.s === LOCO ? TC.grn : TC[v.b]) : ch === '_' && y === 0 && v.s === COACH ? TC.snow : TC[v.b];
+function drawCar(k, far) { const v = CARS[k], a = carA[k], sn = Math.sin(a); if ((sn < -.1) !== far) return;
+  const ds = .88 + .2 * sn, hs = -sn, sxx = (hs < 0 ? -1 : 1) * Math.sqrt((hs * hs + .1) / 1.1) * ds, x = (track.cx + .5) * CW + Math.cos(a) * track.rx * CW, y = (track.cy + 1) * CH + sn * track.ry * CH, sp = v.s, w = sp[0].length, h = sp.length, ox = -w * CW / 2, oy = -h * CH;
+  ctx.save(); ctx.translate(x, y); ctx.scale(sxx, ds); if (far) ctx.globalAlpha = .82;
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const ch = sp[j][i]; if (ch === ' ' || ch === "'") continue; ctx.fillStyle = tcol(ch, j, v)[1]; ctx.fillRect(ox + i * CW - .4, oy + j * CH - .4, CW + .8, CH + .8); }
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) { const ch = sp[j][i]; if (ch === ' ') continue; ctx.fillStyle = tcol(ch, j, v)[0]; ctx.fillText(ch === 'H' ? '#' : ch, ox + i * CW, oy + j * CH); }
+  ctx.restore();
+  if (k === 0) { const lx = x + sxx * (w / 2 - .5) * CW, ly = y - 1.5 * CH * ds, cxm = x + sxx * 3.5 * CW, cym = y - 4 * CH * ds;
+    const gl = ctx.createRadialGradient(lx, ly, 0, lx, ly, 30 * ds); gl.addColorStop(0, 'rgba(255,244,180,.6)'); gl.addColorStop(1, 'rgba(255,244,180,0)'); ctx.fillStyle = gl; ctx.fillRect(lx - 32, ly - 32, 64, 64);
+    if (pT <= 0) { pT = .13; const p = puffs[pI = (pI + 1) % puffs.length]; p.x = cxm; p.y = cym; p.vx = -hs * 16 + (rnd() - .5) * 8; p.vy = -(16 + rnd() * 10); p.l = 1; p.far = far ? 1 : 0; p.s = ds; } }
+}
+function drawPuffs(far, dt) { ctx.fillStyle = '#eef2ff';
+  for (const p of puffs) { if (p.l <= 0 || !!p.far !== far) continue; if (dt) { p.l -= dt * .55; p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= Math.exp(-dt); p.vy *= Math.exp(-.5 * dt); }
+    if (p.l <= 0) continue; const k = 1 - p.l; ctx.globalAlpha = Math.min(1, p.l * 1.4) * (p.far ? .5 : .8); ctx.fillText(k < .2 ? 'o' : k < .55 ? 'O' : '@', p.x - 3 + Math.sin(p.l * 9) * 2, p.y - 6); if (k > .3) ctx.fillText('o', p.x + 3, p.y - 11 - k * 4); }
+  ctx.globalAlpha = 1; }
+function clipGlobe() { ctx.save(); ctx.beginPath(); ctx.rect(0, 0, W, baseTop * CH); ctx.clip(); ctx.beginPath(); ctx.arc(cxp, cyp, RP - 3, 0, 6.2832); ctx.clip(); }
+function drawGrid(cb, ob) { let i; cnt.fill(0);
+  for (i = 0; i < N; i++) if (cb[i] > 32) cnt[ob[i] + 1]++;
+  for (i = 0; i < PAL.length; i++) cnt[i + 1] += cnt[i];
+  for (i = 0; i < N; i++) if (cb[i] > 32) order[cnt[ob[i]]++] = i;
+  let k = 0; for (let p = 0; p < PAL.length; p++) { const e = cnt[p]; if (e > k) { ctx.fillStyle = PAL[p]; for (; k < e; k++) { i = order[k]; ctx.fillText(CHS[cb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } } } }
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  under.width = Math.ceil(W / 2); under.height = Math.ceil(H / 2); uctx.setTransform(.5, 0, 0, .5, 0, 0);
+  for (const [cv, cx2] of [[vm, vctx], [over, octx]]) { cv.width = W * DPR; cv.height = H * DPR; cx2.setTransform(DPR, 0, 0, DPR, 0, 0); }
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS; S = ROWS / 90;
+  dA = new Uint8Array(N); dcA = new Uint16Array(N); sA = new Uint8Array(N); cA = new Uint16Array(N); dB = new Uint8Array(N); dcB = new Uint16Array(N); sB = new Uint8Array(N); cB = new Uint16Array(N);
+  order = new Int32Array(N); cnt = new Int32Array(PAL.length + 1);
+  build();
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  const dt = Math.min(.1, (now - last) / 1000); last = now;
+  const t = now / 1000;
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(under, 0, 0, W, H);
+  // ---- back grid: bokeh discs breathing behind everything, candle flame, rim reflections
+  chb = dA; cob = dcA; chb.set(sA); cob.set(cA);
+  for (const b of bokeh) { const lv = Math.sin(t * b.sp + b.ph) * .5 + .5, rr = b.rad * (.9 + lv * .15);
+    for (let y = -Math.ceil(rr / ASP); y <= rr / ASP; y++) for (let x = -Math.ceil(rr); x <= rr; x++) { const d = Math.hypot(x, y * ASP) / rr; if (d > 1) continue; const q = R(b.q + x), r = R(b.r + y); if (r >= tableTop) continue;
+      if (d > .8) putE(q, r, 'o', BOKP[b.c][lv > .5 ? 2 : 1]); else if (hash(q, r) < .3 + lv * .35) putE(q, r, d < .4 ? ':' : '.', BOKP[b.c][lv > .6 ? 1 : 0]); } }
+  const fl = Math.sin(t * 11) + Math.sin(t * 6.3) * .7, fo = fl > 1 ? 1 : fl < -1 ? -1 : 0;
+  text(cand.q - 1, cand.r, '(#)', FLAME[1]); put(cand.q, cand.r, '@', FLAME[2]); text(cand.q - 1 + fo, cand.r - 1, '/^\\', FLAME[0]); put(cand.q + fo, cand.r - 1, '#', FLAME[1]); put(cand.q + fo, cand.r - 2, fl > 0 ? '^' : "'", FLAME[0]);
+  for (const k of refl) { const on = Math.sin(t * 1.1 + k.c * 1.7) > -.3; put(k.q, k.r, on ? '@' : 'o', BOKP[k.c][2]); put(k.q + (k.q < gq ? 1 : -1), k.r, '.', BOKP[k.c][on ? 2 : 1]); }
+  drawGrid(dA, dcA);
+  // ---- far half of the railway (behind the village)
+  ta += dt * .34; pT -= dt;
+  for (let k = 0; k < 5; k++) carA[k] = ta - (k === 0 ? 0 : .36 + (k - 1) * .285);
+  carO.sort((a, b) => Math.sin(carA[a]) - Math.sin(carA[b]));
+  clipGlobe(); for (const k of carO) drawCar(k, true); drawPuffs(true, dt); ctx.restore();
+  // ---- the village: solid masses, then its glyphs with flickering windows, stained glass and tree lights
+  ctx.drawImage(vm, 0, 0, W, H);
+  chb = dB; cob = dcB; chb.set(sB); cob.set(cB);
+  for (const w of wins) { const f = Math.sin(t * 1.7 + w.id) + Math.sin(t * 4.3 + w.id * 2) * .4, lv = f > .5 ? 2 : f > -.7 ? 1 : 0;
+    for (let y = 0; y < w.h; y++) for (let x = 0; x < w.w; x++) put(w.q + x, w.r + y, x === 0 ? '[' : x === w.w - 1 ? ']' : y === 0 ? '+' : '#', WIN[x === 0 || x === w.w - 1 ? 2 : lv]); }
+  for (const s of sgl) { const v = Math.sin(t * .8 + s.k * 1.3); put(s.q, s.r, v > .6 ? '@' : '#', SG[s.k % 5][v > -.2 ? 1 : 0]); }
+  for (const l of tree) { const v = Math.sin(t * 1.6 + l.k * 1.9); put(l.q, l.r, v > .1 ? '@' : 'o', LCOL[l.k % 4][v > .7 ? 2 : v > -.2 ? 1 : 0]); }
+  const sp = Math.sin(t * 2.2); put(tree.q, tree.top - 1, '*', STARC[1]); put(tree.q - 1, tree.top - 1, sp > 0 ? '-' : '.', STARC[0]); put(tree.q + 1, tree.top - 1, sp > 0 ? '-' : '.', STARC[0]); put(tree.q, tree.top - 2, sp > 0 ? '|' : "'", STARC[0]);
+  drawGrid(dB, dcB);
+  // ---- near half of the railway, chimney smoke, snow, then the glass over it all
+  clipGlobe();
+  chT -= dt; if (chT <= 0) { chT = .22; const e = chim[(rnd() * chim.length) | 0], p = puffs[pI = (pI + 1) % puffs.length]; p.x = e.x; p.y = e.y; p.vx = 5 + rnd() * 5; p.vy = -(9 + rnd() * 6); p.l = 1; p.far = 0; p.s = 1; }
+  for (const k of carO) drawCar(k, false); drawPuffs(false, dt);
+  stepSnow(t, dt); drawSnow();
+  ctx.restore();
+  ctx.drawImage(over, 0, 0, W, H);
+  // glint on the hot spot, and the music-box key turning on the side of the base
+  { const gx = cxp - RP * .5, gy = cyp - RP * .6, tw = .5 + .5 * Math.sin(t * .9); ctx.fillStyle = '#ffffff'; ctx.globalAlpha = .55 + .45 * tw; ctx.fillText('*', gx - 3.5, gy - 5.5); ctx.globalAlpha = .25 + .5 * tw; ctx.fillText('-', gx - 11, gy - 5.5); ctx.fillText('-', gx + 4, gy - 5.5); ctx.fillText('|', gx - 3.5, gy - 15); ctx.fillText('|', gx - 3.5, gy + 4); ctx.globalAlpha = 1;
+    const kx = keyQ * CW, ky = (keyR + .5) * CH, cs = Math.cos(t * .7); ctx.fillStyle = PAL[BRASS[4]]; ctx.fillText('==', kx, ky - 5.5); ctx.save(); ctx.translate(kx + 3 * CW, ky); ctx.scale(1, Math.max(.14, Math.abs(cs)));
+    ctx.fillStyle = PAL[BRASS[cs > 0 ? 5 : 3]]; ctx.fillText('O', -3.5, -CH * 1.45); ctx.fillText('O', -3.5, CH * .45); ctx.fillText('|', -3.5, -5.5); ctx.restore(); }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

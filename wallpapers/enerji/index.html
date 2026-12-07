@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Enerji Çarpışması</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03030a; }
+  body { background: linear-gradient(90deg, #030818 0%, #070a24 22%, #0b0718 50%, #1c0714 78%, #160410 100%); }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #glow { filter: blur(8px) brightness(1.8) saturate(1.5); mix-blend-mode: screen; opacity: .85; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Clash of two colossal energy auras in ASCII: a blue flame-aura on the left and a red one on the right fire
+// thick beams at each other above a ruined plain. Where they meet, a blinding ball of light slides slowly back
+// and forth as each side gains ground; shockwave rings expand from it, the clouds are blown outward, lightning
+// arcs to the ground and rubble lifts off the cracked earth between broken columns.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+let W, H, DPR, COLS, ROWS, N, chb, cob, sch, sco, mask, prevD, BK = null;
+const PAL = [];
+const P = (r, g, b, a = 1) => PAL.push(`rgba(${r},${g},${b},${a})`) - 1;
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const ease = x => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+const put = (q, r, ch, col) => { if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch; cob[i] = col; };
+const putp = (x, y, ch, col) => put(Math.floor(x / CW), Math.floor(y / CH), ch, col);
+function coreResize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS;
+  chb = new Array(N); cob = new Uint8Array(N); sch = new Array(N); sco = new Uint8Array(N); mask = new Uint8Array(N); prevD = new Float32Array(COLS);
+  if (!BK) BK = PAL.map(() => []);
+}
+const baseCopy = () => { for (let i = 0; i < N; i++) chb[i] = sch[i]; cob.set(sco); };
+// --- cell-mask rasterisers: shapes are stamped into `mask`, then painted (solid underlay) and textured with characters
+let bq0, bq1, br0, br1;
+const boxReset = () => { bq0 = COLS; bq1 = -1; br0 = ROWS; br1 = -1; };
+function capsule(x1, y1, x2, y2, r1, r2, id) {
+  const R = Math.max(r1, r2), q0 = Math.max(0, Math.floor((Math.min(x1, x2) - R) / CW)), q1 = Math.min(COLS - 1, Math.floor((Math.max(x1, x2) + R) / CW)), r0 = Math.max(0, Math.floor((Math.min(y1, y2) - R) / CH)), rr1 = Math.min(ROWS - 1, Math.floor((Math.max(y1, y2) + R) / CH));
+  const dx = x2 - x1, dy = y2 - y1, L = dx * dx + dy * dy + 0.001;
+  for (let r = r0; r <= rr1; r++) for (let q = q0; q <= q1; q++) { const px = (q + 0.5) * CW - x1, py = (r + 0.5) * CH - y1; let u = (px * dx + py * dy) / L; u = u < 0 ? 0 : u > 1 ? 1 : u;
+    const ex = px - dx * u, ey = py - dy * u, rad = r1 + (r2 - r1) * u; if (ex * ex + ey * ey < rad * rad) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (rr1 > br1) br1 = rr1;
+}
+const px_ = new Float32Array(24), py_ = new Float32Array(24);
+function poly(n, id) {
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9; for (let k = 0; k < n; k++) { if (px_[k] < x0) x0 = px_[k]; if (px_[k] > x1) x1 = px_[k]; if (py_[k] < y0) y0 = py_[k]; if (py_[k] > y1) y1 = py_[k]; }
+  const q0 = Math.max(0, Math.floor(x0 / CW)), q1 = Math.min(COLS - 1, Math.floor(x1 / CW)), r0 = Math.max(0, Math.floor(y0 / CH)), r1 = Math.min(ROWS - 1, Math.floor(y1 / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, y = (r + 0.5) * CH; let ins = false;
+    for (let k = 0, j = n - 1; k < n; j = k++) if ((py_[k] > y) !== (py_[j] > y) && x < (px_[j] - px_[k]) * (y - py_[k]) / (py_[j] - py_[k]) + px_[k]) ins = !ins;
+    if (ins) mask[r * COLS + q] = id; }
+  if (q0 < bq0) bq0 = q0; if (q1 > bq1) bq1 = q1; if (r0 < br0) br0 = r0; if (r1 > br1) br1 = r1;
+}
+function paintMask(id, style) { if (bq1 < 0) return; ctx.fillStyle = style; ctx.beginPath();
+  for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) if (mask[r * COLS + q] === id) ctx.rect(q * CW, r * CH, CW, CH);
+  ctx.fill(); }
+const clearMask = () => { for (let r = br0; r <= br1; r++) for (let q = bq0; q <= bq1; q++) mask[r * COLS + q] = 0; };
+function line(x1, y1, x2, y2, col, fix) {
+  const dq = (x2 - x1) / CW, dr = (y2 - y1) / CH, n = Math.ceil(Math.max(Math.abs(dq), Math.abs(dr)) * 1.4) + 1, a = Math.abs(Math.atan2(y2 - y1, x2 - x1)), sl = (x2 - x1) * (y2 - y1) < 0;
+  const ch = fix || (a > 1.2 && a < 1.94 ? '|' : a < 0.3 || a > 2.84 ? '-' : sl ? '/' : '\\');
+  for (let k = 0; k <= n; k++) put(Math.floor((x1 + (x2 - x1) * k / n) / CW), Math.floor((y1 + (y2 - y1) * k / n) / CH), ch, col);
+}
+// drifting cloud band (rows r0..r1): layered sine noise, lit upper rims; `ramp` is 5 palette indices dark -> bright
+function clouds(r0, r1, t, v, kx, th, maxLv, ramp) {
+  prevD.fill(0);
+  const C = COLS, span = r1 - r0;
+  for (let r = r0; r < r1; r++) { if (r < 0 || r >= ROWS) continue; const e = (r - r0) / span, env = Math.sin(Math.min(1, e * 1.25) * Math.PI * 0.8 + 0.15);
+    for (let q = 0; q < C; q++) {
+      const n = Math.sin(q * kx + t * v + Math.sin(r * 0.37 + q * 0.01) * 1.4) * 0.5 + Math.sin(q * kx * 2.3 - t * v * 0.6 + r * 0.7) * 0.3 + Math.sin(q * kx * 5.1 + r * 1.9 + t * v * 1.7) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - th, pd = prevD[q]; prevD[q] = d;
+      if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d / (1 - th) * 1.6);
+      chb[i] = pd <= 0 ? (k > 0.3 ? '@' : '~') : k > 0.75 ? '#' : k > 0.5 ? '%' : k > 0.3 ? '=' : k > 0.14 ? '~' : '-'; cob[i] = ramp[Math.min(maxLv, Math.floor(k * 3.2) + (pd <= 0 ? 2 : pd < 0.06 ? 1 : 0))];
+    } }
+}
+function flush() {
+  const C = COLS;
+  for (const b of BK) b.length = 0;
+  for (let i = 0; i < N; i++) { const ch = chb[i]; if (ch !== undefined && ch !== ' ') BK[cob[i]].push(i); }
+  for (let p = 0; p < PAL.length; p++) { const b = BK[p]; if (!b.length) continue; ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(chb[i], (i % C) * CW, ((i / C) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height); gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+let last = 0, tPrev = 0;
+const T0 = +(location.search.match(/t=([\d.]+)/) || [])[1] || 0, SPD = +(location.search.match(/spd=([\d.]+)/) || [])[1] || 1;   // optional preview controls: ?t=seconds offset, &spd=time scale
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now; const t = now / 1000 * SPD + T0, dt = Math.min(0.1, Math.max(0.001, t - tPrev)); tPrev = t;
+  frame(t, dt); flush();
+}
+addEventListener('resize', () => resize());
+const BLU = [P(236, 250, 255), P(150, 222, 255), P(64, 156, 255), P(34, 86, 226), P(24, 44, 150, .85)];
+const RED = [P(255, 247, 226), P(255, 198, 132), P(255, 100, 62), P(224, 42, 52), P(136, 22, 54, .85)];
+const BALL = [P(255, 255, 255), P(255, 240, 255), P(236, 196, 255), P(190, 130, 255)];
+const CLB = [P(22, 30, 70, .7), P(34, 50, 110, .8), P(52, 80, 160, .9), P(90, 136, 220), P(170, 214, 255)];
+const CLR = [P(60, 20, 40, .7), P(98, 30, 52, .8), P(150, 46, 62, .9), P(220, 90, 80), P(255, 190, 150)];
+const CLV = [P(70, 50, 110, .8), P(110, 84, 160, .9), P(160, 130, 220), P(214, 190, 255), P(255, 246, 255)];
+const GB = [P(18, 22, 50), P(30, 44, 96), P(60, 100, 190), P(140, 196, 255)], GR = [P(44, 18, 34), P(88, 30, 44), P(180, 64, 60), P(255, 170, 130)], GV = [P(40, 30, 60), P(90, 70, 130), P(190, 160, 240), P(255, 244, 255)];
+const FARM = [P(26, 22, 56), P(46, 38, 88), P(100, 90, 170)];
+const RU = [P(30, 28, 54), P(52, 50, 86), P(120, 170, 255), P(255, 150, 120), P(92, 96, 150)];
+const DEB = [P(104, 98, 146), P(140, 186, 255), P(255, 160, 126), P(240, 230, 255)];
+const BOLT = [P(255, 255, 255), P(214, 200, 255), P(150, 130, 240, .8)];
+const RING = [P(255, 255, 255), P(226, 210, 255), P(170, 140, 250, .8), P(110, 90, 200, .55)];
+const STAR = [P(120, 120, 180, .5), P(180, 180, 230, .7)];
+let HR, BY, AX0, AX1, AR, BW, RB, gch, rch, rco, ru, rux, debris, bolts, stars;
+
+function resize() {
+  coreResize(); const C = COLS; seed = 11;
+  HR = Math.round(ROWS * 0.735); BY = H * 0.385; AX0 = W * 0.1; AX1 = W * 0.9; AR = Math.min(H * 0.175, W * 0.115); BW = H * 0.055; RB = H * 0.105;
+  gch = new Array(N); rch = new Array(N); rco = new Uint8Array(N);
+  ru = ru || document.createElement('canvas'); ru.width = C; ru.height = ROWS; rux = ru.getContext('2d'); const im = rux.createImageData(C, ROWS);
+  const solid = (i, r, g, b) => { im.data[i * 4] = r; im.data[i * 4 + 1] = g; im.data[i * 4 + 2] = b; im.data[i * 4 + 3] = 255; };
+  stars = []; for (let k = 0; k < 90; k++) stars.push({ i: Math.floor(rnd() * ROWS * 0.7) * C + Math.floor(rnd() * C), ph: rnd() * 6.3, w: 0.5 + rnd() * 2 });
+  // far broken ridge on the horizon
+  for (let q = 0; q < C; q++) { const ft = Math.round(HR - 1 - Math.abs(Math.sin(q * 0.05 + 1)) * 5 - Math.abs(Math.sin(q * 0.13 + 2)) * 2.5 - (hash(q, 4) < 0.08 ? 2 : 0));
+    for (let r = ft; r < HR; r++) { const i = r * C + q, h = hash(q, r); sch[i] = r === ft ? (h < 0.5 ? '^' : 'A') : h < 0.3 ? '/' : h < 0.6 ? '\\' : ':'; sco[i] = FARM[r === ft ? 2 : h < 0.4 ? 1 : 0]; } }
+  // cracked plain: perspective texture with long fissures radiating from the centre
+  for (let r = HR; r < ROWS; r++) { const d = (r - HR) / (ROWS - HR);
+    for (let q = 0; q < C; q++) { const h = hash(q * 1.3, r * 1.9), x = (q - C / 2) / (0.25 + d * 1.6), cr = Math.sin(x * 0.21 + Math.sin(r * 0.6) * 0.8) * Math.sin(x * 0.047 + 2 + r * 0.13);
+      gch[r * C + q] = Math.abs(cr) < 0.035 ? (x * cr > 0 ? '/' : '\\') : r === HR ? '_' : h < 0.1 ? '_' : h < 0.2 ? ',' : h < 0.42 ? '.' : h < 0.5 ? '-' : h < 0.55 ? 'o' : h < 0.6 ? ':' : ' '; } }
+  // ruins: fluted columns with broken tops, standing on stepped bases; the side facing the clash catches the light
+  const R = (q, r, ch, col) => { if (q < 0 || q >= C || r < 0 || r >= ROWS) return; const i = r * C + q; rch[i] = ch; rco[i] = col; solid(i, 9, 8, 20); };
+  const column = (q0, w, base, hgt, side, cap) => { const rim = side < 0 ? 2 : 3;
+    for (let x = -1; x <= w; x++) for (let y = 0; y < 2; y++) R(q0 + x, base - y, y ? '=' : '#', x === (side < 0 ? w : -1) ? RU[rim] : RU[y ? 4 : 1]);
+    for (let x = 0; x < w; x++) { const jag = cap ? 0 : Math.round(hash(q0 + x, 7) * 1.6 + Math.sin(x * 0.9 + q0) * 1.6), top = hgt - Math.max(0, jag), lit = side < 0 ? x === w - 1 : x === 0, lit2 = side < 0 ? x === w - 2 : x === 1;
+      for (let y = 2; y < top; y++) { const drum = y % 6 === 1; R(q0 + x, base - y, y === top - 1 && !cap ? (hash(x, y + q0) < 0.5 ? ',' : "'") : drum ? '=' : lit ? (side < 0 ? ']' : '[') : x % 2 ? '|' : ':', lit ? RU[rim] : lit2 || drum ? RU[4] : (x + y) % 3 ? RU[1] : RU[0]); } }
+    if (cap) for (let x = -2; x <= w + 1; x++) for (let y = 0; y < 3; y++) R(q0 + x, base - hgt - y, y === 2 ? '_' : y === 1 ? '=' : '#', x === (side < 0 ? w + 1 : -2) || y === 2 ? RU[rim] : RU[y ? 4 : 1]); };
+  const g0 = Math.round(ROWS * 0.9), sc = ROWS / 90;
+  column(Math.round(C * 0.035), 8, g0, Math.round(31 * sc), -1, true); column(Math.round(C * 0.125), 7, g0 - 3, Math.round(18 * sc), -1, false); column(Math.round(C * 0.2), 6, g0 - 6, Math.round(9 * sc), -1, false);
+  const a0 = Math.round(C * 0.8), a1 = Math.round(C * 0.935), ah = Math.round(27 * sc);
+  column(a0, 7, g0 - 2, ah, 1, true); column(a1, 8, g0, ah + 2, 1, true); column(Math.round(C * 0.725), 6, g0 - 6, Math.round(10 * sc), 1, false);
+  for (let x = a0 - 2; x < a1 + 10; x++) { const brk = x > a0 + (a1 - a0) * 0.66 && x < a1 - 3; if (brk) continue; for (let y = 0; y < 4; y++) { const r = g0 - 2 - ah - 3 - y + (x >= a1 - 2 ? -2 + 2 : 0); R(x, r, y === 3 ? '_' : y === 0 ? '=' : hash(x, y) < 0.3 ? ':' : '#', y === 3 || x === a0 - 2 ? RU[3] : RU[y === 0 ? 4 : 1]); } }
+  // rubble blocks strewn at the column feet
+  for (let k = 0; k < 26; k++) { const side = k % 2 ? 1 : -1, q = Math.round(C * (side < 0 ? 0.02 + rnd() * 0.3 : 0.68 + rnd() * 0.3)), r = Math.round(g0 - 8 + rnd() * 12), w = 2 + Math.floor(rnd() * 4);
+    for (let x = 0; x < w; x++) { R(q + x, r, x === (side < 0 ? w - 1 : 0) ? (side < 0 ? ']' : '[') : '#', x === (side < 0 ? w - 1 : 0) ? RU[side < 0 ? 2 : 3] : RU[1]); R(q + x, r - 1, '_', RU[4]); } }
+  rux.putImageData(im, 0, 0);
+  debris = Array.from({ length: 72 }, () => { const s = (rnd() + rnd() + rnd() - 1.5) * 0.5, mx = 5 + rnd() * 7, age = rnd() * mx * 0.9, z = rnd(), vy0 = -(6 + rnd() * 16);   // pre-aged so the air is already full of rubble
+    return { x: W * 0.5 + s * W * 0.62 + s * 16 * age, y: (HR + 1 + rnd() * (ROWS - HR) * 0.6) * CH + vy0 * age - (9 + z * 6) * age * age / 2, vx: s * 16, vy: vy0 - (9 + z * 6) * age, life: mx - age, max: mx, z }; });
+  bolts = Array.from({ length: 4 }, () => ({ life: 0, max: 1, n: 0, p: new Float32Array(32) }));
+}
+
+// flame-shaped aura around a white-hot core; tongues stream upward
+function aura(cx, cy, R, E, t, ph) {
+  const C = COLS, q0 = Math.max(0, Math.floor((cx - R * 1.3) / CW)), q1 = Math.min(C - 1, Math.floor((cx + R * 1.3) / CW)), r0 = Math.max(0, Math.floor((cy - R * 1.8) / CH)), r1 = Math.min(ROWS - 1, Math.floor((cy + R) / CH));
+  for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const X = ((q + 0.5) * CW - cx) / R, Y = (cy - (r + 0.5) * CH) / R; let e;
+    if (Y < 0) e = Math.hypot(X, Y) / (0.8 + 0.05 * Math.sin(Math.atan2(Y, X) * 7 + t * 4 + ph));
+    else { if (Y > 1.75) continue; const sway = 0.13 * Math.sin(Y * 2.6 - t * 4.2 + ph) * Y, w = 0.8 * Math.pow(1 - Y / 1.75, 0.7) * (1 + 0.2 * Math.sin(Y * 6.5 - t * 8 + (X > sway ? 2 : 0) + ph) * Math.min(1, Y * 2)) ; e = Math.abs(X - sway) / (w + 0.001); }
+    if (e > 1) continue;
+    const d0 = Math.hypot(X, Y > 0 ? Y * 0.62 : Y), i = r * C + q, h = hash(q, r + Math.floor(t * 9)), lic = Math.sin(Y * 9 - t * 12 + X * 4 + ph), lv = d0 < 0.3 ? 0 : d0 < 0.52 ? 1 : e < 0.5 ? 2 : e < 0.8 ? 3 : 4;
+    chb[i] = lv === 0 ? '@' : lv === 1 ? (h < 0.5 ? '#' : '@') : lv === 2 ? (lic > 0.3 ? '#' : '%') : lv === 3 ? (lic > 0.2 ? '*' : h < 0.5 ? '^' : '+') : (lic > 0 ? '^' : ':'); cob[i] = E[lv === 4 ? 3 : lv]; }
+}
+function beam(x0, x1, hwK, E, t, dir) {
+  const C = COLS, q0 = Math.max(0, Math.floor(Math.min(x0, x1) / CW)), q1 = Math.min(C - 1, Math.floor(Math.max(x0, x1) / CW)), L = Math.abs(x1 - x0) + 1;
+  for (let q = q0; q <= q1; q++) { const x = (q + 0.5) * CW, u = Math.abs(x - x0) / L, hw = BW * hwK * (0.86 + 0.14 * Math.sin(u * 14 - t * 11) + 0.5 * Math.pow(u, 6)), wob = Math.sin(x * 0.021 - dir * t * 7) * 3.5, yc = BY + wob;
+    const ra = Math.floor((yc - hw * 1.9) / CH), rb = Math.floor((yc + hw * 1.9) / CH), hel = Math.sin(x * 0.045 - dir * t * 9);
+    for (let r = ra; r <= rb; r++) { if (r < 0 || r >= ROWS) continue; const y = (r + 0.5) * CH, v = Math.abs(y - yc) / hw, i = r * C + q;
+      if (v < 1) { const f = Math.sin(q * 0.6 - dir * t * 17 + r * 2.3), lv = v < 0.3 ? 0 : v < 0.58 ? 1 : v < 0.84 ? 2 : 3;
+        chb[i] = lv === 0 ? (f > 0.2 ? '@' : '#') : lv === 1 ? (f > 0.3 ? '=' : '#') : f > 0.4 ? '=' : f > -0.3 ? '-' : '~'; cob[i] = E[lv]; }
+      else { const hy = Math.abs((y - yc) - hel * hw * 1.55) < CH * 0.6 || Math.abs((y - yc) + hel * hw * 1.55) < CH * 0.6; if (hy && u > 0.04) { chb[i] = '~'; cob[i] = E[hel * (y - yc) > 0 ? 2 : 3]; } else if (v < 1.35 && hash(q + Math.floor(t * 9), r) < 0.3) { chb[i] = '.'; cob[i] = E[4]; } } } }
+}
+
+function frame(t, dt) {
+  const C = COLS, bx = W * (0.5 + 0.105 * Math.sin(t * 0.23) + 0.035 * Math.sin(t * 0.61 + 1)), push = Math.cos(t * 0.23), pulse = 0.5 + 0.5 * Math.sin(t * 7), rb = RB * (1 + 0.07 * Math.sin(t * 8.3) + 0.04 * Math.sin(t * 13)), cq = bx / CW, gy = (HR + (ROWS - HR) * 0.3) * CH;
+  baseCopy();
+  for (const s of stars) if (sch[s.i] === undefined && Math.sin(t * s.w + s.ph) > 0) { chb[s.i] = '.'; cob[s.i] = STAR[Math.sin(t * s.w + s.ph) > 0.7 ? 1 : 0]; }
+  ctx.clearRect(0, 0, W, H);
+  // sky glow from both auras and the contact point
+  const glow = (x, y, r, c0, c1, a) => { const gr = ctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${c0},${a})`); gr.addColorStop(0.35, `rgba(${c1},${(a * 0.4).toFixed(3)})`); gr.addColorStop(1, `rgba(${c1},0)`); ctx.fillStyle = gr; ctx.fillRect(x - r, y - r, r * 2, r * 2); };
+  glow(AX0, BY, AR * 3.4, '90,170,255', '30,70,220', 0.5); glow(AX1, BY, AR * 3.4, '255,130,80', '210,40,50', 0.5);
+  glow(bx, BY, rb * 4.6, '255,255,255', '190,150,255', 0.62 + 0.1 * pulse);
+
+  // clouds torn outward from the contact point: blue-lit on the left, red-lit on the right, pale above the ball
+  const cr1 = Math.round(ROWS * 0.31);
+  for (let r = 0; r < cr1; r++) { const e = r / cr1, env = 1 - e * e * 0.9;
+    for (let q = 0; q < C; q++) { const s = Math.abs(q - cq), sg = q < cq ? -1 : 1;
+      const n = Math.sin(s * 0.05 - t * 0.5 + Math.sin(r * 0.4 + s * 0.012) * 1.5 + sg) * 0.5 + Math.sin(s * 0.115 - t * 0.85 + r * 0.8) * 0.3 + Math.sin(s * 0.26 - t * 1.4 + r * 1.9 + sg * 2) * 0.2;
+      const d = (n * 0.5 + 0.5) * env - 0.3 - 0.5 * Math.exp(-s * s / (C * C * 0.012)) * (0.4 + e); if (d <= 0) continue;
+      const i = r * C + q, k = Math.min(1, d * 2.6), near = Math.exp(-s / (C * 0.22)), lvl = Math.min(4, Math.floor(k * 2.6 + near * 2.2 + e * 0.8));
+      chb[i] = k > 0.7 ? '#' : k > 0.45 ? '%' : k > 0.25 ? '=' : k > 0.1 ? '~' : '-'; cob[i] = (s < C * 0.07 ? CLV : sg < 0 ? CLB : CLR)[lvl]; } }
+
+  aura(AX0, BY, AR * (1 + 0.05 * Math.sin(t * 5)), BLU, t, 0); aura(AX1, BY, AR * (1 + 0.05 * Math.sin(t * 5.6 + 2)), RED, t, 2.5);
+  // beams: soft underlay then streaming characters
+  const band = (x0, x1, c, k) => { const hw = BW * 2.5 * k, gr = ctx.createLinearGradient(0, BY - hw, 0, BY + hw); gr.addColorStop(0, `rgba(${c},0)`); gr.addColorStop(0.32, `rgba(${c},.55)`); gr.addColorStop(0.5, 'rgba(255,255,255,.92)'); gr.addColorStop(0.68, `rgba(${c},.55)`); gr.addColorStop(1, `rgba(${c},0)`); ctx.fillStyle = gr; ctx.fillRect(Math.min(x0, x1), BY - hw, Math.abs(x1 - x0), hw * 2); };
+  const kb = 1 + 0.16 * push, kr = 1 - 0.16 * push;
+  band(AX0, bx, '40,120,255', kb); band(bx, AX1, '255,70,50', kr);
+  beam(AX0 + AR * 0.3, bx, kb, BLU, t, 1); beam(AX1 - AR * 0.3, bx, kr, RED, t, -1);
+
+  // shockwave rings: seen edge-on they are tall thin ellipses racing outward from the contact point
+  for (let k = 0; k < 2; k++) { const age = (t * 0.26 + k / 2) % 1, ry = rb * 1.5 + age * H * 0.4, rx = ry * 0.17, lv = age < 0.25 ? 0 : age < 0.5 ? 1 : age < 0.78 ? 2 : 3, n = Math.ceil(ry * 0.7);
+    ctx.strokeStyle = `rgba(200,180,255,${(0.2 * (1 - age)).toFixed(3)})`; ctx.lineWidth = 7; ctx.beginPath(); ctx.ellipse(bx, BY, rx, ry, 0, 0, 6.2832); ctx.stroke();
+    for (let j = 0; j < n; j++) { const a = j / n * 6.2832, sn = Math.sin(a), cs = Math.cos(a), y = BY + sn * ry; if (y > HR * CH - 4) continue;
+      putp(bx + cs * rx, y, Math.abs(sn) > 0.96 ? '=' : Math.abs(sn) < 0.6 ? (cs > 0 ? ')' : '(') : cs * sn > 0 ? '\\' : '/', RING[lv]); } }
+  // the blinding ball at the contact point with a rotating corona of spikes
+  { const R2 = rb * 2.1, q0 = Math.max(0, Math.floor((bx - R2) / CW)), q1 = Math.min(C - 1, Math.floor((bx + R2) / CW)), r0 = Math.max(0, Math.floor((BY - R2) / CH)), r1 = Math.min(ROWS - 1, Math.floor((BY + R2) / CH));
+    ctx.fillStyle = 'rgba(255,250,255,.9)'; ctx.beginPath(); ctx.arc(bx, BY, rb * 0.86, 0, 6.2832); ctx.fill();
+    for (let r = r0; r <= r1; r++) for (let q = q0; q <= q1; q++) { const dx = (q + 0.5) * CW - bx, dy = (r + 0.5) * CH - BY, d = Math.hypot(dx, dy) / rb, i = r * C + q;
+      if (d < 1) { chb[i] = d < 0.62 ? '@' : d < 0.84 ? '#' : '*'; cob[i] = BALL[d < 0.62 ? 0 : d < 0.84 ? 1 : 2]; continue; }
+      const a = Math.atan2(dy, dx), sp = Math.pow(Math.max(0, Math.sin(a * 4 + t * 0.7)), 8) * 1.5 + Math.pow(Math.max(0, Math.sin(a * 7 - t * 1.1 + 1)), 10) * 0.9 + 0.1 + 0.08 * Math.sin(a * 23 + t * 5), len = 1.05 + sp * 1.25 * (0.8 + 0.2 * pulse);
+      if (d < len) { const aa = Math.abs(a), k = (d - 1) / (len - 1 + 0.01); chb[i] = aa < 0.4 || aa > 2.74 ? '-' : aa > 1.17 && aa < 1.97 ? '|' : dx * dy > 0 ? '\\' : '/'; cob[i] = k < 0.35 ? BALL[1] : k < 0.7 ? BALL[2] : (dx < 0 ? BLU[2] : RED[2]); } } }
+
+  // ground: light pools, then textured plain tinted by whichever side is nearer
+  let gr = ctx.createLinearGradient(0, HR * CH, 0, H); gr.addColorStop(0, '#0d0a1c'); gr.addColorStop(1, '#040308'); ctx.fillStyle = gr; ctx.fillRect(0, HR * CH, W, H - HR * CH);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, HR * CH, W, H); ctx.clip(); ctx.translate(bx, gy); ctx.scale(1, 0.28);
+  gr = ctx.createRadialGradient(0, 0, 0, 0, 0, W * 0.5); gr.addColorStop(0, `rgba(230,210,255,${(0.5 + 0.1 * pulse).toFixed(3)})`); gr.addColorStop(0.3, 'rgba(130,100,220,.22)'); gr.addColorStop(1, 'rgba(60,40,160,0)'); ctx.fillStyle = gr; ctx.beginPath(); ctx.arc(0, 0, W * 0.5, 0, 6.2832); ctx.fill(); ctx.restore();
+  for (let r = HR; r < ROWS; r++) { const d = (r - HR) / (ROWS - HR), yk = Math.exp(-Math.pow((d - 0.3) * 2.2, 2));
+    for (let q = 0; q < C; q++) { const i = r * C + q, ch = gch[i]; if (ch === ' ') continue; const s = Math.abs(q - cq) / C, I = Math.exp(-s * s * 14) * yk * (0.9 + 0.1 * pulse) + (ch === '/' || ch === '\\' ? 0.25 : 0), lv = I > 0.75 ? 3 : I > 0.42 ? 2 : I > 0.16 ? 1 : 0;
+      chb[i] = ch; cob[i] = (s < 0.045 ? GV : q < cq ? GB : GR)[lv]; } }
+  // dust rings rolling across the plain
+  for (let k = 0; k < 2; k++) { const age = (t * 0.22 + k / 2) % 1, rx = 40 + age * W * 0.56, ry = rx * 0.15, n = Math.ceil(rx * 0.5), lv = age < 0.3 ? 1 : age < 0.65 ? 2 : 3;
+    for (let j = 0; j < n; j++) { const a = j / n * 6.2832, x = bx + Math.cos(a) * rx, y = gy + Math.sin(a) * ry + Math.sin(a * 7 + k) * 2; if (y < HR * CH + 2) continue; putp(x, y, Math.sin(a) > 0.2 ? '=' : '~', RING[lv]); if (age < 0.6) putp(x, y - CH, hash(j, k) < 0.4 ? ':' : '.', RING[3]); } }
+
+  // ruins
+  ctx.imageSmoothingEnabled = false; ctx.drawImage(ru, 0, 0, C * CW, ROWS * CH); ctx.imageSmoothingEnabled = true;
+  for (let i = 0; i < N; i++) if (rch[i] !== undefined) { chb[i] = rch[i]; cob[i] = rco[i]; }
+
+  // debris lifting off the ground around the contact point
+  for (const e of debris) {
+    if (e.life <= 0) { if (Math.random() < 0.08) { const s = (Math.random() + Math.random() + Math.random() - 1.5) * 0.5; e.x = bx + s * W * 0.62; e.y = (HR + 1 + Math.random() * (ROWS - HR) * 0.6) * CH; e.vx = s * 16; e.vy = -(6 + Math.random() * 16); e.max = e.life = 5 + Math.random() * 7; } continue; }
+    e.life -= dt; e.vy -= (9 + e.z * 6) * dt; e.x += (e.vx + Math.sin(t * 0.9 + e.max) * 5) * dt; e.y += e.vy * dt; if (e.y < H * 0.05) e.life = 0;
+    const q = Math.floor(e.x / CW), r = Math.floor(e.y / CH), k = Math.min(1, (e.max - e.life) * 2, e.life), rim = DEB[e.x < bx ? 1 : 2], tw = Math.floor(t * (1 + e.z * 2) + e.max * 3) % 3;
+    if (k < 0.3) { put(q, r, '.', DEB[0]); continue; }
+    if (e.z > 0.8) { ctx.fillStyle = '#1b1830'; ctx.beginPath(); ctx.moveTo(q * CW + CW * 0.9, r * CH); ctx.lineTo(q * CW + CW * 2.3, r * CH); ctx.lineTo(q * CW + CW * 3, r * CH + CH); ctx.lineTo(q * CW + CW * 2, r * CH + CH * 2); ctx.lineTo(q * CW + CW * 0.7, r * CH + CH * 2); ctx.lineTo(q * CW, r * CH + CH * 0.9); ctx.fill(); put(q, r, '/', rim); put(q + 1, r, tw ? '#' : '%', DEB[0]); put(q + 2, r, '\\', rim); put(q, r + 1, '\\', DEB[0]); put(q + 1, r + 1, '_', rim); put(q + 2, r + 1, '/', DEB[0]); }
+    else if (e.z > 0.5) { put(q, r, tw === 0 ? '<' : tw === 1 ? '[' : '{', rim); put(q + 1, r, tw === 0 ? '>' : tw === 1 ? ']' : '}', DEB[0]); }
+    else put(q, r, e.z > 0.25 ? (tw ? 'o' : '*') : tw ? '.' : ',', e.z > 0.25 ? rim : DEB[0]);
+  }
+
+  // lightning arcing from the ball to the ground and the clouds
+  ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const b of bolts) {
+    if (b.life <= 0) { if (Math.random() < 0.05) { const up = Math.random() < 0.35, a = up ? -1.57 + (Math.random() - 0.5) * 2 : 1.57 + (Math.random() - 0.5) * 1.7, ex = bx + Math.cos(a) * H * (up ? 0.5 : 0.62), ey = up ? Math.random() * H * 0.12 : (HR + 1 + Math.random() * 6) * CH, sx = bx + Math.cos(a) * rb * 0.8, sy = BY + Math.sin(a) * rb * 0.8;
+        b.n = 13; const bl = Math.hypot(ex - sx, ey - sy), nx = -(ey - sy) / bl, ny = (ex - sx) / bl; let off = 0; for (let j = 0; j < b.n; j++) { const u = j / (b.n - 1); off = j === 0 || j === b.n - 1 ? 0 : off * 0.55 + (Math.random() - 0.5) * bl * 0.17; b.p[j * 2] = sx + (ex - sx) * u + nx * off; b.p[j * 2 + 1] = sy + (ey - sy) * u + ny * off; } b.max = b.life = 0.22 + Math.random() * 0.2; } continue; }
+    b.life -= dt; const k = b.life / b.max, fl = Math.sin(b.life * 60) > -0.3; if (!fl) continue;
+    ctx.strokeStyle = `rgba(235,225,255,${(0.9 * k + 0.1).toFixed(3)})`; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(b.p[0], b.p[1]); for (let j = 1; j < b.n; j++) ctx.lineTo(b.p[j * 2], b.p[j * 2 + 1]); ctx.stroke();
+    for (let j = 1; j < b.n; j++) line(b.p[j * 2 - 2], b.p[j * 2 - 1], b.p[j * 2], b.p[j * 2 + 1], BOLT[k > 0.5 ? 0 : 1]);
+  }
+}
+resize();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

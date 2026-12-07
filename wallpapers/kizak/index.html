@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Noel Baba'nın Kızağı</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #040716; }
+  body { background: linear-gradient(180deg, #030514 0%, #070d2a 28%, #0f1a44 52%, #1a2a5e 66%, #121e48 76%, #0a1230 100%); }
+  #glow { filter: blur(7px) brightness(1.65) saturate(1.4); mix-blend-mode: screen; opacity: .85; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+</style>
+</head>
+<body>
+<canvas id="glow"></canvas>
+<canvas id="c"></canvas>
+<script>
+// Santa's sleigh and four galloping reindeer fly in an arc across a huge full moon, in ASCII: they turn
+// into dark silhouettes where they cross the disc (the lead reindeer's red nose keeps glowing), a golden
+// stardust trail drifts behind, lit clouds slide past, and below lies a snowy village of gabled roofs,
+// smoking chimneys, twinkling windows and a church tower whose clock shows the real time. Snow at 3 depths.
+const FPS = 20, CW = 7, CH = 11, ASP = CH / CW;
+const c = document.getElementById('c'), g = document.getElementById('glow');
+const ctx = c.getContext('2d'), gctx = g.getContext('2d');
+const under = document.createElement('canvas'), uctx = under.getContext('2d');   // static soft light layer
+let W, H, DPR, COLS, ROWS, N, S, chb, cob, sch, sco, dch, dco, buckets;
+const PAL = [], CHS = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
+const P = (r, g, b, a = 1) => (PAL.push(`rgba(${r | 0},${g | 0},${b | 0},${a})`), PAL.length - 1);
+const ramp = (a, b, n) => Array.from({ length: n }, (_, i) => { const k = i / (n - 1), a0 = a[3] === undefined ? 1 : a[3], b0 = b[3] === undefined ? 1 : b[3];
+  return P(a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k, +(a0 + (b0 - a0) * k).toFixed(2)); });
+const put = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const putE = (q, r, ch, col) => { q |= 0; r |= 0; if (q < 0 || r < 0 || q >= COLS || r >= ROWS) return; const i = r * COLS + q; if (chb[i]) return; chb[i] = ch.charCodeAt(0); cob[i] = col; };
+const text = (q, r, s, col) => { for (let i = 0; i < s.length; i++) if (s[i] !== ' ') put(q + i, r, s[i], col); };
+const hash = (a, b) => { const s = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return s - Math.floor(s); };
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const R = Math.round, rnd = Math.random;
+function glow(x, y, r, rgb, a) { const gr = uctx.createRadialGradient(x, y, 0, x, y, r); gr.addColorStop(0, `rgba(${rgb},${a})`); gr.addColorStop(1, `rgba(${rgb},0)`); uctx.fillStyle = gr; uctx.fillRect(x - r, y - r, r * 2, r * 2); }
+let sky, mq, mrw, MR, hz, stars, fl, smoke, chim, dust, wins, far, ck, bands, lastX = 0;
+
+const STAR = ramp([120, 140, 205, .45], [255, 250, 232, 1], 3);
+const MOON = ramp([128, 124, 122, .95], [255, 250, 226, 1], 6), HALO = ramp([150, 165, 220, .2], [235, 235, 220, .6], 3);
+const CLOUD = ramp([44, 56, 104, .55], [130, 148, 200, .9], 4), CLIT = ramp([120, 126, 160, .9], [236, 234, 226, 1], 4);
+const SIL = P(12, 10, 28), NOSE = P(255, 40, 30), NOSEG = P(255, 110, 80, .7);
+const DEER = [P(120, 76, 44), P(168, 112, 62), P(206, 150, 90)], ANT = P(214, 190, 140), EYE = P(20, 14, 12);
+const WHITE = P(245, 245, 250), RED = P(226, 40, 46), CRIM = P(176, 26, 40), GOLD = P(255, 205, 80), SKIN = P(250, 196, 160), SACK = P(60, 150, 84), SACK2 = P(40, 110, 64);
+const DUST = [P(255, 252, 220), P(255, 226, 120), P(255, 190, 70, .9), P(230, 150, 50, .65), P(190, 110, 40, .4)];
+const HILL = ramp([30, 44, 92, .85], [96, 120, 180, 1], 4), PINE = ramp([12, 44, 46], [28, 88, 70], 3), PSNOW = P(190, 210, 242);
+const SNOW = ramp([60, 82, 142], [240, 246, 255], 6), GRD = ramp([38, 56, 112, .8], [150, 176, 228, 1], 5);
+const WALLS = [ramp([70, 44, 34], [150, 100, 64], 3), ramp([52, 60, 88], [116, 128, 166], 3), ramp([96, 40, 40], [170, 78, 62], 3)];
+const TILE = [P(74, 34, 46), P(112, 50, 56), P(150, 70, 66)], BRICK = P(168, 78, 60), BRICKD = P(120, 54, 48);
+const WIN = [P(255, 176, 76), P(255, 212, 118), P(255, 238, 180)], FARL = [P(255, 200, 110, .5), P(255, 226, 150, 1)];
+const STONE = ramp([56, 64, 96], [142, 152, 190], 4), CLOCK = P(255, 240, 190), HAND = P(30, 20, 30), BELL = P(240, 190, 80);
+const SMOKE = ramp([165, 172, 200, .7], [95, 105, 145, .22], 4), FL = [P(135, 155, 210, .5), P(190, 205, 240, .75), P(250, 252, 255, 1)], ICE = P(165, 212, 255, .95);
+
+const DEERA = ['           \\|/|/', '            \\Y/__', '  ._______./@@@o_>', ' ~/@@@@@@@@@@@@/', '  \\@@@@@@@@@@@/', '  /|/        \\|\\', ' / /          \\ \\'];
+const DEERB = ['           \\|/|/', '            \\Y/__', '  ._______./@@@o_>', ' ~/@@@@@@@@@@@@/', '  \\@@@@@@@@@@@/', '   \\\\\\      ///', '    \\\\\\    ///'];
+const SLEIGH = ['               ,*.', '      .@@.    /###\\', '     @@@@@@   (o_o)', '    @@@@@@@@ /#####\\  _', ' |\\_@@@@@@@@_|#####|_/ )', ' \\####################/', '  \\__________________/', " ~====================='"];
+const SKEY   = ['               www', '      gggg    rrrrr', '     gggggg   wsssw', '    gggggggg rrrrrrr  y', ' yyyggGgggggyrrrwrrryy y', ' RRRRRyRRRRRRRRyRRRRRRR', '  yyyyyyyyyyyyyyyyyyyy', ' yyyyyyyyyyyyyyyyyyyyyyy'];
+const inMoon = (q, r) => { const dx = (q - mq) / ASP, dy = r - mrw; return dx * dx + dy * dy < MR * MR; };
+const pathY = x => ROWS * .43 - Math.sin(clamp(x / COLS * .8 + .1, 0, 1) * Math.PI) * ROWS * .185;
+
+function pine(x, base, h) {
+  for (let y = 0; y < h; y++) { const half = Math.floor(y * .42) + (y % 3 === 2 ? 1 : 0), r = base - h + y;
+    for (let dx = -half; dx <= half; dx++) { const e = half - Math.abs(dx), n = hash(x + dx, r), snow = (y % 3 === 2 && e < 2) || y < 2 || n < .1;
+      put(x + dx, r, y === 0 ? '^' : e === 0 ? (dx < 0 ? '/' : '\\') : n < .5 ? '#' : '*', snow ? PSNOW : PINE[dx < 0 ? 2 : n < .5 ? 1 : 0]); } }
+}
+function house(q0, base, w, wh, rh, id) {
+  const top = base - wh, mid = q0 + (w >> 1), WL = WALLS[id % 3];
+  for (let y = 0; y < wh + 3; y++) for (let x = 0; x < w; x++) { const n = hash(q0 + x, y + id), e = x === 0 || x === w - 1;
+    put(q0 + x, top + y, e ? '|' : id % 3 === 2 ? ((x + (y % 2) * 2) % 4 === 0 ? '|' : '_') : y % 2 ? '=' : n < .2 ? '~' : '-', WL[e ? 2 : n < .2 ? 0 : 1]); }
+  for (let k = 0; k < rh; k++) { const half = R((k + 1) * (w / 2 + 2) / rh), r = top - rh + k;
+    for (let x = -half; x <= half; x++) { const e = half - Math.abs(x), n = hash(mid + x, r);
+      if (e < 4 || k < 2) put(mid + x, r, e === 0 ? (x < 0 ? '.' : ',') : n < .45 ? '#' : n < .8 ? '@' : '%', SNOW[e === 0 ? 3 : x < 0 ? 4 : 5]);
+      else put(mid + x, r, (mid + x) % 3 ? ':' : '|', WL[k === rh - 1 ? 0 : 1]); } }
+  for (let x = -2; x <= w + 1; x++) { const n = hash(q0 + x, id * 3.3); if (n < .4) put(q0 + x, top, n < .2 ? '!' : "'", ICE); }
+  if (rh > 5) { text(mid - 1, top - 3, '(#)', WIN[1]); }
+  const cxo = R(w * .25) * (id % 2 ? 1 : -1), k0 = Math.ceil(Math.abs(cxo) * rh / (w / 2 + 2)), cr = top - rh + k0;
+  for (let y = -3; y <= 0; y++) for (let x = -1; x <= 1; x++) put(mid + cxo + x, cr + y, (x + y) & 1 ? 'H' : '#', BRICK);
+  text(mid + cxo - 2, cr - 4, '.@#@.', SNOW[5]);
+  chim.push({ q: mid + cxo, r: cr - 5, big: 0 });
+  for (let wq = q0 + 2; wq + 5 < q0 + w - 1; wq += 7) wins.push({ q: wq, r: top + 1, w: 5, h: Math.min(3, wh - 2), id: id * 13 + wq, wl: WL[2] });
+}
+
+function build() {
+  mq = COLS * .57; mrw = ROWS * .335; MR = 23.5 * S; hz = R(ROWS * .64); chim = []; wins = []; smoke = []; dust = []; far = [];
+  // the moon: limb darkening, soft maria and a few rimmed craters
+  const craters = [[-.42, -.3, .2], [.3, -.5, .13], [.45, .25, .22], [-.15, .45, .16], [-.6, .28, .1], [.05, -.1, .09], [.62, -.18, .08]];
+  for (let r = Math.floor(mrw - MR); r <= mrw + MR; r++) for (let q = Math.floor(mq - MR * ASP); q <= mq + MR * ASP; q++) {
+    const dx = (q - mq) / ASP / MR, dy = (r - mrw) / MR, d2 = dx * dx + dy * dy; if (d2 >= 1) continue;
+    let v = 1.02 - d2 * .34 + (hash(q, r) - .5) * .16 + (-dx - dy) * .06;
+    const m = Math.sin(dx * 5.2 + 1.3) * Math.sin(dy * 4.1 + .5) + Math.sin(dx * 2.3 - dy * 3.1 + 2) * .7 + Math.sin(dx * 9 + dy * 7) * .2;
+    if (m > .55) v -= .2 + Math.min(.2, (m - .55) * .5);
+    for (const k of craters) { const cd = Math.hypot(dx - k[0], dy - k[1]) / k[2]; if (cd < .75) v -= .2 * (1 - cd * .5); else if (cd < 1.05) v += (dx - k[0] + dy - k[1]) / k[2] * .13 + .05; }
+    const lv = clamp(Math.floor(v * 6), 0, 5);
+    put(q, r, ':+o%#@'[lv], MOON[lv]);
+  }
+  glow(mq * CW, mrw * CH, MR * CH * 2.4, '200,215,255', .36); glow(mq * CW, mrw * CH, MR * CH * 1.25, '255,245,215', .16);
+  // far snowy hills with tiny village lights
+  for (let q = 0; q < COLS; q++) { const ht = R(hz - S * (4 + 3 * Math.sin(q * .028 + 2) + 2.2 * Math.sin(q * .07) + 1.2 * Math.sin(q * .19 + 1)));
+    for (let r = ht; r < ROWS; r++) { const d = r - ht, n = hash(q, r);
+      if (d === 0) put(q, r, n < .5 ? '_' : '~', HILL[3]); else if (n < .5) put(q, r, n < .15 ? '~' : n < .3 ? '-' : n < .4 ? ':' : '.', HILL[clamp(2 - (d >> 2) + (n < .08 ? 1 : 0), 0, 3)]); }
+    if (hash(q, 5) < .13) far.push({ q, r: ht + 1 + (hash(q, 6) * 4 | 0), ph: hash(q, 7) * 6.3 });
+    if (hash(q, 8) < .12) pine(q, ht + 2, R((3 + hash(q, 9) * 4) * S)); }
+  // snowy ground behind the houses
+  const gb = R(ROWS * .775);
+  for (let q = 0; q < COLS; q++) { const gt = gb + R(Math.sin(q * .05) * 1.2);
+    for (let r = gt; r < ROWS; r++) { const n = hash(q, r), drift = Math.sin(q * .06 + r * .42 + Math.sin(r * .21 + q * .023) * 2.6) * .5 + .5, v = clamp(drift * .8 + (n - .5) * .22 + .1, 0, .999);
+      if (r === gt) put(q, r, '_', GRD[4]); else if (v > .2) put(q, r, v > .8 ? '=' : v > .62 ? '~' : v > .42 ? '-' : v > .3 ? ':' : '.', GRD[Math.floor(v * 5)]); } }
+  // church: nave, tall clock tower, spire with a cross
+  const cx = R(COLS * .215), cb = R(ROWS * .82), tw = R(8 * S), tt = R(ROWS * .45), nw = R(22 * S), nt = cb - R(13 * S);
+  for (let r = nt; r <= cb; r++) for (let q = cx + tw; q <= cx + tw + nw; q++) { const n = hash(q, r); put(q, r, (q + (r % 2) * 2) % 4 === 0 ? '|' : n < .6 ? '#' : '=', STONE[n < .2 ? 0 : 1]); }
+  for (let k = 0; k < R(9 * S); k++) { const r = nt - R(9 * S) + k; for (let q = cx + tw - 1; q <= cx + tw + nw + 2; q++) { const top2 = k < 2 || hash(q, r) < .25; if (q - (cx + tw) >= -1 && k >= (R(9 * S) - 1) * 0) put(q, r, top2 ? (hash(q, r) < .5 ? '#' : '@') : '/', top2 ? SNOW[k < 2 ? 5 : 4] : TILE[k % 3]); } }
+  for (let i = 0; i < 3; i++) { const wq = cx + tw + 4 + i * R(6 * S); wins.push({ q: wq, r: nt + 3, w: 3, h: 5, id: 500 + i, wl: STONE[3], arch: 1 }); }
+  for (let r = tt; r <= cb; r++) for (let q = cx - tw; q <= cx + tw; q++) { const n = hash(q, r), e = Math.abs(q - cx) === tw; put(q, r, e ? '|' : (q + (r % 2) * 2) % 4 === 0 ? '|' : n < .6 ? '#' : '=', STONE[e ? 3 : q < cx - tw + 3 ? 2 : n < .2 ? 0 : 1]); }
+  for (let q = cx - tw - 1; q <= cx + tw + 1; q++) { put(q, tt, '=', STONE[3]); put(q, tt - 1, hash(q, 1) < .5 ? '@' : '#', SNOW[5]); put(q, tt + R(16 * S), '=', STONE[3]); put(q, tt + R(16 * S) - 1, '~', SNOW[5]); }
+  const sh = R(15 * S);
+  for (let k = 0; k < sh; k++) { const half = R((k + 1) * (tw + 1) / sh), r = tt - 1 - sh + k; for (let x = -half; x <= half; x++) { const e = half - Math.abs(x); put(cx + x, r, e === 0 ? (x < 0 ? '/' : '\\') : x < 0 && e < 3 ? '#' : (k + x) % 2 ? '/' : ':', e === 0 || (x < 0 && e < 3) ? SNOW[x < 0 ? 5 : 3] : TILE[x < 0 ? 2 : 1]); } }
+  text(cx, tt - sh - 4, '|', GOLD); text(cx - 1, tt - sh - 3, '-+-', GOLD); text(cx, tt - sh - 2, '|', GOLD);
+  ck = { q: cx, r: tt + R(8 * S), bq: cx, br: tt + R(19 * S) };
+  for (let dy = -5; dy <= 5; dy++) for (let dx = -8; dx <= 8; dx++) { const d = Math.hypot(dx / 7.2, dy / 4.5); if (d > 1.1) continue; const tick = d > .62 && d <= .84 && (dx === 0 || dy === 0);
+    put(cx + dx, ck.r + dy, d > .84 ? (Math.abs(dy) < 3 ? (dx < 0 ? '(' : ')') : '=') : tick ? (dx === 0 ? '|' : '-') : hash(dx, dy) < .5 ? '#' : '@', d > .84 ? GOLD : tick ? HAND : CLOCK); }
+  glow((cx + .5) * CW, ck.r * CH, 70 * S, '255,220,150', .3);
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -3; dx <= 3; dx++) put(cx + dx, ck.br + dy, dy === -2 ? (Math.abs(dx) === 3 ? ' ' : '_') : Math.abs(dx) === 3 ? '|' : ' ', STONE[3]);
+  for (let dy = 0; dy < 6; dy++) for (let dx = -2; dx <= 1; dx++) put(cx + dx, cb - dy, dy === 5 ? '_' : dx === -2 || dx === 1 ? '|' : ':', dy === 5 || dx === -2 || dx === 1 ? STONE[3] : WALLS[0][0]);
+  // a street of snow-roofed houses, pines between them
+  let x = R(2 * S), id = 1;
+  while (x < COLS - 6) { const w = R((15 + hash(id, 1) * 11) * S), wh = R((5 + hash(id, 2) * 3) * S), rh = R((6 + hash(id, 3) * 3) * S), base = R(ROWS * .805) + (hash(id, 4) * 4 | 0);
+    if (x + w > cx - tw - 3 && x < cx + tw + nw + 4) { x = cx + tw + nw + 5; continue; }
+    house(x, base, w, wh, rh, id); const gap = 2 + (hash(id, 5) * 5 | 0); if (gap > 3) pine(x + w + (gap >> 1) + 1, base + 2, R((7 + hash(id, 6) * 5) * S)); x += w + gap; id++; }
+  // near rooftops along the bottom edge, with big brick chimneys
+  const peaks = [[.07, .875], [.31, .9], [.52, .86], [.78, .88], [.985, .87]];
+  for (const [px, py] of peaks) { const pq = R(COLS * px), pr = R(ROWS * py);
+    for (let r = pr; r < ROWS; r++) { const half = R((r - pr + 1) * 2.4); for (let dx = -half; dx <= half; dx++) { const e = half - Math.abs(dx), q = pq + dx, n = hash(q, r);
+      if (e < 7) put(q, r, e === 0 ? (dx < 0 ? '.' : ',') : e > 4 && n < .4 ? '~' : n < .5 ? '#' : n < .8 ? '@' : '%', SNOW[e === 0 ? 3 : e > 4 ? 3 : dx < 0 ? 5 : 4]);
+      else put(q, r, (q + r * 2) % 6 === 0 ? '|' : r % 2 ? '_' : '=', TILE[n < .2 ? 2 : dx < 0 ? 1 : 0]); } } }
+  for (const [px, py, bw] of [[.445, .8, 4], [.84, .815, 5], [.13, .835, 3]]) { const q0 = R(COLS * px), r0 = R(ROWS * py);
+    for (let r = r0; r < r0 + R(11 * S); r++) for (let dx = -bw; dx <= bw; dx++) { const o = dx + (r % 2) * 2 + 40; put(q0 + dx, r, o % 4 === 0 ? '|' : '_', dx < -bw + 2 ? BRICK : BRICKD); }
+    for (let dx = -bw - 1; dx <= bw + 1; dx++) { put(q0 + dx, r0, '=', STONE[3]); put(q0 + dx, r0 - 1, hash(dx, q0) < .5 ? '@' : '#', SNOW[5]); if (Math.abs(dx) < bw) put(q0 + dx, r0 - 2, hash(dx, q0 + 1) < .6 ? '#' : '~', SNOW[4]); }
+    chim.push({ q: q0, r: r0 - 3, big: 1 }); }
+  stars = Array.from({ length: 170 }, () => ({ q: rnd() * COLS | 0, r: rnd() * hz * .9 | 0, ph: rnd() * 6.3, b: rnd() }));
+  fl = Array.from({ length: 500 }, (_, i) => ({ x: rnd() * COLS, y: rnd() * ROWS, z: i < 260 ? 0 : i < 420 ? 1 : 2, ph: rnd() * 6.3, v: .7 + rnd() * .6 }));
+  bands = [{ r0: ROWS * .14, h: 5 * S, sp: .9, ph: 0, k: .034 }, { r0: ROWS * .52, h: 6 * S, sp: 1.5, ph: 40, k: .027 }, { r0: ROWS * .3, h: 3.5 * S, sp: .55, ph: 90, k: .05 }];
+  sky = new Uint8Array(N); for (let i = 0; i < N; i++) sky[i] = sch[i] === 0 || (sco[i] >= MOON[0] && sco[i] <= MOON[5]) ? 1 : 0;
+}
+
+function draw(t) {
+  for (const s of stars) { const tw = Math.sin(t * (.7 + s.b * 1.6) + s.ph); if (tw > -.4) putE(s.q, s.r, s.b > .8 && tw > .5 ? '+' : s.b > .5 ? '*' : '.', STAR[s.b > .8 ? 2 : tw > .3 ? 1 : 0]); }
+  // shimmering halo just outside the moon's edge
+  for (let r = Math.floor(mrw - MR * 1.35); r <= mrw + MR * 1.35; r++) { if (r < 0 || r >= hz) continue; for (let q = Math.floor(mq - MR * 1.35 * ASP); q <= mq + MR * 1.35 * ASP; q++) {
+    const d = Math.hypot((q - mq) / ASP, r - mrw) / MR; if (d >= 1 && d < 1.35 && hash(q + (t * 2 | 0) * 5, r) < (1.35 - d) * 1.1) putE(q, r, d < 1.1 ? ':' : '.', HALO[d < 1.08 ? 2 : d < 1.2 ? 1 : 0]); } }
+  // cloud bands drifting at different speeds; where they cross the moon they catch its light
+  for (const b of bands) for (let r = Math.floor(b.r0 - b.h); r <= b.r0 + b.h; r++) { const fall = 1 - Math.pow((r - b.r0) / b.h, 2);
+    for (let q = 0; q < COLS; q++) { const xx = q - t * b.sp + b.ph, d = Math.sin(xx * b.k + Math.sin(r * .3 + xx * .01) * 1.2) * .6 + Math.sin(xx * b.k * 2.7 + r * .5) * .25 + Math.sin(xx * .11 + r * .9) * .12 + fall * .75 - .82;
+      if (d < .04 || r < 0 || !sky[r * COLS + q]) continue; const lv = Math.min(3, d * 9 | 0); put(q, r, '.:-=~*#'[Math.min(6, 1 + (d * 14 | 0))], inMoon(q, r) ? CLIT[lv] : CLOUD[lv]); } }
+  // far snow (sky only), village lights, smoke
+  const wind = .05 + Math.sin(t * .23) * .05;
+  for (const f of fl) { const sp = (f.z === 0 ? .11 : f.z === 1 ? .2 : .34) * f.v; f.y += sp; f.x += wind * (1 + f.z) + Math.sin(t * .9 + f.ph) * .05 * (1 + f.z);
+    if (f.y >= ROWS) { f.y = -1; f.x = rnd() * COLS; } if (f.x >= COLS) f.x -= COLS; if (f.x < 0) f.x += COLS;
+    if (f.z === 0 && f.y < hz) putE(f.x, f.y, '.', FL[0]); }
+  for (const l of far) { const on = Math.sin(t * 1.3 + l.ph) > -.5; put(l.q, l.r, on ? 'o' : '.', FARL[on ? 1 : 0]); }
+  for (const k of chim) if (rnd() < (k.big ? .7 : .3)) smoke.push({ x: k.q + (rnd() - .5) * (k.big ? 4 : 1), y: k.r, vx: .02 + rnd() * .05, vy: -(.1 + rnd() * .12), life: 0, max: (k.big ? 90 : 55) + rnd() * 50, big: k.big });
+  let n = 0;
+  for (const s of smoke) { s.life++; s.x += s.vx + Math.sin(t * .8 + s.y * .25) * .05; s.y += s.vy; s.vx += .0015; if (s.life >= s.max || s.y < 0) continue; smoke[n++] = s;
+    const k = s.life / s.max, q = R(s.x), r = R(s.y); put(q, r, k < .2 ? '@' : k < .45 ? 'O' : k < .7 ? 'o' : '.', SMOKE[Math.min(3, k * 4 | 0)]);
+    if (s.big && k < .7) { putE(q + 1, r, k < .4 ? 'O' : 'o', SMOKE[Math.min(3, (k * 4 | 0) + 1)]); putE(q - 1, r, 'o', SMOKE[Math.min(3, (k * 4 | 0) + 1)]); } }
+  smoke.length = n;
+  for (const w of wins) { const f = Math.sin(t * 2.3 + w.id) + Math.sin(t * 6.1 + w.id * 2) * .5, col = WIN[f > .6 ? 2 : f > -.8 ? 1 : 0];
+    for (let y = 0; y < w.h; y++) for (let x = 0; x < w.w; x++) { if (w.arch && y === 0 && x !== 1) continue; put(w.q + x, w.r + y, w.arch ? (y === 0 ? '^' : x === 1 ? '|' : '#') : x === 0 || x === w.w - 1 ? '|' : x === 2 ? '+' : '#', !w.arch && (x === 0 || x === w.w - 1) ? w.wl : col); }
+    if (!w.arch) for (let x = 0; x < w.w; x++) put(w.q + x, w.r + w.h, '~', SNOW[5]); }
+  // church clock (real time) and swinging bell
+  const now = new Date(), ma = (now.getMinutes() + now.getSeconds() / 60) / 60 * 6.2832, ha = ((now.getHours() % 12) + now.getMinutes() / 60) / 12 * 6.2832;
+  for (let k = 1; k <= 5; k++) put(ck.q + R(Math.sin(ma) * k * 1.1), ck.r - R(Math.cos(ma) * k * .7), ' ', HAND);
+  for (let k = 1; k <= 3; k++) { const q = ck.q + R(Math.sin(ha) * k * 1.05), r = ck.r - R(Math.cos(ha) * k * .66); put(q, r, ' ', HAND); put(q + 1, r, ' ', HAND); }
+  put(ck.q, ck.r, ' ', HAND);
+  const sw = R(Math.sin(t * 2.2) * 1.3); text(ck.bq - 1 + sw, ck.br - 1, '/^\\', BELL); text(ck.bq - 1 + sw, ck.br, '(_)', BELL); put(ck.bq + sw * 2, ck.br + 1, 'o', BELL);
+  // the sleigh train follows an arc; everything over the moon's disc is drawn as a silhouette
+  const span = COLS + 150, hx = ((t + 14) * 8.5) % span - 22; if (hx < lastX) dust.length = 0; lastX = hx;
+  const sx = R(hx) - 15 * 4 - 3 - 26, sy = R(pathY(sx + 12) + Math.sin(t * 2.1 + 4) * .7) - 2;
+  for (let q = sx + 22; q < hx - 14; q++) { const r = R(pathY(q) + 2.6 + Math.sin(t * 2.6 + q * .08) * .3); if (q >= 0 && q < COLS) put(q, r, (q & 7) === 0 ? 'o' : '-', inMoon(q, r) ? SIL : GOLD); }
+  for (let j = 0; j < SLEIGH.length; j++) { const s = SLEIGH[j], kk = SKEY[j]; for (let i = 0; i < s.length; i++) { const ch = s[i]; if (ch === ' ') continue; const q = sx + i, r = sy + j, k = kk[i];
+    put(q, r, ch, inMoon(q, r) ? SIL : k === 'w' ? WHITE : k === 'g' ? ((i + j) % 3 ? SACK : SACK2) : k === 'G' ? GOLD : k === 'r' ? RED : k === 's' ? SKIN : k === 'R' ? CRIM : GOLD); } }
+  for (let d = 3; d >= 0; d--) { const dq = R(hx) - 18 - d * 15, dy = R(pathY(dq + 8) + Math.sin(t * 3.2 + d * 1.1) * .9) - 3, spr = ((t * 5 | 0) + d) % 2 ? DEERA : DEERB;
+    for (let j = 0; j < spr.length; j++) { const s = spr[j]; for (let i = 0; i < s.length; i++) { const ch = s[i]; if (ch === ' ') continue; const q = dq + i, r = dy + j;
+      put(q, r, ch, inMoon(q, r) ? SIL : j < 2 ? ANT : ch === '@' ? DEER[(i + j) % 3 ? 1 : 2] : ch === '~' ? WHITE : ch === 'o' ? EYE : j > 4 ? DEER[0] : DEER[1]); } }
+    if (d === 0) { put(dq + 17, dy + 2, '@', NOSE); if (Math.sin(t * 9) > -.3) { putE(dq + 18, dy + 2, '*', NOSEG); putE(dq + 17, dy + 1, '.', NOSEG); putE(dq + 17, dy + 3, '.', NOSEG); } } }
+  // golden stardust shed by the runners, drifting down and fading
+  if (sx + 2 > -4 && sx < COLS + 30) for (let k = 0; k < 5; k++) dust.push({ x: sx + 1 + rnd() * 8, y: sy + 5 + rnd() * 3.5, vx: -(rnd() * .12), vy: .01 + rnd() * .07, life: 0, max: 50 + rnd() * 130, ph: rnd() * 6.3 });
+  n = 0;
+  for (const p of dust) { p.life++; p.x += p.vx; p.y += p.vy + Math.sin(t * 1.4 + p.ph) * .02; if (p.life >= p.max) continue; dust[n++] = p;
+    const k = p.life / p.max, tw = Math.sin(t * 7 + p.ph * 5); if (k > .35 && tw < -.25) continue;
+    put(R(p.x), R(p.y), k < .12 ? '*' : k < .4 ? (tw > .4 ? '*' : '+') : k < .7 ? (tw > .5 ? '+' : '.') : '.', DUST[Math.min(4, k * 5.2 | 0)]); }
+  dust.length = n;
+  // nearer snow in front of everything
+  for (const f of fl) { if (f.z === 1) put(f.x, f.y, '*', FL[1]); else if (f.z === 2) put(f.x, f.y, f.ph > 3 ? 'o' : '*', FL[2]); }
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  c.width = W * DPR; c.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  g.width = Math.ceil(W / 5); g.height = Math.ceil(H / 5);
+  under.width = Math.ceil(W / 2); under.height = Math.ceil(H / 2); uctx.setTransform(.5, 0, 0, .5, 0, 0);
+  ctx.font = `bold ${CH}px Menlo, Monaco, monospace`; ctx.textBaseline = 'top';
+  COLS = Math.ceil(W / CW); ROWS = Math.ceil(H / CH); N = COLS * ROWS; S = ROWS / 90;
+  dch = new Uint8Array(N); dco = new Uint16Array(N); sch = new Uint8Array(N); sco = new Uint16Array(N);
+  buckets = PAL.map(() => []);
+  chb = sch; cob = sco; build(); chb = dch; cob = dco;      // static layer is drawn once, copied every frame
+}
+let last = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (now - last < 1000 / FPS - 1) return;
+  last = now;
+  const t = now / 1000;
+  chb.set(sch); cob.set(sco);
+  ctx.clearRect(0, 0, W, H); ctx.drawImage(under, 0, 0, W, H);
+  draw(t);
+  for (let p = 0; p < buckets.length; p++) buckets[p].length = 0;
+  for (let i = 0; i < N; i++) if (chb[i] > 32) buckets[cob[i]].push(i);
+  for (let p = 0; p < buckets.length; p++) { const b = buckets[p]; if (!b.length) continue;
+    ctx.fillStyle = PAL[p];
+    for (let k = 0; k < b.length; k++) { const i = b[k]; ctx.fillText(CHS[chb[i]], (i % COLS) * CW, ((i / COLS) | 0) * CH); } }
+  gctx.clearRect(0, 0, g.width, g.height);
+  gctx.drawImage(c, 0, 0, g.width, g.height);
+}
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
